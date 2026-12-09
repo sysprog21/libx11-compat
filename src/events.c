@@ -2797,6 +2797,15 @@ static long motionMaskForButtonState(unsigned int buttonState)
 static char pendingAsciiRing[4];
 static unsigned pendingAsciiHead, pendingAsciiTail;
 static char committedAscii;
+
+/* An Alt chord on a text key (Option-f on macOS) is delivered as a KeyPress
+ * with Mod1Mask, and the platform also commits the composed character as
+ * SDL_TEXTINPUT for the same press. X delivers one KeyPress for such a chord,
+ * so the commit is dropped. Set when the chord is delivered, consumed by the
+ * next SDL_TEXTINPUT, and cleared by the next key transition so a stale flag
+ * never eats later typing.
+ */
+static Bool altChordTextPending;
 #ifdef __EMSCRIPTEN__
 static Bool wasmKeydownPending;
 static Uint32 wasmKeydownWindow;
@@ -2820,6 +2829,7 @@ static void clearAsciiDedupRings(void)
 {
     clearPendingAsciiRing();
     clearCommittedAsciiRing();
+    altChordTextPending = False;
 #ifdef __EMSCRIPTEN__
     /* A composition transition (SDL_TEXTEDITING) or an injected commit resets
      * the ascii dedup rings; retire the wasm text-input token with them.
@@ -3114,6 +3124,8 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
      * range; controls (< space, 0x7f..0x9f) and special keys (>= 0x40000000)
      * fall outside it and stay unsuppressed.
      */
+    /* Every key transition ends the previous chord's window for a commit. */
+    altChordTextPending = False;
     Bool textKey = (keycode >= XK_space && keycode <= XK_asciitilde) ||
                    (keycode >= XK_nobreakspace && keycode <= 0x10ffff);
     switch (keycode) {
@@ -3159,6 +3171,13 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
         textKey = True;
         break;
     }
+    /* Alt without Ctrl or Cmd on a text key: the KeyPress carries Mod1Mask and
+     * the commit sent for the same press is a duplicate.
+     */
+    if (textKey && (modifiers & KMOD_ALT) &&
+        !(modifiers & (KMOD_CTRL | KMOD_GUI)) &&
+        inputMethodHasActiveTextInput())
+        altChordTextPending = True;
 #ifdef __EMSCRIPTEN__
     Bool wasmComposing =
         emscripten_run_script_int("!!window.__libx11CompatComposing");
@@ -3613,6 +3632,10 @@ static Bool convertTextInputEvent(Display *display,
             shouldSuppressDuplicateWasmTextInput(incomingText[0]))
             return False;
 #endif
+        if (altChordTextPending) {
+            altChordTextPending = False;
+            return False;
+        }
         if (!incomingText[1] && popMatchingPendingAsciiChar(incomingText[0]))
             return False;
         clearPendingAsciiRing();
@@ -4279,6 +4302,7 @@ int convertEvent(Display *display,
 #ifdef __EMSCRIPTEN__
             clearDuplicateWasmKeydown(sdlEvent);
 #endif
+            altChordTextPending = False;
             LOG("SDL_KEYUP for winId %d\n", sdlEvent->key.windowID);
             type = KeyRelease;
         }

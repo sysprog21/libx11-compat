@@ -11318,6 +11318,47 @@ static int test_input_methods(Display *display)
         XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_KP_ENTER);
         CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
               "keypad Enter under IC focus was suppressed");
+
+        /* Option-f on macOS: one KeyPress with Mod1Mask, and the composed
+         * commit for the same press must not arrive as a second KeyPress.
+         */
+        SDL_Event chordText;
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_f);
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_ALT);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0 &&
+                  ignored.type == KeyPress && ignored.xkey.keycode == SDLK_f &&
+                  (ignored.xkey.state & Mod1Mask),
+              "Alt chord SDL_KEYDOWN was not delivered with Mod1Mask");
+        set_text_input_event(&chordText, "\xc6\x92");
+        CHECK(convertEvent(display, &chordText, &ignored, True) == -1,
+              "Alt chord commit was delivered as a second KeyPress");
+        /* The window is one commit wide: the next commit is real text. */
+        set_text_input_event(&chordText, "\xc6\x92");
+        CHECK(convertEvent(display, &chordText, &ignored, True) == 0 &&
+                  ignored.type == KeyPress && ignored.xkey.keycode == 0,
+              "text commit after an Alt chord was dropped");
+
+        /* A stale chord flag must not eat commits after a later key. */
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_ALT);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
+              "second Alt chord SDL_KEYDOWN was not delivered");
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_a);
+        XC_EVENT_SET_KEYMOD(&keyEvent, 0);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
+              "plain key after an Alt chord was not delivered");
+        set_text_input_event(&chordText, "\xc3\xa5");
+        CHECK(convertEvent(display, &chordText, &ignored, True) == 0 &&
+                  ignored.xkey.keycode == 0,
+              "commit after chord and plain key was dropped");
+
+        /* Ctrl and Cmd chords never arm the drop. */
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_f);
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_ALT | KMOD_CTRL);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
+              "Ctrl+Alt chord SDL_KEYDOWN was not delivered");
+        set_text_input_event(&chordText, "\xc6\x92");
+        CHECK(convertEvent(display, &chordText, &ignored, True) == 0,
+              "Ctrl+Alt chord armed the commit drop");
     }
     XSelectInput(display, focus, KeyPressMask);
     {
