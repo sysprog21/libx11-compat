@@ -157,6 +157,24 @@ int libx11CompatSnapAxisToIncrement(int current, int inc, int base, int min);
  * wait be interrupted. The access counter marks the window in which the shim is
  * itself draining the queue, so the owner hook does not lock it out.
  */
+/* Which Option keys act as Meta (Alt, Mod1Mask) instead of composing text.
+ *
+ * By default an Option key composes, as XQuartz's Mode_switch does: the
+ * client gets the composed character with no Mod1Mask, so layouts that type
+ * "@", "[", "{" or "|" on the Option layer stay usable. A client that wants
+ * Alt accelerators (an editor with Alt-F for its File menu) asks for the
+ * sides it needs; the other side keeps composing. The sides are a mask of
+ * LIBX11_COMPAT_OPTION_META_LEFT and LIBX11_COMPAT_OPTION_META_RIGHT, 0 for
+ * none. The call overrides the environment variable
+ * LIBX11_COMPAT_OPTION_AS_META (none, left, right or both), which gives the
+ * same choice to a client that does not call. Like the live-resize hook, the
+ * function is meant to be called through a weak reference, so a build against
+ * a real libX11 leaves it absent.
+ */
+#define LIBX11_COMPAT_OPTION_META_LEFT 1
+#define LIBX11_COMPAT_OPTION_META_RIGHT 2
+void libx11CompatSetOptionAsMeta(int sides);
+
 void libx11CompatSetEventQueueOwnerHook(int (*hook)(Display *display));
 void libx11CompatSetEventWaitCancelledHook(int (*hook)(Display *display));
 void libx11CompatBeginXcbEventAccess(void);

@@ -2798,14 +2798,77 @@ static char pendingAsciiRing[4];
 static unsigned pendingAsciiHead, pendingAsciiTail;
 static char committedAscii;
 
-/* An Alt chord on a text key (Option-f on macOS) is delivered as a KeyPress
- * with Mod1Mask, and the platform also commits the composed character as
- * SDL_TEXTINPUT for the same press. X delivers one KeyPress for such a chord,
- * so the commit is dropped. Set when the chord is delivered, consumed by the
- * next SDL_TEXTINPUT, and cleared by the next key transition so a stale flag
- * never eats later typing.
+/* An Alt chord on a text key (Option-f on macOS) reaches the shim as a keydown
+ * with KMOD_ALT, and the platform also commits the composed character as
+ * SDL_TEXTINPUT for the same press. Which of the two the client gets depends
+ * on the side of the Option key:
+ *
+ *  - An Option key that composes (the default, as XQuartz's Mode_switch): the
+ *    commit wins. Many layouts type ordinary characters on the Option layer
+ *    (German Option-L is "@", Option-5 and Option-6 are "[" and "]"), so the
+ *    keydown is dropped and the client gets the composed text with no Mod1Mask.
+ *  - An Option key set as Meta (libx11CompatSetOptionAsMeta or the variable
+ *    LIBX11_COMPAT_OPTION_AS_META): the chord wins. The keydown carries
+ *    Mod1Mask and the commit for the same press is dropped, which this flag
+ *    does. It is set when the chord is delivered, consumed by the next
+ *    SDL_TEXTINPUT, and cleared by the next key transition so a stale flag
+ *    never eats later typing.
  */
 static Bool altChordTextPending;
+
+/* The sides of the Option key that act as Meta, a LIBX11_COMPAT_OPTION_META_*
+ * mask. OPTION_META_UNSET until a client call or the environment decides.
+ */
+#define OPTION_META_UNSET (-1)
+static int optionAsMetaSides = OPTION_META_UNSET;
+
+/* LIBX11_COMPAT_OPTION_AS_META is none (the default), left, right or both. An
+ * unknown value is none, so a typo never takes the Option layer away.
+ */
+static int optionAsMetaSidesFromEnv(void)
+{
+    const char *value = getenv("LIBX11_COMPAT_OPTION_AS_META");
+    if (!value)
+        return 0;
+    if (!strcmp(value, "left"))
+        return LIBX11_COMPAT_OPTION_META_LEFT;
+    if (!strcmp(value, "right"))
+        return LIBX11_COMPAT_OPTION_META_RIGHT;
+    if (!strcmp(value, "both"))
+        return LIBX11_COMPAT_OPTION_META_LEFT | LIBX11_COMPAT_OPTION_META_RIGHT;
+    return 0;
+}
+
+void libx11CompatSetOptionAsMeta(int sides)
+{
+    optionAsMetaSides = sides & (LIBX11_COMPAT_OPTION_META_LEFT |
+                                 LIBX11_COMPAT_OPTION_META_RIGHT);
+}
+
+/* True when an Alt key held in modifiers is one the client asked to be Meta. */
+static Bool optionKeyActsAsMeta(SDL_Keymod modifiers)
+{
+    if (optionAsMetaSides == OPTION_META_UNSET)
+        optionAsMetaSides = optionAsMetaSidesFromEnv();
+    if ((modifiers & KMOD_LALT) &&
+        (optionAsMetaSides & LIBX11_COMPAT_OPTION_META_LEFT))
+        return True;
+    if ((modifiers & KMOD_RALT) &&
+        (optionAsMetaSides & LIBX11_COMPAT_OPTION_META_RIGHT))
+        return True;
+    return False;
+}
+
+/* True when the platform already queued the text commit of the keydown being
+ * converted. Cocoa queues the SDL_TEXTINPUT inside the same keyDown: that
+ * queued the keydown, so the commit is the next text event in the queue.
+ */
+static Bool textCommitIsQueued(void)
+{
+    SDL_Event next;
+    return SDL_PeepEvents(&next, 1, SDL_PEEKEVENT, SDL_TEXTINPUT,
+                          SDL_TEXTINPUT) == 1;
+}
 #ifdef __EMSCRIPTEN__
 static Bool wasmKeydownPending;
 static Uint32 wasmKeydownWindow;
@@ -3113,6 +3176,12 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
 {
     SDL_Keycode keycode = XC_EVENT_KEYSYM(event);
     SDL_Keymod modifiers = XC_EVENT_KEYMOD(event);
+
+    /* Every key transition ends the previous chord's window for a commit, also
+     * the Return that finalizes a composition: the commit it produces is the
+     * next SDL_TEXTINPUT and must not be taken for the chord's duplicate.
+     */
+    altChordTextPending = False;
     if (inputMethodHasActivePreedit() &&
         (keycode == SDLK_RETURN || keycode == SDLK_KP_ENTER))
         return True;
@@ -3124,8 +3193,6 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
      * range; controls (< space, 0x7f..0x9f) and special keys (>= 0x40000000)
      * fall outside it and stay unsuppressed.
      */
-    /* Every key transition ends the previous chord's window for a commit. */
-    altChordTextPending = False;
     Bool textKey = (keycode >= XK_space && keycode <= XK_asciitilde) ||
                    (keycode >= XK_nobreakspace && keycode <= 0x10ffff);
     switch (keycode) {
@@ -3171,13 +3238,22 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
         textKey = True;
         break;
     }
-    /* Alt without Ctrl or Cmd on a text key: the KeyPress carries Mod1Mask and
-     * the commit sent for the same press is a duplicate.
+    /* Alt without Ctrl or Cmd on a text key that the platform also commits as
+     * text. An Option key set as Meta keeps the chord: the KeyPress carries
+     * Mod1Mask and the commit for the same press is the duplicate. Any other
+     * Option key composes: when its commit is already queued the commit is the
+     * one event the client gets, with no Mod1Mask, so layouts that type
+     * ordinary characters on the Option layer stay reachable. With no commit
+     * queued the chord is delivered as before.
      */
     if (textKey && (modifiers & KMOD_ALT) &&
         !(modifiers & (KMOD_CTRL | KMOD_GUI)) &&
-        inputMethodHasActiveTextInput())
-        altChordTextPending = True;
+        inputMethodHasActiveTextInput()) {
+        if (optionKeyActsAsMeta(modifiers))
+            altChordTextPending = True;
+        else if (textCommitIsQueued())
+            return True;
+    }
 #ifdef __EMSCRIPTEN__
     Bool wasmComposing =
         emscripten_run_script_int("!!window.__libx11CompatComposing");
