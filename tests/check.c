@@ -16831,6 +16831,20 @@ int main(void)
     if (pthread_create(&watchdog, NULL, suiteWatchdog, NULL) == 0)
         pthread_detach(watchdog);
 
+    /* Openbox can change focus and placement assumptions in other tests. */
+    if (getenv("LIBX11_COMPAT_TEST_FULLSCREEN_ONLY")) {
+        Display *display = XOpenDisplay(NULL);
+        if (!display) {
+            fputs("cannot open display for fullscreen test\n", stderr);
+            return 1;
+        }
+        int ok = test_ewmh_wm_state_initial_property(display);
+        XCloseDisplay(display);
+        if (ok)
+            puts("ok ewmh_wm_state_initial_property");
+        return ok ? 0 : 1;
+    }
+
     /* Race gate: LIBX11_COMPAT_THREAD_TEST_ONLY runs just the threading test so
      * it can be driven under ThreadSanitizer without paying for the whole suite
      * (CFLAGS_EXTRA=-fsanitize=thread LDLIBS_EXTRA=-fsanitize=thread).

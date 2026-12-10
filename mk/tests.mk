@@ -221,7 +221,7 @@ ifeq ($(XCB),1)
 endif
 
 ifeq ($(SDL_BACKEND),sdl3)
-.PHONY: check-sdl3-x11-headless
+.PHONY: check-sdl3-x11-headless check-sdl3-x11-wm
 ## Run the Xlib unit binary on SDL3's native X11 driver under bare Xvfb.
 check-sdl3-x11-headless: $(OUT)/tests/check
 	@command -v xvfb-run >/dev/null || { echo "Error: xvfb-run is required" >&2; exit 1; }
@@ -229,6 +229,34 @@ check-sdl3-x11-headless: $(OUT)/tests/check
 	    env $(TEST_RUNTIME_ENV) SDL_VIDEODRIVER=x11 \
 	    LIBX11_COMPAT_TEST_X11_NO_WM=1 LIBX11_COMPAT_STATE_SNAPSHOT_TIMEOUT_SEC=2 \
 	    $(OUT)/tests/check
+
+## Run the fullscreen regression with Openbox acknowledging native requests.
+## Use SDL's software renderer so Xvfb needs no graphics acceleration.
+check-sdl3-x11-wm: $(OUT)/tests/check
+	@for tool in xvfb-run openbox xprop; do \
+	    command -v "$$tool" >/dev/null || { echo "Error: $$tool is required" >&2; exit 1; }; \
+	done
+	$(Q)xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' sh -eu -c '\
+	    config=$$(mktemp -d); \
+	    XDG_CONFIG_HOME="$$config" openbox & wm=$$!; \
+	    cleanup() { \
+	        kill "$$wm" 2>/dev/null || true; wait "$$wm" 2>/dev/null || true; \
+	        rm -rf -- "$$config"; \
+	    }; \
+	    trap cleanup EXIT; \
+	    attempts=0; \
+	    until xprop -root _NET_SUPPORTED | grep -qw _NET_WM_STATE_FULLSCREEN; do \
+	        kill -0 "$$wm" 2>/dev/null || { echo "Error: Openbox exited" >&2; exit 1; }; \
+	        attempts=$$((attempts + 1)); \
+	        if [ "$$attempts" -eq 50 ]; then \
+	            echo "Error: Openbox did not advertise fullscreen support" >&2; exit 1; \
+	        fi; \
+	        sleep 0.1; \
+	    done; \
+	    "$$@"' sh \
+	    env -u LIBX11_COMPAT_TEST_X11_NO_WM $(TEST_RUNTIME_ENV) \
+	    SDL_VIDEODRIVER=x11 SDL_RENDER_DRIVER=software \
+	    LIBX11_COMPAT_TEST_FULLSCREEN_ONLY=1 $(OUT)/tests/check
 endif
 
 ## Full local regression suite: unit tests, motif link/demos gates, the
