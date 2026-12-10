@@ -533,8 +533,9 @@ static int test_keyboard(Display *display)
     KeySym *mapping =
         XGetKeyboardMapping(display, aCode, 2, &keysymsPerKeycode);
     CHECK(mapping != NULL, "XGetKeyboardMapping returned NULL");
-    CHECK(keysymsPerKeycode == 1, "expected 1 keysym per keycode");
-    CHECK(mapping[0] == XK_a && mapping[1] == XK_b,
+    CHECK(keysymsPerKeycode == 2, "expected 2 keysyms per keycode");
+    CHECK(mapping[0] == XK_a && mapping[1] == XK_A && mapping[2] == XK_b &&
+              mapping[3] == XK_B,
           "unexpected keyboard mapping");
     XFree(mapping);
 
