@@ -152,11 +152,6 @@ Bool libx11CompatWarpTargetGlobal(Window window,
  */
 int libx11CompatSnapAxisToIncrement(int current, int inc, int base, int min);
 
-/* Event-queue hooks for a sibling shim that shares this Display. The owner hook
- * reports whether Xlib may still consume events; the cancel hook lets a pending
- * wait be interrupted. The access counter marks the window in which the shim is
- * itself draining the queue, so the owner hook does not lock it out.
- */
 /* Which Option keys act as Meta (Alt, Mod1Mask) instead of composing text.
  *
  * By default an Option key composes, as XQuartz's Mode_switch does: the
@@ -170,6 +165,11 @@ int libx11CompatSnapAxisToIncrement(int current, int inc, int base, int min);
  * same choice to a client that does not call. Like the live-resize hook, the
  * function is meant to be called through a weak reference, so a build against
  * a real libX11 leaves it absent.
+ *
+ * Limit: on a Meta side the shim only drops the commit, the Cocoa input method
+ * still consumes the key. A dead key still composes there: Meta-e is followed
+ * by an accented e when the user types e next. Keeping Meta chords away from
+ * the input method needs a backend hook, a follow-up under #41.
  */
 #define LIBX11_COMPAT_OPTION_META_LEFT 1
 #define LIBX11_COMPAT_OPTION_META_RIGHT 2
@@ -180,6 +180,11 @@ void libx11CompatSetOptionAsMeta(int sides);
  */
 void libx11CompatForceOptionPolicyForTest(int mode);
 
+/* Event-queue hooks for a sibling shim that shares this Display. The owner hook
+ * reports whether Xlib may still consume events; the cancel hook lets a pending
+ * wait be interrupted. The access counter marks the window in which the shim is
+ * itself draining the queue, so the owner hook does not lock it out.
+ */
 void libx11CompatSetEventQueueOwnerHook(int (*hook)(Display *display));
 void libx11CompatSetEventWaitCancelledHook(int (*hook)(Display *display));
 void libx11CompatBeginXcbEventAccess(void);

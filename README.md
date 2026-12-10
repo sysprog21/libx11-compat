@@ -285,6 +285,8 @@ A client that wants Alt accelerators (Alt-F for a File menu) can turn Option int
 The client calls `libx11CompatSetOptionAsMeta(LIBX11_COMPAT_OPTION_META_LEFT | LIBX11_COMPAT_OPTION_META_RIGHT)` through a weak reference, or the user sets `LIBX11_COMPAT_OPTION_AS_META` to `none` (the default), `left`, `right` or `both`; the call wins over the variable.
 With left Option as Meta, the right Option key keeps composing.
 A Meta chord delivers one KeyPress, with `Mod1Mask`, and drops the character the platform also commits for it.
+Dead keys on a Meta side still compose: the Cocoa input method has consumed the key, so Meta-e is followed by an accented e when the user types e next.
+Keeping Meta chords away from the input method needs a backend hook and is a follow-up under #41.
 
 ### GLX and OpenGL
 

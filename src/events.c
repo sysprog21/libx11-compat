@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <X11/Xlib.h>
 #include <X11/XKBlib.h>
@@ -2846,19 +2847,20 @@ static Bool altChordTextPending;
 #define OPTION_META_UNSET (-1)
 static int optionAsMetaSides = OPTION_META_UNSET;
 
-/* LIBX11_COMPAT_OPTION_AS_META is none (the default), left, right or both. An
- * unknown value is none, so a typo never takes the Option layer away.
+/* LIBX11_COMPAT_OPTION_AS_META is none (the default), left, right or both, in
+ * any letter case. An unknown value is none, so a typo never takes the Option
+ * layer away.
  */
-static int optionAsMetaSidesFromEnv(void)
+int optionAsMetaSidesFromEnv(void)
 {
     const char *value = getenv("LIBX11_COMPAT_OPTION_AS_META");
     if (!value)
         return 0;
-    if (!strcmp(value, "left"))
+    if (!strcasecmp(value, "left"))
         return LIBX11_COMPAT_OPTION_META_LEFT;
-    if (!strcmp(value, "right"))
+    if (!strcasecmp(value, "right"))
         return LIBX11_COMPAT_OPTION_META_RIGHT;
-    if (!strcmp(value, "both"))
+    if (!strcasecmp(value, "both"))
         return LIBX11_COMPAT_OPTION_META_LEFT | LIBX11_COMPAT_OPTION_META_RIGHT;
     return 0;
 }
@@ -2883,30 +2885,63 @@ static Bool optionKeyActsAsMeta(SDL_Keymod modifiers)
     return False;
 }
 
-/* How many events of SDL's live queue the commit search looks at. The commit of
- * a keydown is queued right behind it, so a few events are enough.
- */
-#define QUEUED_COMMIT_PEEK 16
-
 /* What a search of an event list for the commit of a keydown found. */
 typedef enum {
-    COMMIT_FOUND, /* a text commit came before any key transition */
+    COMMIT_FOUND, /* the platform owns the press: a text commit or a non-empty
+                     composition came before any key transition */
     KEY_FIRST,    /* a key transition came first and owns any text behind it */
     UNDECIDED     /* neither: the list holds no key or text event */
 } CommitSearch;
 
-/* Search events[0..count) for the first key or text event. The drained batch
- * and SDL's live queue are both read through this one rule.
+/* True for a composition event that carries text. An empty one only clears
+ * marked text, so it must not swallow a real chord.
+ */
+static Bool isNonEmptyEditingEvent(const SDL_Event *event)
+{
+    if (event->type == SDL_TEXTEDITING)
+        return XC_EDITING_EVENT_TEXT(event)[0] != '\0';
+#if !defined(LIBX11_COMPAT_SDL3) && SDL_VERSION_ATLEAST(2, 0, 22)
+    if (event->type == SDL_TEXTEDITING_EXT)
+        return event->editExt.text && event->editExt.text[0] != '\0';
+#endif
+    return False;
+}
+
+/* Search events[0..count) for the first key, text or composition event. A
+ * dead-key chord on a composing Option key queues a composition, not a commit,
+ * and the platform owns that press as well. The drained batch and SDL's live
+ * queue are both read through this one rule.
  */
 static CommitSearch searchCommitBeforeKey(const SDL_Event *events, int count)
 {
     for (int i = 0; i < count; i++) {
-        if (events[i].type == SDL_TEXTINPUT)
+        if (events[i].type == SDL_TEXTINPUT ||
+            isNonEmptyEditingEvent(&events[i]))
             return COMMIT_FOUND;
         if (events[i].type == SDL_KEYDOWN || events[i].type == SDL_KEYUP)
             return KEY_FIRST;
     }
     return UNDECIDED;
+}
+
+/* Search all of SDL's live queue, not a prefix: any number of unrelated events
+ * (motion, window) may sit between a keydown and its commit.
+ */
+static CommitSearch searchLiveQueueForCommit(void)
+{
+    int count =
+        SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT);
+    if (count <= 0)
+        return UNDECIDED;
+    SDL_Event *queued = calloc((size_t) count, sizeof(SDL_Event));
+    if (!queued)
+        return UNDECIDED;
+    int got = SDL_PeepEvents(queued, count, SDL_PEEKEVENT, SDL_FIRSTEVENT,
+                             SDL_LASTEVENT);
+    CommitSearch found =
+        got > 0 ? searchCommitBeforeKey(queued, got) : UNDECIDED;
+    free(queued);
+    return found;
 }
 
 /* Test hook: -1 detects the platform, 0 forces the Option policy off, 1 on. */
@@ -2939,10 +2974,7 @@ static Bool textCommitIsQueued(const SDL_Event *behind, int behindCount)
     CommitSearch found = searchCommitBeforeKey(behind, behindCount);
     if (found != UNDECIDED)
         return found == COMMIT_FOUND;
-    SDL_Event queued[QUEUED_COMMIT_PEEK];
-    int count = SDL_PeepEvents(queued, QUEUED_COMMIT_PEEK, SDL_PEEKEVENT,
-                               SDL_FIRSTEVENT, SDL_LASTEVENT);
-    return count > 0 && searchCommitBeforeKey(queued, count) == COMMIT_FOUND;
+    return searchLiveQueueForCommit() == COMMIT_FOUND;
 }
 #ifdef __EMSCRIPTEN__
 static Bool wasmKeydownPending;

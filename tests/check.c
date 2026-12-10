@@ -51,6 +51,7 @@ int convertEventBehind(Display *display,
                        Bool freeInternalEvents,
                        const SDL_Event *behind,
                        int behindCount);
+int optionAsMetaSidesFromEnv(void);
 extern Bool mouseFrozen;
 
 /* Test hook: resolve an XLFD/wildcard name to its pixel size without loading a
@@ -11578,10 +11579,54 @@ static int test_input_methods(Display *display)
                                  &motionBehind, 1) == 0,
               "an Option keydown with no commit anywhere was suppressed");
 
+        /* The live queue is searched whole: unrelated events between the
+         * keydown and its commit do not hide the commit.
+         */
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        for (int i = 0; i < 20; i++)
+            SDL_PushEvent(&motionBehind);
+        set_text_input_event(&chordText, "@");
+        SDL_PushEvent(&chordText);
+        CHECK(convertEvent(display, &keyEvent, &batched, True) == -1,
+              "20 queued events hid the commit of an Option keydown");
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+
+        /* A non-empty composition behind a composing Option key is a dead-key
+         * chord: the platform owns the press, no Mod1Mask KeyPress. An empty
+         * one only clears marked text and is skipped.
+         */
+        SDL_Event editing;
+        SDL_zero(editing);
+        editing.type = SDL_TEXTEDITING;
+        XC_SET_EDITING_EVENT(editing, "\xc2\xb4");
+        SDL_PushEvent(&editing);
+        CHECK(convertEvent(display, &keyEvent, &batched, True) == -1,
+              "a dead-key composition behind Option left a Meta KeyPress");
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        XC_SET_EDITING_EVENT(editing, "");
+        SDL_PushEvent(&editing);
+        CHECK(convertEvent(display, &keyEvent, &batched, True) == 0 &&
+                  (batched.xkey.state & Mod1Mask),
+              "an empty composition swallowed the Option chord");
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+
+        /* The environment variable is read in any letter case. */
+        setenv("LIBX11_COMPAT_OPTION_AS_META", "Both", 1);
+        CHECK(optionAsMetaSidesFromEnv() == (LIBX11_COMPAT_OPTION_META_LEFT |
+                                             LIBX11_COMPAT_OPTION_META_RIGHT),
+              "LIBX11_COMPAT_OPTION_AS_META=Both was not read as both");
+        setenv("LIBX11_COMPAT_OPTION_AS_META", "LEFT", 1);
+        CHECK(optionAsMetaSidesFromEnv() == LIBX11_COMPAT_OPTION_META_LEFT,
+              "LIBX11_COMPAT_OPTION_AS_META=LEFT was not read as left");
+        setenv("LIBX11_COMPAT_OPTION_AS_META", "lft", 1);
+        CHECK(optionAsMetaSidesFromEnv() == 0,
+              "a typo in LIBX11_COMPAT_OPTION_AS_META was not none");
+        unsetenv("LIBX11_COMPAT_OPTION_AS_META");
+
         /* Off macOS the Option policy does not apply: the Alt chord is a
          * KeyPress with Mod1Mask and the backend's text is not touched.
          */
-        libx11CompatForceOptionPolicyForTest(-1);
+        libx11CompatForceOptionPolicyForTest(0);
         while (XCheckTypedEvent(display, KeyPress, &batched))
             ;
         SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
