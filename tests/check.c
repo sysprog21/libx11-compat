@@ -9931,6 +9931,63 @@ static int test_selection(Display *display)
     CHECK(ev.xselection.property == None,
           "no-owner SelectionNotify should carry property=None");
 
+    /* Destroying an owner releases all its selections, including when the
+     * owner is a descendant destroyed as part of a window tree. */
+    Atom primary = XInternAtom(display, "PRIMARY", False);
+    Atom secondary = XInternAtom(display, "SECONDARY", False);
+    Atom survivingSelection = XInternAtom(display, "TEST_SURVIVING_SELECTION", False);
+    Window selectionParent =
+        XCreateSimpleWindow(display, root, 0, 0, 8, 8, 0, 0, 0);
+    Window selectionChild = XCreateSimpleWindow(display, selectionParent, 0, 0,
+                                                4, 4, 0, 0, 0);
+    XSetSelectionOwner(display, primary, selectionChild, CurrentTime);
+    XSetSelectionOwner(display, secondary, selectionChild, CurrentTime);
+    XSetSelectionOwner(display, survivingSelection, window, CurrentTime);
+    while (XCheckTypedEvent(display, SelectionClear, &ev)) {
+    }
+    XDestroyWindow(display, selectionParent);
+    CHECK(XGetSelectionOwner(display, primary) == None &&
+              XGetSelectionOwner(display, secondary) == None,
+          "destroyed window retained a selection");
+    CHECK(XGetSelectionOwner(display, survivingSelection) == window,
+          "destroying another window cleared an unrelated selection");
+    CHECK(!XCheckTypedEvent(display, SelectionClear, &ev),
+          "destroyed owner received SelectionClear");
+    XConvertSelection(display, primary, utf8, prop, window, CurrentTime);
+    CHECK(XCheckTypedEvent(display, SelectionNotify, &ev) &&
+              ev.xselection.property == None &&
+              ev.xselection.requestor == window &&
+              ev.xselection.selection == primary && ev.xselection.target == utf8,
+          "destroyed owner did not result in a refusing SelectionNotify");
+    Window replacement = XCreateSimpleWindow(display, root, 0, 0, 4, 4, 0, 0, 0);
+    XSetSelectionOwner(display, primary, replacement, CurrentTime);
+    CHECK(XGetSelectionOwner(display, primary) == replacement &&
+              !XCheckTypedEvent(display, SelectionClear, &ev),
+          "replacing a destroyed owner sent SelectionClear or failed");
+    XDestroyWindow(display, replacement);
+    CHECK(XGetSelectionOwner(display, primary) == None,
+          "directly destroyed owner retained selection");
+    XSetSelectionOwner(display, survivingSelection, None, CurrentTime);
+
+    /* A destroyed owner keeps the last-change time, so an older claim still
+     * loses to it. */
+    Atom stamped = XInternAtom(display, "TEST_STAMPED_SELECTION", False);
+    Window stampedOwner =
+        XCreateSimpleWindow(display, root, 0, 0, 4, 4, 0, 0, 0);
+    XSetSelectionOwner(display, stamped, stampedOwner, 100);
+    XDestroyWindow(display, stampedOwner);
+    Window staleClaim = XCreateSimpleWindow(display, root, 0, 0, 4, 4, 0, 0, 0);
+    XSetSelectionOwner(display, stamped, staleClaim, 99);
+    CHECK(XGetSelectionOwner(display, stamped) == None,
+          "claim older than a destroyed owner's time took the selection");
+    XSetSelectionOwner(display, stamped, staleClaim, 101);
+    CHECK(XGetSelectionOwner(display, stamped) == staleClaim,
+          "newer claim after owner destruction was refused");
+    XSetSelectionOwner(display, stamped, None, CurrentTime);
+    XDestroyWindow(display, staleClaim);
+    while (XCheckTypedEvent(display, SelectionClear, &ev)) {
+    }
+
     /* Owner replacement: setting a new owner posts SelectionClear to the
      * previous owner.
      */

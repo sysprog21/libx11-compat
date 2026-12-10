@@ -731,6 +731,31 @@ Window XGetSelectionOwner(Display *display, Atom selection)
     return None;
 }
 
+static void clipboardAbandonFetch(DisplayTable *table)
+{
+    table->clipboardFetchPending = False;
+    table->fetchTarget = None;
+    clipboardResetIncr(table);
+}
+
+/* Destroying an owner silently releases its selections.  In particular, do
+ * not send SelectionClear to a window which is being destroyed.  As with an
+ * explicit release, SDL clipboard text can still supply the host selection. */
+void selectionOwnerDestroyed(Display *display, Window window)
+{
+    DisplayTable *table = findTable(display);
+    if (!table)
+        return;
+    for (SelectionEntry *e = table->head; e; e = e->next) {
+        if (e->owner != window)
+            continue;
+        e->owner = None;
+        if (e->selection == clipboardAtom(display)) {
+            clipboardAbandonFetch(table);
+        }
+    }
+}
+
 int XSetSelectionOwner(Display *display,
                        Atom selection,
                        Window owner,
@@ -740,10 +765,11 @@ int XSetSelectionOwner(Display *display,
     if (!e)
         return 0;
 
-    /* ICCCM 2.1: a timestamp older than the current owner's must not displace
-     * it. CurrentTime always wins (treated as "now").
+    /* ICCCM 2.1: a timestamp older than the last change must not take the
+     * selection, even after the owner was destroyed and the owner is None.
+     * CurrentTime always wins (treated as "now").
      */
-    if (e->owner != None && time != CurrentTime && e->time != CurrentTime &&
+    if (time != CurrentTime && e->time != CurrentTime &&
         (long) (time - e->time) < 0) {
         return 1;
     }
@@ -763,9 +789,7 @@ int XSetSelectionOwner(Display *display,
         DisplayTable *table = findTable(display);
         if (owner == None) {
             if (table) {
-                table->clipboardFetchPending = False;
-                table->fetchTarget = None;
-                clipboardResetIncr(table);
+                clipboardAbandonFetch(table);
             }
         } else {
             startClipboardFetch(display, table, owner, selection, time);
