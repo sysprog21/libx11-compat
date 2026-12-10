@@ -103,4 +103,9 @@ Bool compatSdlHasWindowSizeInPixels(void);
  */
 void libx11CompatSetDisplayCloseHook(void (*hook)(Display *display));
 
+/* Set by src/glx.c at load; called from XCloseDisplay so GLXPixmaps drop their
+ * link to the closing Display.
+ */
+extern void (*glxDisplayClosedHook)(Display *display);
+
 #endif  //_DISPLAY_H

@@ -1343,13 +1343,18 @@ void APIENTRY_GL4ES gl4es_glBindRenderbuffer(GLenum target, GLuint renderbuffer)
                renderbuffer, glstate->fbo.current_fb->id);)
     LOAD_GLES2_OR_OES(glBindRenderbuffer);
 
+    if (target != GL_RENDERBUFFER) {
+        errorShim(GL_INVALID_ENUM);
+        return;
+    }
+
     GLuint current = glstate->fbo.current_rb->renderbuffer;
     if (current == renderbuffer) {
         noerrorShim();
         return;
     }
     glrenderbuffer_t *rend = find_renderbuffer(renderbuffer);
-    if (!rend || !rend->renderbuffer) {
+    if (!rend || (renderbuffer && !rend->renderbuffer)) {
         errorShim(GL_INVALID_OPERATION);
         return;
     }

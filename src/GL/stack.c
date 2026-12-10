@@ -65,6 +65,12 @@ void APIENTRY_GL4ES gl4es_glPushAttrib(GLbitfield mask)
         gl4es_glGetFloatv(GL_CURRENT_COLOR, cur->color);
         gl4es_glGetFloatv(GL_CURRENT_NORMAL, cur->normal);
         gl4es_glGetFloatv(GL_CURRENT_TEXTURE_COORDS, cur->tex);
+        cur->raster_pos[0] =
+            glstate->raster.rPos.x + glstate->raster.viewport.x;
+        cur->raster_pos[1] =
+            glstate->raster.rPos.y + glstate->raster.viewport.y;
+        cur->raster_pos[2] = glstate->raster.rPos.z;
+        cur->raster_valid = glstate->raster.rPos_valid;
     }
 
     if (mask & GL_DEPTH_BUFFER_BIT) {
@@ -402,6 +408,12 @@ void APIENTRY_GL4ES gl4es_glPopAttrib(void)
         gl4es_glColor4f(v4(cur->color));
         gl4es_glNormal3f(v3(cur->normal));
         gl4es_glTexCoord4f(v4(cur->tex));
+        glstate->raster.rPos.x =
+            cur->raster_pos[0] - glstate->raster.viewport.x;
+        glstate->raster.rPos.y =
+            cur->raster_pos[1] - glstate->raster.viewport.y;
+        glstate->raster.rPos.z = cur->raster_pos[2];
+        glstate->raster.rPos_valid = cur->raster_valid;
     }
 
     if (cur->mask & GL_DEPTH_BUFFER_BIT) {

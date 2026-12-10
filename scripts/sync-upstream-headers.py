@@ -70,6 +70,12 @@ SOURCES = [
         "sha256": "56898c716c0578df8a2d828c9c3e5c528277705c0484381a81960fe1a67668e8",
     },
     {
+        "name": "libXi",
+        "version": "libXi-1.8.2",
+        "url": "https://xorg.freedesktop.org/archive/individual/lib/libXi-1.8.2.tar.xz",
+        "sha256": "d0e0555e53d6e2114eabfa44226ba162d2708501a25e18d99cfb35c094c6c104",
+    },
+    {
         "name": "libXt",
         "version": "libXt-1.3.1",
         "url": "https://xorg.freedesktop.org/archive/individual/lib/libXt-1.3.1.tar.xz",

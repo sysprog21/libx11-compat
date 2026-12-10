@@ -2,6 +2,7 @@
 #define _DRAWING_H_
 
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdint.h>
 
 #include "sdl-compat.h"
@@ -36,6 +37,9 @@ typedef struct {
      */
     SDL_Surface *readback;
     Bool readbackDirty;
+    /* Incremented when X binds this pixmap for drawing, including writes that
+     * happen to leave the pixel values unchanged. */
+    _Atomic uint64_t writeSerial;
 
     /* Cached stipple stamp. A pixmap used as a GC stipple gets turned into a
      * foreground/background-colored, alpha-keyed tile texture in
@@ -64,12 +68,13 @@ typedef struct {
     (IS_TYPE(pixmap, PIXMAP) ? ((PixmapStruct *) GET_XID_VALUE(pixmap)) : NULL)
 #define GET_PIXMAP_TEXTURE(pixmap) \
     (GET_PIXMAP_STRUCT(pixmap) ? GET_PIXMAP_STRUCT(pixmap)->texture : NULL)
-#define GET_RENDERER(drawable, renderer)                                       \
+#define GET_RENDERER_IMPL(drawable, renderer, write)                           \
     renderer = NULL;                                                           \
     if (IS_TYPE(drawable, WINDOW)) {                                           \
         renderer = getWindowRenderer(drawable);                                \
     } else if (IS_TYPE(drawable, PIXMAP)) {                                    \
-        markPixmapReadbackDirty(drawable);                                     \
+        if (write)                                                             \
+            markPixmapReadbackDirty(drawable);                                 \
         renderer = GET_WINDOW_STRUCT(SCREEN_WINDOW)->sdlRenderer;              \
         SDL_Texture *target = GET_PIXMAP_TEXTURE(drawable);                    \
         if (SDL_GetRenderTarget(renderer) != target &&                         \
@@ -87,6 +92,10 @@ typedef struct {
                 "%s, %s, %d\n",                                                \
                 __FILE__, __func__, __LINE__);                                 \
     }
+#define GET_RENDERER(drawable, renderer) \
+    GET_RENDERER_IMPL(drawable, renderer, True)
+#define GET_RENDERER_READONLY(drawable, renderer) \
+    GET_RENDERER_IMPL(drawable, renderer, False)
 
 #ifdef DEBUG_WINDOWS
 void drawWindowDebugView();
@@ -127,6 +136,8 @@ SDL_Surface *getRenderSurfaceRect(SDL_Renderer *renderer,
 SDL_Surface *getPixmapSurfaceRect(Pixmap pixmap, const SDL_Rect *source);
 
 void markPixmapReadbackDirty(Drawable drawable);
+/* Optional GLX hook; called before an X operation writes a pixmap. */
+extern void (*glxBeforePixmapWriteHook)(Drawable drawable);
 void freePixmapReadback(PixmapStruct *pixmap);
 void freePixmapStippleStamp(PixmapStruct *pixmap);
 void invalidateStippleStampsForRenderer(SDL_Renderer *renderer);

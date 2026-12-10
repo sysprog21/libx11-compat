@@ -28,7 +28,7 @@ CODESIGN_RESIGN := $(if $(filter Darwin,$(UNAME_S)),codesign --force --sign - ,:
 
 # Libraries a downstream links by their standard X11 SONAME (each gets a
 # libNAME.so -> libNAME-compat.so alias).
-XCOMPAT_INSTALL_ALIASED := X11 Xft Xext Xt Xmu Xaw Xpm Xinerama ICE SM
+XCOMPAT_INSTALL_ALIASED := X11 Xft Xext Xt Xmu Xaw Xpm Xinerama Xi ICE SM
 ifeq ($(XCB),1)
 XCOMPAT_INSTALL_ALIASED += X11-xcb xcb
 endif
@@ -47,11 +47,13 @@ XCOMPAT_INSTALL_LIB_FILES := \
     $(foreach w,$(XCOMPAT_INSTALL_WRAPPERS),$(OUT)/lib$(w).so)
 
 .PHONY: install
+# xi.pc ships because libXi-compat is installed under the libXi name (see
+# XCOMPAT_INSTALL_ALIASED), so -lXi consumers can find it through pkg-config.
 # x11.pc describes libX11-compat, which every install ships, so it is not an
 # XCB decision. It also has to travel with x11-xcb.pc, whose "Requires: x11"
 # would otherwise resolve against whatever real libX11 the host has and quietly
 # link the system library next to the shim.
-XCOMPAT_INSTALL_PC := x11$(if $(filter 1,$(XCB)), xcb x11-xcb)
+XCOMPAT_INSTALL_PC := x11 xi$(if $(filter 1,$(XCB)), xcb x11-xcb)
 
 install: $(XCOMPAT_INSTALL_LIB_FILES) $(UPSTREAM_HEADERS_STAMP) \
     $(addprefix $(PKGCONFIG_DIR)/,$(addsuffix .pc,$(XCOMPAT_INSTALL_PC)))

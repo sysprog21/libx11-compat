@@ -210,7 +210,7 @@ Cursor XCreatePixmapCursor(Display *display,
      * surface.
      */
     SDL_Renderer *renderer = NULL;
-    GET_RENDERER(source, renderer);
+    GET_RENDERER_READONLY(source, renderer);
     if (!renderer)
         return None;
     SDL_Rect viewport;

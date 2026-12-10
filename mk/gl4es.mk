@@ -123,22 +123,25 @@ GL4ES_CFLAGS := -std=gnu11 -Oz -fno-unwind-tables -fno-asynchronous-unwind-table
 
 # The two DXT users need the fetched header present before they compile.
 $(GL4ES_OBJDIR)/decompress.o $(GL4ES_OBJDIR)/texture_compressed.o: $(STB_DXT_H)
+# The layout of glstate and its nested types is shared across translation units.
+# Keep this explicit for existing incremental builds that predate .d files.
+$(GL4ES_OBJS): $(GL4ES_DIR)/state.h mk/gl4es.mk
+$(GL4ES_OBJDIR)/gles.o: $(GL4ES_DIR)/skips.h
 
-# Every gl4es object may include wrap-gl4es.h/wrap-gles.h, so the flattened
-# headers must exist before any compile (order-only: a header regen must not
-# force a full recompile).
+# The flattened headers must exist before any compile. Generated .d files
+# track which objects actually include them for subsequent incremental builds.
 $(GL4ES_OBJS): | $(GL4ES_GEN_HDRS)
 
 $(GL4ES_OBJDIR)/%.o: $(GL4ES_DIR)/%.c
 	@mkdir -p $(dir $@)
 	@echo "  CC      GL/$*"
-	$(Q)$(CC) $(GL4ES_CPPFLAGS) $(GL4ES_CFLAGS) $(CFLAGS_EXTRA) -c $< -o $@
+	$(Q)$(CC) $(GL4ES_CPPFLAGS) $(GL4ES_CFLAGS) $(CFLAGS_EXTRA) $(DEPFLAGS) -c $< -o $@
 
 # The two wrapper .c files compile from the flattened cache, same flags.
 $(GL4ES_OBJDIR)/%.o: $(GL4ES_GENDIR)/%.c
 	@mkdir -p $(dir $@)
 	@echo "  CC      GL/$*"
-	$(Q)$(CC) $(GL4ES_CPPFLAGS) $(GL4ES_CFLAGS) $(CFLAGS_EXTRA) -c $< -o $@
+	$(Q)$(CC) $(GL4ES_CPPFLAGS) $(GL4ES_CFLAGS) $(CFLAGS_EXTRA) $(DEPFLAGS) -c $< -o $@
 
 # Public desktop gl* are minted from the gl4es_gl* internals via a generated
 # assembly object of Mach-O .set aliases (excluding glX*, which stay with

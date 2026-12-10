@@ -13,14 +13,16 @@ on:
   pull_request:
   workflow_dispatch:
 
-# macOS runner minutes are scarce; cancel superseded PR runs (never on main).
+# Both jobs below pin the same runner image (macos-15, arm64); change them
+# together. macOS runner minutes are scarce; cancel superseded PR runs (never on
+# main).
 concurrency:
   group: macos-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build-install-link:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
 
@@ -67,8 +69,9 @@ jobs:
   # (Cocoa/CoreAudio) paths, so surface macOS-only compatibility gaps by
   # compiling the actual apps against the shim here.
   #
-  # All 14 apps below have several consecutive green rounds on macos-14
-  # (arm64), so they are blocking (exp: false) -- a regression now fails CI
+  # All 14 apps below had several consecutive green rounds on the previous
+  # arm64 runner image, which GitHub stopped provisioning, and they moved to
+  # macos-15 (arm64) with the same gating. They stay blocking (exp: false) -- a regression now fails CI
   # instead of merging silently. New/experimental targets go in as exp: true,
   # which flips continue-on-error on just that leg: it can build (and surface
   # gaps) without gating the PR until it too has a green track record. Smoke
@@ -78,7 +81,7 @@ jobs:
     # every matrix field (src, mk, patches, exp), so the run list reads
     # "workloads (cinepaint, build/upstream/cinepaint, mk/cinepaint.mk, ...)".
     name: ${{ matrix.app }}
-    runs-on: macos-14
+    runs-on: macos-15
     # Per-leg gating: blocking for proven apps, non-blocking for exp: true.
     continue-on-error: ${{ matrix.exp }}
     strategy:
@@ -261,7 +264,7 @@ jobs:
       # These replays drive the in-process snapshot engine with --offscreen, so
       # no display server (Xvfb) is needed -- exactly the headless macOS replay
       # path the plan called for. Kept non-blocking (continue-on-error) while
-      # the replays earn a green track record on macos-14: a smoke regression
+      # the replays earn a green track record on macOS: a smoke regression
       # reports here without gating the already-blocking build. SDL_VIDEODRIVER=
       # dummy matches the offscreen demo/smoke steps in ci.yml.
       - name: Smoke replay ${{ matrix.app }} (offscreen)

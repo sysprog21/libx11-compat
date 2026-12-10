@@ -3,6 +3,9 @@
 
 #include <X11/Xlib.h>
 
+/* XInput2.h takes this type from Xfixes.h. */
+typedef XID PointerBarrier;
+
 extern Bool XFixesQueryExtension(Display *dpy,
                                  int *event_base_return,
                                  int *error_base_return);

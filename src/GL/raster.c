@@ -1,5 +1,8 @@
 #include "raster.h"
 
+#include <limits.h>
+#include <math.h>
+
 #include "hardext.h"
 #include "blit.h"
 #include "debug.h"
@@ -36,16 +39,21 @@ void APIENTRY_GL4ES gl4es_glRasterPos3f(GLfloat x, GLfloat y, GLfloat z)
     matrix_transpose(glmatrix, modelview);
     matrix_vector(modelview, transl, t);
     matrix_vector(projection, t, transl);
+    GLfloat w = transl[3];
+    if (!isfinite(w) || w <= 0.0f || !isfinite(transl[0]) ||
+        !isfinite(transl[1]) || !isfinite(transl[2]) || fabsf(transl[0]) > w ||
+        fabsf(transl[1]) > w || fabsf(transl[2]) > w) {
+        glstate->raster.rPos_valid = GL_FALSE;
+        return;
+    }
     GLfloat w2, h2;
     w2 = glstate->raster.viewport.width / 2.0f;
     h2 = glstate->raster.viewport.height / 2.0f;
 
-    if ((transl[0] * w2 + w2) >= 0 && (transl[1] * h2 + h2) >= 0 &&
-        transl[2] >= 0) {
-        glstate->raster.rPos.x = transl[0] * w2 + w2;
-        glstate->raster.rPos.y = transl[1] * h2 + h2;
-        glstate->raster.rPos.z = transl[2];
-    }
+    glstate->raster.rPos.x = (transl[0] / w) * w2 + w2;
+    glstate->raster.rPos.y = (transl[1] / w) * h2 + h2;
+    glstate->raster.rPos.z = (transl[2] / w) * 0.5f + 0.5f;
+    glstate->raster.rPos_valid = GL_TRUE;
 }
 void APIENTRY_GL4ES gl4es_glWindowPos3f(GLfloat x, GLfloat y, GLfloat z)
 {
@@ -58,11 +66,10 @@ void APIENTRY_GL4ES gl4es_glWindowPos3f(GLfloat x, GLfloat y, GLfloat z)
         } else
             gl4es_flush();
 
-    if (x >= 0 && y >= 0 && z >= 0) {
-        glstate->raster.rPos.x = x;
-        glstate->raster.rPos.y = y;
-        glstate->raster.rPos.z = z;
-    }
+    glstate->raster.rPos.x = x - glstate->raster.viewport.x;
+    glstate->raster.rPos.y = y - glstate->raster.viewport.y;
+    glstate->raster.rPos.z = z < 0.0f ? 0.0f : z > 1.0f ? 1.0f : z;
+    glstate->raster.rPos_valid = GL_TRUE;
 }
 
 void APIENTRY_GL4ES gl4es_glViewport(GLint x,
@@ -91,7 +98,11 @@ void APIENTRY_GL4ES gl4es_glViewport(GLint x,
             bitmap_flush();
         LOAD_GLES(glViewport);
         gles_glViewport(x, y, width, height);
-        if (x >= 0 && y >= 0 && width >= 0 && height >= 0) {
+        if (width >= 0 && height >= 0) {
+            /* rPos is stored relative to the viewport for the blitter; its
+             * window-space position must not move when the viewport changes. */
+            glstate->raster.rPos.x += (GLfloat) glstate->raster.viewport.x - x;
+            glstate->raster.rPos.y += (GLfloat) glstate->raster.viewport.y - y;
             glstate->raster.viewport.x = x;
             glstate->raster.viewport.y = y;
             glstate->raster.viewport.width = width;
@@ -127,7 +138,7 @@ void APIENTRY_GL4ES gl4es_glScissor(GLint x,
         LOAD_GLES(glScissor);
         gles_glScissor(x, y, width, height);
 
-        if (x >= 0 && y >= 0 && width >= 0 && height >= 0) {
+        if (width >= 0 && height >= 0) {
             glstate->raster.scissor.x = x;
             glstate->raster.scissor.y = y;
             glstate->raster.scissor.width = width;
@@ -439,8 +450,10 @@ void APIENTRY_GL4ES gl4es_glBitmap(GLsizei width,
                                    GLfloat ymove,
                                    const GLubyte *bitmap)
 {
-    // TODO: shouldn't be drawn if the raster pos is outside the viewport? TODO:
-    // negative width/height mirrors bitmap?
+    if (width < 0 || height < 0) {
+        errorShim(GL_INVALID_VALUE);
+        return;
+    }
     noerrorShim();
     FLUSH_BEGINEND;
     if (glstate->list.active) {
@@ -464,66 +477,86 @@ void APIENTRY_GL4ES gl4es_glBitmap(GLsizei width,
         l->yorig = yorig;
         l->xmove = xmove;
         l->ymove = ymove;
-        int sz = ((width + 7) / 8) * height;
-        l->bitmap = (GLubyte *) malloc(sz);
-        memcpy(l->bitmap, bitmap, sz);
+        l->bitmap = NULL;
+        if (bitmap && width && height) {
+            size_t rowBytes = ((size_t) width + 7) / 8;
+            if ((size_t) height > SIZE_MAX / rowBytes ||
+                !(l->bitmap = (GLubyte *) malloc(rowBytes * (size_t) height))) {
+                list->bitmaps->count--;
+                errorShim(GL_OUT_OF_MEMORY);
+                return;
+            }
+            memcpy(l->bitmap, bitmap, rowBytes * (size_t) height);
+        }
         return;
     }
-    if (((!width && !height) || (bitmap == 0)) &&
-        glstate->raster.rPos.x + xmove >= 0 &&
-        glstate->raster.rPos.y + ymove >= 0) {
+    if (!glstate->raster.rPos_valid)
+        return;
+    if (!width || !height || bitmap == NULL) {
         glstate->raster.rPos.x += xmove;
         glstate->raster.rPos.y += ymove;
         return;
     }
 
-    // get start/end of drawed pixel
-    float zoomx = glstate->raster.raster_zoomx;
-    float zoomy = glstate->raster.raster_zoomy;
+    /* Pixel zoom applies to glDrawPixels and glCopyPixels, not glBitmap. */
     int sx, sy, ex, ey;
     sx = 0;
     sy = 0;
-    ex = width * zoomx;
-    ey = height * zoomy;
+    ex = width;
+    ey = height;
 
-    int rx = glstate->raster.rPos.x - xorig;
-    int ry = glstate->raster.rPos.y - yorig;
+    double left = (double) glstate->raster.rPos.x - xorig;
+    double bottom = (double) glstate->raster.rPos.y - yorig;
+    if (!isfinite(left) || !isfinite(bottom) ||
+        left >= glstate->raster.viewport.width ||
+        bottom >= glstate->raster.viewport.height || left + width <= 0 ||
+        bottom + height <= 0) {
+        glstate->raster.rPos.x += xmove;
+        glstate->raster.rPos.y += ymove;
+        return;
+    }
+    int rx = (int) floor(left);
+    int ry = (int) floor(bottom);
 
     if (rx + sx < 0)
         sx = -rx;
     if (ry + sy < 0)
         sy = -ry;
-    if (rx + ex > glstate->raster.viewport.width)
+    if ((int64_t) rx + ex > glstate->raster.viewport.width)
         ex = glstate->raster.viewport.width - rx;
-    if (ry + ey > glstate->raster.viewport.height)
+    if ((int64_t) ry + ey > glstate->raster.viewport.height)
         ey = glstate->raster.viewport.height - ry;
-    if (ex < sx) {
-        int tmp = ex;
-        ex = sx;
-        sx = tmp;
-    }
-    if (ey < sy) {
-        int tmp = ey;
-        ey = sy;
-        sy = tmp;
-    }
-    if (ex < 0 || ey < 0 || sx < 0 || sy < 0 || sx == ex ||
-        sy == ey)  // nothing to draw, no changes
+    if (sx >= ex || sy >= ey) {
+        /* Clipping suppresses fragments, not glBitmap's raster-position move.
+         */
+        glstate->raster.rPos.x += xmove;
+        glstate->raster.rPos.y += ymove;
         return;
-    // create/realloc buffer if needed
-    if (glstate->raster.bm_alloc <
-        glstate->raster.viewport.width * glstate->raster.viewport.height * 4) {
-        if (glstate->raster.bitmap)
-            free(glstate->raster.bitmap);
-        glstate->raster.bm_alloc = glstate->raster.viewport.width *
-                                   glstate->raster.viewport.height * 4;
-        glstate->raster.bitmap = (GLubyte *) malloc(glstate->raster.bm_alloc);
+    }
+    size_t bitmapStride = ((size_t) width + 7) / 8;
+    size_t viewportWidth = (size_t) glstate->raster.viewport.width;
+    size_t viewportHeight = (size_t) glstate->raster.viewport.height;
+    if ((size_t) height > SIZE_MAX / bitmapStride || viewportHeight == 0 ||
+        viewportWidth > (size_t) INT_MAX / 4 / viewportHeight) {
+        errorShim(GL_OUT_OF_MEMORY);
+        return;
+    }
+    size_t bitmapBytes = viewportWidth * viewportHeight * 4;
+    if ((size_t) glstate->raster.bm_alloc < bitmapBytes) {
+        if (glstate->raster.bm_drawing)
+            bitmap_flush();
+        GLubyte *newBitmap = (GLubyte *) malloc(bitmapBytes);
+        if (!newBitmap) {
+            errorShim(GL_OUT_OF_MEMORY);
+            return;
+        }
+        free(glstate->raster.bitmap);
+        glstate->raster.bitmap = newBitmap;
+        glstate->raster.bm_alloc = (GLsizei) bitmapBytes;
     }
     // clear buffer if needed
     if (!glstate->raster.bm_drawing) {
-        memset(glstate->raster.bitmap, 0,
-               glstate->raster.viewport.width *
-                   glstate->raster.viewport.height * 4);
+        memset(glstate->raster.bitmap, 0, bitmapBytes);
         glstate->raster.bm_width = glstate->raster.viewport.width;
         glstate->raster.bm_height = glstate->raster.viewport.height;
         glstate->raster.bm_x1 = glstate->raster.bm_width;
@@ -545,12 +578,12 @@ void APIENTRY_GL4ES gl4es_glBitmap(GLsizei width,
     // copy to pixel data
     if (pixtrans) {
         for (int y = sy; y < ey; ++y) {
-            int by = floor(y / zoomy);
-            from = bitmap + (by * ((width + 7) / 8));
+            int by = y;
+            from = bitmap + (size_t) by * bitmapStride;
             to = glstate->raster.bitmap +
-                 4 * (GLint) (rx + ((ry + y) * glstate->raster.bm_width));
+                 4 * (GLint) (rx + sx + ((ry + y) * glstate->raster.bm_width));
             for (int x = sx; x < ex; ++x) {
-                int bx = floor(x / zoomx);
+                int bx = x;
                 GLubyte b = from[(bx / 8)];
                 int p = (b & (1 << (7 - (bx % 8)))) ? 1 : 0;
                 // r, g, b, a
@@ -562,12 +595,12 @@ void APIENTRY_GL4ES gl4es_glBitmap(GLsizei width,
         }
     } else {
         for (int y = sy; y < ey; ++y) {
-            int by = floor(y / zoomy);
-            from = bitmap + (by * ((width + 7) / 8));
+            int by = y;
+            from = bitmap + (size_t) by * bitmapStride;
             to = glstate->raster.bitmap +
-                 4 * (GLint) (rx + ((ry + y) * glstate->raster.bm_width));
+                 4 * (GLint) (rx + sx + ((ry + y) * glstate->raster.bm_width));
             for (int x = sx; x < ex; ++x) {
-                int bx = floor(x / zoomx);
+                int bx = x;
                 GLubyte b = from[(bx / 8)];
                 int p = (b & (1 << (7 - (bx % 8)))) ? 1 : 0;
                 *to++ = col[0] * p;
@@ -579,11 +612,8 @@ void APIENTRY_GL4ES gl4es_glBitmap(GLsizei width,
     }
 
     // finished, move...
-    if ((glstate->raster.rPos.x + xmove) >= 0 &&
-        (glstate->raster.rPos.y + ymove) >= 0) {
-        glstate->raster.rPos.x += xmove;
-        glstate->raster.rPos.y += ymove;
-    }
+    glstate->raster.rPos.x += xmove;
+    glstate->raster.rPos.y += ymove;
     // draw in buffer...
     glstate->raster.bm_drawing = 1;
 }
@@ -691,6 +721,8 @@ void APIENTRY_GL4ES gl4es_glDrawPixels(GLsizei width,
 
 void render_raster_list(rasterlist_t *rast)
 {
+    if (!glstate->raster.rPos_valid)
+        return;
     if (rast->texture)
         gl4es_blitTexture(rast->texture, 0.f, 0.f, rast->width, rast->height,
                           rast->nwidth, rast->nheight, rast->zoomx, rast->zoomy,
@@ -698,11 +730,9 @@ void render_raster_list(rasterlist_t *rast)
                           glstate->raster.rPos.x - rast->xorig,
                           glstate->raster.rPos.y - rast->yorig,
                           (rast->bitmap) ? BLIT_ALPHA : BLIT_COLOR);
-    if (glstate->raster.rPos.x + rast->xmove >= 0 &&
-        glstate->raster.rPos.y + rast->ymove >= 0) {
-        glstate->raster.rPos.x += rast->xmove;
-        glstate->raster.rPos.y += rast->ymove;
-    }
+    /* Negative raster positions are valid (glWindowPos), so always advance. */
+    glstate->raster.rPos.x += rast->xmove;
+    glstate->raster.rPos.y += rast->ymove;
 }
 
 int map_pixelmap(GLenum map, int *wf, int **size, void **array)

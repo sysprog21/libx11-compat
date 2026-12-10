@@ -603,7 +603,7 @@ void XShapeCombineMask(Display *dpy,
             return;
 
         SDL_Renderer *srcRenderer;
-        GET_RENDERER(src, srcRenderer);
+        GET_RENDERER_READONLY(src, srcRenderer);
         if (!srcRenderer)
             return;
         SDL_Rect rect = {

@@ -2039,8 +2039,21 @@ void realize_blitenv(int alpha)
             ((alpha) ? glstate->blit->program_alpha : glstate->blit->program);
         gles_glUseProgram(glstate->gleshard->program);
     }
+    /* GLES 2 implementations may reject client-side vertex arrays. Keep the
+     * internal blit geometry in a real buffer and track it in the hardware
+     * cache so the next application draw restores its own attribute bindings.
+     */
+    LOAD_GLES(glGenBuffers);
+    LOAD_GLES(glBufferData);
+    if (!glstate->blit->vertex_buffer)
+        gles_glGenBuffers(1, &glstate->blit->vertex_buffer);
+    bindBuffer(GL_ARRAY_BUFFER, glstate->blit->vertex_buffer);
+    GLfloat vertices[16];
+    memcpy(vertices, glstate->blit->vert, sizeof(glstate->blit->vert));
+    memcpy(vertices + 8, glstate->blit->tex, sizeof(glstate->blit->tex));
+    gles_glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices,
+                      GL_STREAM_DRAW);
     // set VertexAttrib if needed
-    unboundBuffers();
     for (int i = 0; i < hardext.maxvattrib; i++) {
         vertexattrib_t *v = &glstate->gleshard->vertexattrib[i];
         // enable / disable Array if needed
@@ -2055,20 +2068,22 @@ void realize_blitenv(int alpha)
         }
         // check if new value has to be sent to hardware
         if (i < 2) {
+            const void *offset =
+                (const void *) (uintptr_t) (i == 0
+                                                ? 0
+                                                : sizeof(glstate->blit->vert));
             // array case
             if (v->size != 2 || v->type != GL_FLOAT || v->normalized != 0 ||
-                v->stride != 0 ||
-                v->pointer !=
-                    ((i == 0) ? glstate->blit->vert : glstate->blit->tex) ||
-                v->buffer != 0) {
+                v->stride != 0 || v->pointer != offset || v->buffer != NULL ||
+                v->real_buffer != glstate->blit->vertex_buffer) {
                 v->size = 2;
                 v->type = GL_FLOAT;
                 v->normalized = 0;
                 v->stride = 0;
-                v->pointer =
-                    ((i == 0) ? glstate->blit->vert : glstate->blit->tex);
-                v->buffer = 0;
-                v->real_buffer = 0;
+                v->pointer = offset;
+                v->real_pointer = offset;
+                v->buffer = NULL;
+                v->real_buffer = glstate->blit->vertex_buffer;
                 LOAD_GLES2(glVertexAttribPointer);
                 gles_glVertexAttribPointer(i, v->size, v->type, v->normalized,
                                            v->stride, v->pointer);

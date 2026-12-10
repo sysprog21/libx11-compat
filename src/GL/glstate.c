@@ -180,6 +180,7 @@ void *NewGLState(void *shared_glstate, int es2only)
     // raster & viewport
     glstate->raster.raster_zoomx = 1.0f;
     glstate->raster.raster_zoomy = 1.0f;
+    glstate->raster.rPos_valid = GL_TRUE;
     glstate->raster.map_i2i_size = 1;
     glstate->raster.map_i2r_size = 1;
     glstate->raster.map_i2g_size = 1;
@@ -325,6 +326,8 @@ void *NewGLState(void *shared_glstate, int es2only)
     // TexEnv
     for (int i = 0; i < hardext.maxtex; i++) {
         glstate->texenv[i].env.mode = GL_MODULATE;
+        glstate->texenv[i].env.combine_rgb = GL_MODULATE;
+        glstate->texenv[i].env.combine_alpha = GL_MODULATE;
         glstate->texenv[i].env.rgb_scale = 1.0f;
         glstate->texenv[i].env.alpha_scale = 1.0f;
         glstate->texenv[i].env.src0_rgb = glstate->texenv[i].env.src0_alpha =
@@ -368,6 +371,8 @@ void *NewGLState(void *shared_glstate, int es2only)
             glstate->fpe_state->texenv[i].texsrcalpha2 = FPE_SRC_CONSTANT;
             glstate->fpe_state->texenv[i].texoprgb0 = FPE_OP_SRCCOLOR;
             glstate->fpe_state->texenv[i].texoprgb1 = FPE_OP_SRCCOLOR;
+            glstate->fpe_state->texcombine[i] =
+                FPE_CR_MODULATE | (FPE_CR_MODULATE << 4);
         }
         if (globals4es.shaderblend) {
             glstate->fpe_state->blendsrcrgb = FPE_BLEND_ONE;
@@ -582,7 +587,19 @@ void DeleteGLState(void *oldstate)
     }
     // free blit GLES2 stuff
     if (state->blit) {
-        // TODO: check if should delete GL object too
+        /* The context is current here (see tearDownContext in src/glx.c), and
+         * deleting name 0 is ignored, so partially built state is safe. */
+        LOAD_GLES2(glDeleteShader);
+        LOAD_GLES2(glDeleteProgram);
+        LOAD_GLES(glDeleteBuffers);
+        gles_glDeleteShader(state->blit->pixelshader);
+        gles_glDeleteShader(state->blit->pixelshader_alpha);
+        gles_glDeleteShader(state->blit->vertexshader);
+        gles_glDeleteShader(state->blit->vertexshader_alpha);
+        gles_glDeleteProgram(state->blit->program);
+        gles_glDeleteProgram(state->blit->program_alpha);
+        if (state->blit->vertex_buffer && gles_glDeleteBuffers)
+            gles_glDeleteBuffers(1, &state->blit->vertex_buffer);
         free(state->blit);
     }
     if (!state->shared_cnt) {

@@ -412,6 +412,9 @@ static size_t pendingCloseFallbackCount = 0;
 typedef void (*DisplayCloseHook)(Display *display);
 static _Atomic DisplayCloseHook displayCloseHook;
 
+/* Set by src/glx.c at load: drops GLXPixmap links to a closing Display. */
+void (*glxDisplayClosedHook)(Display *display) = NULL;
+
 void libx11CompatSetDisplayCloseHook(void (*hook)(Display *display))
 {
     atomic_store_explicit(&displayCloseHook, hook, memory_order_release);
@@ -458,6 +461,8 @@ int XCloseDisplay(Display *display)
         atomic_load_explicit(&displayCloseHook, memory_order_acquire);
     if (closeHook)
         closeHook(display);
+    if (glxDisplayClosedHook)
+        glxDisplayClosedHook(display);
     freeExtensionStorage(display);
     freeSelectionStorage(display);
     int screenIndex;

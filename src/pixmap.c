@@ -142,6 +142,7 @@ Pixmap libx11CompatCreatePixmapWithId(Display *display,
     pixmapStruct->depth = depth;
     pixmapStruct->readback = NULL;
     pixmapStruct->readbackDirty = True;
+    atomic_init(&pixmapStruct->writeSerial, 0);
     pixmapStruct->stippleStamp = NULL;
     pixmapStruct->stampRenderer = NULL;
     pixmapStruct->stampFg = 0;

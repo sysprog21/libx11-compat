@@ -6,6 +6,7 @@ PKGCONFIG_FILES := \
     $(PKGCONFIG_DIR)/xmu.pc \
     $(PKGCONFIG_DIR)/xext.pc \
     $(PKGCONFIG_DIR)/xinerama.pc \
+    $(PKGCONFIG_DIR)/xi.pc \
     $(PKGCONFIG_DIR)/ice.pc \
     $(PKGCONFIG_DIR)/sm.pc \
     $(PKGCONFIG_DIR)/xaw7.pc \
@@ -69,6 +70,10 @@ $(PKGCONFIG_DIR)/xmu.pc: $(UPSTREAM_HEADERS_STAMP) mk/pkgconfig.mk | $(PKGCONFIG
 $(PKGCONFIG_DIR)/xext.pc: $(UPSTREAM_HEADERS_STAMP) mk/pkgconfig.mk | $(PKGCONFIG_DIR)
 	@echo "  PC      $@"
 	$(call write_pc,xext,1.0,-lXext-compat -lX11-compat,)
+
+$(PKGCONFIG_DIR)/xi.pc: $(UPSTREAM_HEADERS_STAMP) mk/pkgconfig.mk | $(PKGCONFIG_DIR)
+	@echo "  PC      $@"
+	$(call write_pc,xi,1.7,-lXi-compat -lX11-compat,)
 
 $(PKGCONFIG_DIR)/xinerama.pc: $(UPSTREAM_HEADERS_STAMP) mk/pkgconfig.mk | $(PKGCONFIG_DIR)
 	@echo "  PC      $@"
