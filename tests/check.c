@@ -2987,6 +2987,944 @@ static int test_fill_tiled(Display *display)
 }
 
 
+/* Tiled-fill edge cases from review: phase across stamp boundaries, a tile
+ * that is also the destination, extreme arc angles, tiles larger than 4096,
+ * and wide lines.
+ */
+#define BIG_DEST 200
+
+static int test_fill_tiled_limits(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    int depth = DefaultDepth(display, DefaultScreen(display));
+    Pixmap tile =
+        XCreatePixmap(display, root, TILE_W, TILE_H, (unsigned) depth);
+    Pixmap dest =
+        XCreatePixmap(display, root, BIG_DEST, BIG_DEST, (unsigned) depth);
+    CHECK(tile != None && dest != None, "limits pixmaps failed");
+    GC gc = XCreateGC(display, dest, 0, NULL);
+    GC tileGc = XCreateGC(display, tile, 0, NULL);
+    CHECK(gc && tileGc, "limits GCs failed");
+    unsigned long tilePx[TILE_H][TILE_W];
+    CHECK(make_tile(display, tile, tileGc, 0, tilePx), "limits tile failed");
+    unsigned long black = 0xFF000000ul;
+    clear_drawable(display, dest, gc, black, BIG_DEST, BIG_DEST);
+    XImage *img = XGetImage(display, dest, 0, 0, 1, 1, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "limits bg readback failed");
+    unsigned long bgPixel = XGetPixel(img, 0, 0);
+    XDestroyImage(img);
+
+    /* 1. The 4x3 tile is stamped as a 64x66 block. A fill several blocks wide
+     * and tall, started mid-block, with origins that do not line up with the
+     * block grid, must stay in phase across every block boundary.
+     */
+    static const int origins[][2] = {{0, 0}, {5, -7}, {-61, 65}, {63, 1}};
+    for (unsigned o = 0; o < sizeof origins / sizeof origins[0]; o++) {
+        int ox = origins[o][0], oy = origins[o][1];
+        clear_drawable(display, dest, gc, black, BIG_DEST, BIG_DEST);
+        XSetTile(display, gc, tile);
+        XSetFillStyle(display, gc, FillTiled);
+        XSetTSOrigin(display, gc, ox, oy);
+        XFillRectangle(display, dest, gc, 37, 29, 150, 140);
+        img = XGetImage(display, dest, 0, 0, BIG_DEST, BIG_DEST, AllPlanes,
+                        ZPixmap);
+        CHECK(img != NULL, "stamp-boundary readback failed");
+        for (int y = 0; y < BIG_DEST; y++)
+            for (int x = 0; x < BIG_DEST; x++) {
+                Bool inside = x >= 37 && x < 187 && y >= 29 && y < 169;
+                unsigned long want =
+                    inside ? tile_expect(tilePx, x, y, ox, oy) : bgPixel;
+                if (XGetPixel(img, x, y) != want) {
+                    XDestroyImage(img);
+                    CHECK(0, "tile phase broke across a stamp boundary");
+                }
+            }
+        XDestroyImage(img);
+    }
+
+    /* 2. Same through a GC clip that begins inside a stamp block. */
+    clear_drawable(display, dest, gc, black, BIG_DEST, BIG_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetTSOrigin(display, gc, 2, 3);
+    XRectangle clip = {70, 66, 100, 90};
+    XSetClipRectangles(display, gc, 0, 0, &clip, 1, Unsorted);
+    XFillRectangle(display, dest, gc, 0, 0, BIG_DEST, BIG_DEST);
+    XSetClipMask(display, gc, None);
+    img =
+        XGetImage(display, dest, 0, 0, BIG_DEST, BIG_DEST, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "clipped stamp readback failed");
+    for (int y = 0; y < BIG_DEST; y++)
+        for (int x = 0; x < BIG_DEST; x++) {
+            Bool inside = x >= 70 && x < 170 && y >= 66 && y < 156;
+            CHECK(XGetPixel(img, x, y) ==
+                      (inside ? tile_expect(tilePx, x, y, 2, 3) : bgPixel),
+                  "clip inside a stamp block broke tile phase");
+        }
+    XDestroyImage(img);
+
+    /* 3. The tile as its own destination, repeatedly and through every fill
+     * entry point: each fill must read the tile as it was before the fill and
+     * the pixmap's cached readback must reflect the result afterwards.
+     */
+    GC selfGc = XCreateGC(display, tile, 0, NULL);
+    XSetTile(display, selfGc, tile);
+    XSetFillStyle(display, selfGc, FillTiled);
+    unsigned long cur[TILE_H][TILE_W];
+    memcpy(cur, tilePx, sizeof cur);
+    XPoint whole[] = {{0, 0}, {TILE_W, 0}, {TILE_W, TILE_H}, {0, TILE_H}};
+    for (int step = 0; step < 4; step++) {
+        int how = step % 3;
+        XSetTSOrigin(display, selfGc, 1, 1);
+        if (how == 0)
+            XFillRectangle(display, tile, selfGc, 0, 0, TILE_W, TILE_H);
+        else if (how == 1)
+            XFillPolygon(display, tile, selfGc, whole, 4, Convex,
+                         CoordModeOrigin);
+        else
+            XFillArc(display, tile, selfGc, -20, -20, 80, 80, 0, 360 * 64);
+        unsigned long next[TILE_H][TILE_W];
+        for (int y = 0; y < TILE_H; y++)
+            for (int x = 0; x < TILE_W; x++)
+                next[y][x] = tile_expect(cur, x, y, 1, 1);
+        memcpy(cur, next, sizeof cur);
+        img =
+            XGetImage(display, tile, 0, 0, TILE_W, TILE_H, AllPlanes, ZPixmap);
+        CHECK(img != NULL, "self tile readback failed");
+        for (int y = 0; y < TILE_H; y++)
+            for (int x = 0; x < TILE_W; x++)
+                CHECK(XGetPixel(img, x, y) == cur[y][x],
+                      "self-tiled fill stale or not snapshot-based");
+        XDestroyImage(img);
+    }
+    /* The software raster-op route (GXxor) and a no-op must also leave the
+     * tile readable and correct.
+     */
+    XSetFunction(display, selfGc, GXnoop);
+    XFillRectangle(display, tile, selfGc, 0, 0, TILE_W, TILE_H);
+    XSetFunction(display, selfGc, GXcopy);
+    img = XGetImage(display, tile, 0, 0, TILE_W, TILE_H, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "noop self readback failed");
+    for (int y = 0; y < TILE_H; y++)
+        for (int x = 0; x < TILE_W; x++)
+            CHECK(XGetPixel(img, x, y) == cur[y][x], "GXnoop altered a tile");
+    XDestroyImage(img);
+    XSetFunction(display, selfGc, GXxor);
+    XSetTSOrigin(display, selfGc, 0, 0);
+    XFillRectangle(display, tile, selfGc, 0, 0, TILE_W, TILE_H);
+    XSetFunction(display, selfGc, GXcopy);
+    img = XGetImage(display, tile, 0, 0, TILE_W, TILE_H, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "xor self readback failed");
+    for (int y = 0; y < TILE_H; y++)
+        for (int x = 0; x < TILE_W; x++)
+            CHECK((XGetPixel(img, x, y) & 0xFFFFFFul) == 0,
+                  "x XOR x through a self tile is not zero");
+    XDestroyImage(img);
+    XFreeGC(display, selfGc);
+    CHECK(make_tile(display, tile, tileGc, 0, tilePx), "tile restore failed");
+
+    /* 4. XFillArc stores all six arguments in 16-bit wire fields. */
+    for (int pass = 0; pass < 2; pass++) {
+        int offset = pass ? -65536 : 65536;
+        Pixmap shots[2];
+        for (int k = 0; k < 2; k++) {
+            clear_drawable(display, dest, gc, black, BIG_DEST, BIG_DEST);
+            XSetFillStyle(display, gc, FillTiled);
+            XSetTSOrigin(display, gc, 1, 2);
+            XSetArcMode(display, gc, ArcPieSlice);
+            XFillArc(display, dest, gc, 20 + k * offset, 20 - k * offset,
+                     120u + k * 65536u, 100u + k * 65536u,
+                     30 * 64 + k * offset, 250 * 64 - k * offset);
+            shots[k] = XCreatePixmap(display, root, BIG_DEST, BIG_DEST,
+                                     (unsigned) depth);
+            XCopyArea(display, dest, shots[k], gc, 0, 0, BIG_DEST, BIG_DEST, 0,
+                      0);
+        }
+        XImage *a = XGetImage(display, shots[0], 0, 0, BIG_DEST, BIG_DEST,
+                              AllPlanes, ZPixmap);
+        XImage *b = XGetImage(display, shots[1], 0, 0, BIG_DEST, BIG_DEST,
+                              AllPlanes, ZPixmap);
+        CHECK(a && b, "arc argument truncation readback failed");
+        int painted = 0;
+        for (int y = 0; y < BIG_DEST; y++)
+            for (int x = 0; x < BIG_DEST; x++) {
+                painted += XGetPixel(a, x, y) != bgPixel;
+                CHECK(XGetPixel(a, x, y) == XGetPixel(b, x, y),
+                      "arc argument differs after wire truncation");
+            }
+        CHECK(painted > 2000, "arc argument truncation fixture painted too little");
+        XDestroyImage(a);
+        XDestroyImage(b);
+        XFreePixmap(display, shots[0]);
+        XFreePixmap(display, shots[1]);
+    }
+    /* A width or sweep that truncates to zero paints nothing. */
+    clear_drawable(display, dest, gc, black, BIG_DEST, BIG_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XFillArc(display, dest, gc, 20, 20, 60, 60, INT_MAX, INT_MIN);
+    XFillArc(display, dest, gc, 20, 20, 65536u, 60, 0, 360 * 64);
+    img = XGetImage(display, dest, 0, 0, BIG_DEST, BIG_DEST, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "empty arc readback failed");
+    for (int y = 0; y < BIG_DEST; y++)
+        for (int x = 0; x < BIG_DEST; x++)
+            CHECK(XGetPixel(img, x, y) == bgPixel, "empty arc painted a pixel");
+    XDestroyImage(img);
+
+    /* 5. Tiles wider than 4096 are used, not silently replaced by solid. The
+     * test tile marks columns 4097 and 4099 and the wrap to column 0.
+     */
+    enum { WIDE = 4100 };
+    Pixmap wide = XCreatePixmap(display, root, WIDE, 2, (unsigned) depth);
+    CHECK(wide != None, "wide tile creation failed");
+    GC wideGc = XCreateGC(display, wide, 0, NULL);
+    XSetForeground(display, wideGc, 0xFF204060ul);
+    XFillRectangle(display, wide, wideGc, 0, 0, WIDE, 2);
+    XSetForeground(display, wideGc, 0xFFC03020ul);
+    XDrawPoint(display, wide, wideGc, 4097, 1);
+    XSetForeground(display, wideGc, 0xFF30C020ul);
+    XDrawPoint(display, wide, wideGc, 0, 0);
+    XImage *wi = XGetImage(display, wide, 0, 0, WIDE, 2, AllPlanes, ZPixmap);
+    CHECK(wi != NULL, "wide tile readback failed");
+    unsigned long wideBase = XGetPixel(wi, 100, 0);
+    unsigned long wideMark = XGetPixel(wi, 4097, 1);
+    unsigned long wideWrap = XGetPixel(wi, 0, 0);
+    CHECK(wideBase != wideMark && wideBase != wideWrap && wideMark != wideWrap,
+          "wide tile marks not distinct");
+    XDestroyImage(wi);
+    clear_drawable(display, dest, gc, black, BIG_DEST, BIG_DEST);
+    XSetTile(display, gc, wide);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetTSOrigin(display, gc, 10 - 4097, 0);
+    XFillRectangle(display, dest, gc, 0, 0, 40, 4);
+    img = XGetImage(display, dest, 0, 0, 40, 4, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "wide tiled readback failed");
+    CHECK(XGetPixel(img, 10, 1) == wideMark, "tile column 4097 not drawn");
+    CHECK(XGetPixel(img, 10, 0) == wideBase, "wide tile row phase wrong");
+    CHECK(XGetPixel(img, 13, 0) == wideWrap, "wide tile did not wrap at 4100");
+    CHECK(XGetPixel(img, 30, 2) == XGetPixel(img, 30, 0),
+          "wide tile height phase wrong");
+    XDestroyImage(img);
+    XFreeGC(display, wideGc);
+    XFreePixmap(display, wide);
+    XSetTile(display, gc, tile);
+
+    /* 6. Wide lines honor the tile (previously a 1-pixel solid fallback). */
+    clear_drawable(display, dest, gc, black, BIG_DEST, BIG_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetTSOrigin(display, gc, -3, 5);
+    XSetLineAttributes(display, gc, 6, LineSolid, CapButt, JoinMiter);
+    XDrawLine(display, dest, gc, 20, 50, 150, 50);
+    XSetLineAttributes(display, gc, 0, LineSolid, CapButt, JoinMiter);
+    img =
+        XGetImage(display, dest, 0, 0, BIG_DEST, BIG_DEST, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "wide line readback failed");
+    int stroked = 0;
+    for (int y = 0; y < BIG_DEST; y++)
+        for (int x = 0; x < BIG_DEST; x++) {
+            unsigned long got = XGetPixel(img, x, y);
+            if (got != bgPixel) {
+                stroked++;
+                CHECK(got == tile_expect(tilePx, x, y, -3, 5),
+                      "wide tiled line pixel is not the phased tile color");
+            }
+        }
+    CHECK(stroked >= 130 * 6 - 12 && stroked <= 130 * 6 + 12,
+          "wide tiled line has wrong coverage");
+    CHECK(XGetPixel(img, 80, 47) != bgPixel &&
+              XGetPixel(img, 80, 52) != bgPixel &&
+              XGetPixel(img, 80, 44) == bgPixel &&
+              XGetPixel(img, 80, 56) == bgPixel,
+          "wide tiled line has wrong thickness");
+    XDestroyImage(img);
+
+    XFreeGC(display, tileGc);
+    XFreeGC(display, gc);
+    XFreePixmap(display, dest);
+    XFreePixmap(display, tile);
+    return 1;
+}
+
+
+/* ---- Tiled strokes: thin lines, arcs, non-GXcopy wide lines ------------- */
+
+#define STROKE_DEST 100
+
+typedef void (*StrokeDraw)(Display *display, Drawable d, GC gc);
+
+static void stroke_attrs(Display *display,
+                         GC gc,
+                         int width,
+                         int style,
+                         int cap,
+                         int join)
+{
+    static const char dashes[] = {6, 4};
+    XSetLineAttributes(display, gc, (unsigned) width, style, cap, join);
+    if (style != LineSolid)
+        XSetDashes(display, gc, 0, dashes, 2);
+}
+
+static void draw_thin_closed_polyline(Display *display, Drawable d, GC gc)
+{
+    /* Closes on its start point and runs a diagonal over existing pixels. */
+    XPoint pts[] = {{10, 10}, {50, 10}, {50, 50}, {10, 50},
+                    {10, 10}, {50, 50}, {50, 10}};
+    stroke_attrs(display, gc, 0, LineSolid, CapButt, JoinMiter);
+    XDrawLines(display, d, gc, pts, 7, CoordModeOrigin);
+}
+
+static void draw_thin_crossing_segments(Display *display, Drawable d, GC gc)
+{
+    XSegment segs[] = {{10, 10, 60, 60},
+                       {10, 60, 60, 10},
+                       {20, 20, 40, 40}, /* collinear overlap with the first */
+                       {5, 35, 70, 35},
+                       {35, 5, 35, 70}};
+    stroke_attrs(display, gc, 1, LineSolid, CapButt, JoinMiter);
+    XDrawSegments(display, d, gc, segs, 5);
+}
+
+static void draw_thin_dashed_line(Display *display, Drawable d, GC gc)
+{
+    stroke_attrs(display, gc, 0, LineOnOffDash, CapButt, JoinMiter);
+    XDrawLine(display, d, gc, 8, 20, 90, 70);
+}
+
+static void draw_wide_zigzag(Display *display, Drawable d, GC gc)
+{
+    /* Sharp miter joins and a self-crossing tail. */
+    XPoint pts[] = {{10, 70}, {30, 12}, {50, 70}, {70, 12}, {20, 40}};
+    stroke_attrs(display, gc, 7, LineSolid, CapProjecting, JoinMiter);
+    XDrawLines(display, d, gc, pts, 5, CoordModeOrigin);
+}
+
+static void draw_wide_round_segments(Display *display, Drawable d, GC gc)
+{
+    XSegment segs[] = {{10, 10, 80, 70}, {10, 70, 80, 10}, {45, 5, 45, 80}};
+    stroke_attrs(display, gc, 6, LineSolid, CapRound, JoinRound);
+    XDrawSegments(display, d, gc, segs, 3);
+}
+
+static void draw_wide_dashed(Display *display, Drawable d, GC gc)
+{
+    XPoint pts[] = {{8, 20}, {85, 20}, {85, 75}, {15, 40}};
+    stroke_attrs(display, gc, 4, LineOnOffDash, CapButt, JoinBevel);
+    XDrawLines(display, d, gc, pts, 4, CoordModeOrigin);
+}
+
+static void draw_wide_double_dash(Display *display, Drawable d, GC gc)
+{
+    stroke_attrs(display, gc, 3, LineDoubleDash, CapRound, JoinRound);
+    XDrawLine(display, d, gc, 8, 30, 90, 62);
+}
+
+static void draw_thin_arcs(Display *display, Drawable d, GC gc)
+{
+    /* One request with two independently drawn, crossing outlines. */
+    XArc arcs[] = {{10, 10, 60, 50, 0, 360 * 64},
+                   {30, 20, 40, 40, 30 * 64, 250 * 64}};
+    stroke_attrs(display, gc, 0, LineSolid, CapButt, JoinMiter);
+    XDrawArcs(display, d, gc, arcs, 2);
+}
+
+static void draw_wide_arcs(Display *display, Drawable d, GC gc)
+{
+    XArc arcs[] = {{10, 10, 70, 60, 0, 360 * 64},
+                   {30, 20, 60, 60, 40 * 64, 200 * 64}};
+    stroke_attrs(display, gc, 6, LineSolid, CapButt, JoinMiter);
+    XDrawArcs(display, d, gc, arcs, 2);
+}
+
+static void draw_thin_rectangle(Display *display, Drawable d, GC gc)
+{
+    stroke_attrs(display, gc, 0, LineSolid, CapButt, JoinMiter);
+    XDrawRectangle(display, d, gc, 12, 14, 60, 40);
+}
+
+static void draw_wide_rectangle(Display *display, Drawable d, GC gc)
+{
+    stroke_attrs(display, gc, 5, LineSolid, CapButt, JoinMiter);
+    XDrawRectangle(display, d, gc, 12, 14, 60, 40);
+}
+
+/* Draw one shape tiled three ways and compare:
+ *  - GXcopy: every stroked pixel carries the phased tile color. When
+ *    exactSolid, the stroked set also equals the solid stroke of the same
+ *    geometry (wide strokes share one rasterizer with the solid path).
+ *  - GXxor over a known base: polyline pixels read base ^ tile and every
+ *    other pixel is untouched. XDrawSegments and XDrawArcs are tested
+ *    separately because intersections are drawn once per primitive.
+ *  - the same again through a GC clip rectangle.
+ * Returns the stroked pixel count, or -1 on failure.
+ */
+static int stroke_case(Display *display,
+                       Pixmap dest,
+                       Pixmap ref,
+                       GC gc,
+                       GC refGc,
+                       unsigned long tilePx[TILE_H][TILE_W],
+                       StrokeDraw draw,
+                       Bool exactSolid,
+                       const char *name)
+{
+    enum { W = STROKE_DEST };
+    unsigned long black = 0xFF000000ul, base = 0xFF102030ul;
+    static unsigned char covered[W][W];
+    const int ox = -3, oy = 5;
+    int count = -1;
+
+    clear_drawable(display, dest, gc, black, W, W);
+    XImage *img = XGetImage(display, dest, 0, 0, 1, 1, AllPlanes, ZPixmap);
+    unsigned long bg = img ? XGetPixel(img, 0, 0) : 0;
+    if (img)
+        XDestroyImage(img);
+
+    XSetTSOrigin(display, gc, ox, oy);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetFunction(display, gc, GXcopy);
+    draw(display, dest, gc);
+    img = XGetImage(display, dest, 0, 0, W, W, AllPlanes, ZPixmap);
+    if (!img) {
+        fprintf(stderr, "stroke case %s: readback failed\n", name);
+        return -1;
+    }
+    count = 0;
+    memset(covered, 0, sizeof covered);
+    for (int y = 0; y < W; y++)
+        for (int x = 0; x < W; x++) {
+            unsigned long got = XGetPixel(img, x, y);
+            if (got == bg)
+                continue;
+            covered[y][x] = 1;
+            count++;
+            if (got != tile_expect(tilePx, x, y, ox, oy)) {
+                fprintf(stderr, "stroke case %s: pixel %d,%d is not tile\n",
+                        name, x, y);
+                XDestroyImage(img);
+                return -1;
+            }
+        }
+    XDestroyImage(img);
+
+    if (exactSolid) {
+        clear_drawable(display, ref, refGc, black, W, W);
+        XSetFillStyle(display, refGc, FillSolid);
+        XSetForeground(display, refGc, 0xFFFFFFFFul);
+        XSetBackground(display, refGc, 0xFFFFFFFFul);
+        draw(display, ref, refGc);
+        XImage *r = XGetImage(display, ref, 0, 0, W, W, AllPlanes, ZPixmap);
+        if (!r)
+            return -1;
+        for (int y = 0; y < W; y++)
+            for (int x = 0; x < W; x++)
+                if ((XGetPixel(r, x, y) != bg) != (covered[y][x] != 0)) {
+                    fprintf(stderr,
+                            "stroke case %s: tiled coverage != solid at %d,%d\n",
+                            name, x, y);
+                    XDestroyImage(r);
+                    return -1;
+                }
+        XDestroyImage(r);
+    }
+
+    if (draw == draw_thin_closed_polyline ||
+        draw == draw_thin_crossing_segments || draw == draw_wide_round_segments ||
+        draw == draw_thin_arcs || draw == draw_wide_arcs)
+        return count;
+
+    XRectangle clip = {20, 18, 50, 40};
+    for (int pass = 0; pass < 2; pass++) {
+        clear_drawable(display, dest, gc, base, W, W);
+        XSetFillStyle(display, gc, FillTiled);
+        XSetTSOrigin(display, gc, ox, oy);
+        if (pass)
+            XSetClipRectangles(display, gc, 0, 0, &clip, 1, Unsorted);
+        XSetFunction(display, gc, GXxor);
+        draw(display, dest, gc);
+        XSetFunction(display, gc, GXcopy);
+        XSetClipMask(display, gc, None);
+        img = XGetImage(display, dest, 0, 0, W, W, AllPlanes, ZPixmap);
+        if (!img)
+            return -1;
+        XImage *b = XGetImage(display, dest, W - 1, W - 1, 1, 1, AllPlanes,
+                              ZPixmap);
+        unsigned long basePx = b ? XGetPixel(b, 0, 0) : 0;
+        if (b)
+            XDestroyImage(b);
+        for (int y = 0; y < W; y++)
+            for (int x = 0; x < W; x++) {
+                Bool in = covered[y][x] != 0;
+                if (pass)
+                    in = in && x >= clip.x && x < clip.x + clip.width &&
+                         y >= clip.y && y < clip.y + clip.height;
+                unsigned long want =
+                    in ? basePx ^ tile_expect(tilePx, x, y, ox, oy) : basePx;
+                if ((XGetPixel(img, x, y) & 0xFFFFFFul) !=
+                    (want & 0xFFFFFFul)) {
+                    fprintf(stderr,
+                            "stroke case %s: GXxor%s pixel %d,%d is not "
+                            "base^tile exactly once (got %06lx want %06lx)\n",
+                            name, pass ? " clipped" : "", x, y,
+                            XGetPixel(img, x, y) & 0xFFFFFFul,
+                            want & 0xFFFFFFul);
+                    XDestroyImage(img);
+                    return -1;
+                }
+            }
+        XDestroyImage(img);
+    }
+    return count;
+}
+
+static int test_fill_tiled_strokes(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    int depth = DefaultDepth(display, DefaultScreen(display));
+    Pixmap tile =
+        XCreatePixmap(display, root, TILE_W, TILE_H, (unsigned) depth);
+    Pixmap dest = XCreatePixmap(display, root, STROKE_DEST, STROKE_DEST,
+                                (unsigned) depth);
+    Pixmap ref = XCreatePixmap(display, root, STROKE_DEST, STROKE_DEST,
+                               (unsigned) depth);
+    CHECK(tile != None && dest != None && ref != None, "stroke pixmaps");
+    GC gc = XCreateGC(display, dest, 0, NULL);
+    GC refGc = XCreateGC(display, ref, 0, NULL);
+    GC tileGc = XCreateGC(display, tile, 0, NULL);
+    CHECK(gc && refGc && tileGc, "stroke GCs");
+    unsigned long tilePx[TILE_H][TILE_W];
+    CHECK(make_tile(display, tile, tileGc, 0, tilePx), "stroke tile paint");
+    XSetTile(display, gc, tile);
+
+    static const struct {
+        const char *name;
+        StrokeDraw draw;
+        Bool exactSolid;
+        int minCover;
+    } cases[] = {
+        {"thin closed polyline", draw_thin_closed_polyline, False, 150},
+        {"thin crossing segments", draw_thin_crossing_segments, False, 200},
+        {"thin dashed line", draw_thin_dashed_line, False, 30},
+        {"wide zigzag", draw_wide_zigzag, True, 500},
+        {"wide round segments", draw_wide_round_segments, True, 800},
+        {"wide dashed", draw_wide_dashed, True, 300},
+        {"wide double dash", draw_wide_double_dash, True, 250},
+        {"thin arcs", draw_thin_arcs, False, 200},
+        {"wide arcs", draw_wide_arcs, True, 800},
+        {"thin rectangle", draw_thin_rectangle, False, 150},
+        {"wide rectangle", draw_wide_rectangle, True, 600},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        int n = stroke_case(display, dest, ref, gc, refGc, tilePx,
+                            cases[i].draw, cases[i].exactSolid, cases[i].name);
+        CHECK(n >= 0, "tiled stroke case failed (see stderr)");
+        if (n < cases[i].minCover)
+            fprintf(stderr, "stroke case %s painted only %d pixels\n",
+                    cases[i].name, n);
+        CHECK(n >= cases[i].minCover, "tiled stroke painted too little");
+    }
+
+    /* Xvfb reference: independent segments apply GXxor twice at a crossing. */
+    clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
+    XImage *crossBase = XGetImage(display, dest, 0, 0, 1, 1, AllPlanes, ZPixmap);
+    CHECK(crossBase != NULL, "segment background readback");
+    unsigned long crossBg = XGetPixel(crossBase, 0, 0);
+    XDestroyImage(crossBase);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetTSOrigin(display, gc, -3, 5);
+    XSetLineAttributes(display, gc, 0, LineSolid, CapButt, JoinMiter);
+    XSetFunction(display, gc, GXxor);
+    XSegment crossing[] = {{12, 40, 80, 40}, {40, 12, 40, 80}};
+    XDrawSegments(display, dest, gc, crossing, 2);
+    XSetFunction(display, gc, GXcopy);
+    XImage *cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST,
+                              AllPlanes, ZPixmap);
+    CHECK(cross != NULL, "crossing segment readback");
+    CHECK((XGetPixel(cross, 40, 40) & 0xFFFFFFul) ==
+              (crossBg & 0xFFFFFFul),
+          "intersecting segments did not apply XOR twice");
+    CHECK((XGetPixel(cross, 30, 40) & 0xFFFFFFul) ==
+              ((crossBg ^ tile_expect(tilePx, 30, 40, -3, 5)) & 0xFFFFFFul),
+          "nonintersecting segment pixel did not apply XOR once");
+    XDestroyImage(cross);
+
+    /* Thin polyline crossings paint twice; adjacent segment endpoints once. */
+    clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetTSOrigin(display, gc, -3, 5);
+    XSetLineAttributes(display, gc, 0, LineSolid, CapButt, JoinMiter);
+    XSetFunction(display, gc, GXxor);
+    XPoint crossingLine[] = {{12, 40}, {80, 40}, {40, 12}, {40, 80}};
+    XDrawLines(display, dest, gc, crossingLine, 4, CoordModeOrigin);
+    XSetFunction(display, gc, GXcopy);
+    cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
+                      ZPixmap);
+    CHECK(cross != NULL, "crossing polyline readback");
+    CHECK((XGetPixel(cross, 40, 40) & 0xFFFFFFul) ==
+              (crossBg & 0xFFFFFFul),
+          "nonadjacent polyline crossing did not apply XOR twice");
+    CHECK((XGetPixel(cross, 80, 40) & 0xFFFFFFul) ==
+              ((crossBg ^ tile_expect(tilePx, 80, 40, -3, 5)) & 0xFFFFFFul),
+          "adjacent polyline join did not apply XOR once");
+    XDestroyImage(cross);
+
+    /* Dash phase advances by major-axis pixels and continues through joins. */
+    clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetTSOrigin(display, gc, -3, 5);
+    const char dashPattern[] = {2, 3};
+    XSetDashes(display, gc, 1, dashPattern, 2);
+    XSetLineAttributes(display, gc, 0, LineOnOffDash, CapButt, JoinMiter);
+    XPoint dashLine[] = {{10, 10}, {13, 12}, {17, 12}};
+    XDrawLines(display, dest, gc, dashLine, 3, CoordModeOrigin);
+    cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
+                      ZPixmap);
+    CHECK(cross != NULL, "dashed polyline readback");
+    CHECK((XGetPixel(cross, 10, 10) & 0xFFFFFFul) ==
+              (tile_expect(tilePx, 10, 10, -3, 5) & 0xFFFFFFul),
+          "initial dash pixel missing");
+    CHECK((XGetPixel(cross, 13, 12) & 0xFFFFFFul) == (crossBg & 0xFFFFFFul),
+          "dash phase did not continue across join");
+    CHECK((XGetPixel(cross, 14, 12) & 0xFFFFFFul) ==
+              (tile_expect(tilePx, 14, 12, -3, 5) & 0xFFFFFFul),
+          "dash phase did not resume after join");
+    XDestroyImage(cross);
+
+    /* An off-screen prefix must not change visible rasterization or dash
+     * phase. These collinear segments differ by a multiple of the dash period
+     * before reaching the drawable, but the first exceeds 16 million steps. */
+    clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
+    clear_drawable(display, ref, refGc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
+    XSetTile(display, refGc, tile);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetFillStyle(display, refGc, FillTiled);
+    XSetTSOrigin(display, gc, -3, 5);
+    XSetTSOrigin(display, refGc, -3, 5);
+    XSetDashes(display, gc, 1, dashPattern, 2);
+    XSetDashes(display, refGc, 1, dashPattern, 2);
+    XSetLineAttributes(display, gc, 0, LineOnOffDash, CapButt, JoinMiter);
+    XSetLineAttributes(display, refGc, 0, LineOnOffDash, CapButt, JoinMiter);
+    XDrawLine(display, dest, gc, -20000000, -10000001, 20000000, 9999999);
+    XDrawLine(display, ref, refGc, -100, -51, 100, 49);
+    cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
+                      ZPixmap);
+    XImage *shortLine = XGetImage(display, ref, 0, 0, STROKE_DEST, STROKE_DEST,
+                                  AllPlanes, ZPixmap);
+    CHECK(cross && shortLine, "long dashed line readback");
+    for (int y = 0; y < STROKE_DEST; ++y)
+        for (int x = 0; x < STROKE_DEST; ++x)
+            CHECK(XGetPixel(cross, x, y) == XGetPixel(shortLine, x, y),
+                  "off-screen prefix changed line pixels or dash phase");
+    XDestroyImage(cross);
+    XDestroyImage(shortLine);
+
+    /* A tiled double dash uses the same tile for both halves. In X11 it is
+     * therefore a continuous wide stroke, including the joins and caps. */
+    clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
+    clear_drawable(display, ref, refGc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetFillStyle(display, refGc, FillTiled);
+    XSetFunction(display, gc, GXxor);
+    XSetFunction(display, refGc, GXxor);
+    XSetLineAttributes(display, gc, 9, LineDoubleDash, CapRound, JoinRound);
+    XSetLineAttributes(display, refGc, 9, LineSolid, CapRound, JoinRound);
+    XPoint wideLine[] = {{12, 12}, {60, 25}, {25, 65}, {80, 80}};
+    XDrawLines(display, dest, gc, wideLine, 4, CoordModeOrigin);
+    XDrawLines(display, ref, refGc, wideLine, 4, CoordModeOrigin);
+    cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
+                      ZPixmap);
+    shortLine = XGetImage(display, ref, 0, 0, STROKE_DEST, STROKE_DEST,
+                          AllPlanes, ZPixmap);
+    CHECK(cross && shortLine, "tiled double dash readback");
+    for (int y = 0; y < STROKE_DEST; ++y)
+        for (int x = 0; x < STROKE_DEST; ++x)
+            CHECK(XGetPixel(cross, x, y) == XGetPixel(shortLine, x, y),
+                  "tiled double dash differs from continuous stroke");
+    XDestroyImage(cross);
+    XDestroyImage(shortLine);
+    XSetFunction(display, gc, GXcopy);
+    XSetFunction(display, refGc, GXcopy);
+
+    /* A solid wide XOR line applies the plane mask to its entire coverage. */
+    clear_drawable(display, dest, gc, 0xFF203040ul, STROKE_DEST, STROKE_DEST);
+    XSetFillStyle(display, gc, FillSolid);
+    XSetForeground(display, gc, 0xABCDEFul);
+    XSetFunction(display, gc, GXxor);
+    XSetPlaneMask(display, gc, 0x00FF00ul);
+    XSetLineAttributes(display, gc, 9, LineSolid, CapButt, JoinMiter);
+    XDrawLine(display, dest, gc, 10, 20, 30, 20);
+    cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
+                      ZPixmap);
+    CHECK(cross != NULL, "solid wide XOR readback");
+    CHECK((XGetPixel(cross, 15, 16) & 0xFFFFFFul) == 0x20FD40ul,
+          "wide XOR did not cover upper edge with plane mask");
+    CHECK((XGetPixel(cross, 15, 24) & 0xFFFFFFul) == 0x20FD40ul,
+          "wide XOR did not cover lower edge with plane mask");
+    CHECK((XGetPixel(cross, 30, 20) & 0xFFFFFFul) == 0x203040ul,
+          "butt cap included its far endpoint");
+    XDestroyImage(cross);
+    XSetFunction(display, gc, GXcopy);
+    XSetPlaneMask(display, gc, AllPlanes);
+
+    /* Wide segments are independent, while a polyline's overlapping coverage
+     * is combined before applying XOR. */
+    clear_drawable(display, dest, gc, 0xFF203040ul, STROKE_DEST, STROKE_DEST);
+    XSetFillStyle(display, gc, FillSolid);
+    XSetForeground(display, gc, 0xABCDEFul);
+    XSetFunction(display, gc, GXxor);
+    XSetPlaneMask(display, gc, 0x00FF00ul);
+    XSetLineAttributes(display, gc, 9, LineSolid, CapButt, JoinMiter);
+    XSegment wideSegments[] = {{10, 30, 80, 30}, {40, 10, 40, 80}};
+    XDrawSegments(display, dest, gc, wideSegments, 2);
+    cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
+                      ZPixmap);
+    CHECK(cross != NULL, "wide segment XOR readback");
+    CHECK((XGetPixel(cross, 40, 30) & 0xFFFFFFul) == 0x203040ul,
+          "overlapping wide segments did not apply XOR twice");
+    CHECK((XGetPixel(cross, 20, 27) & 0xFFFFFFul) == 0x20FD40ul,
+          "wide segment raster operation missed covered pixels");
+    XDestroyImage(cross);
+    XSetFunction(display, gc, GXcopy);
+    XSetPlaneMask(display, gc, AllPlanes);
+    clear_drawable(display, dest, gc, 0xFF203040ul, STROKE_DEST, STROKE_DEST);
+    XSetForeground(display, gc, 0xABCDEFul);
+    XSetFunction(display, gc, GXxor);
+    XSetPlaneMask(display, gc, 0x00FF00ul);
+    XPoint wideCrossing[] = {{10, 30}, {80, 30}, {40, 10}, {40, 80}};
+    XDrawLines(display, dest, gc, wideCrossing, 4, CoordModeOrigin);
+    cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
+                      ZPixmap);
+    CHECK(cross != NULL, "wide polyline XOR readback");
+    CHECK((XGetPixel(cross, 40, 30) & 0xFFFFFFul) == 0x20FD40ul,
+          "wide polyline crossing did not apply XOR once");
+    XDestroyImage(cross);
+    XSetFunction(display, gc, GXcopy);
+    XSetPlaneMask(display, gc, AllPlanes);
+
+    /* Width one is a wide X11 stroke: a butt cap excludes its far endpoint. */
+    clear_drawable(display, dest, gc, 0xFF203040ul, STROKE_DEST, STROKE_DEST);
+    XSetFillStyle(display, gc, FillSolid);
+    XSetForeground(display, gc, 0xABCDEFul);
+    XSetFunction(display, gc, GXxor);
+    XSetPlaneMask(display, gc, 0x00FF00ul);
+    XSetLineAttributes(display, gc, 1, LineSolid, CapButt, JoinMiter);
+    XDrawLine(display, dest, gc, 10, 20, 30, 20);
+    cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
+                      ZPixmap);
+    CHECK(cross != NULL, "width-one line readback");
+    CHECK((XGetPixel(cross, 29, 20) & 0xFFFFFFul) == 0x20FD40ul,
+          "width-one line did not cover the last interior pixel");
+    CHECK((XGetPixel(cross, 30, 20) & 0xFFFFFFul) == 0x203040ul,
+          "width-one butt cap included its far endpoint");
+    XDestroyImage(cross);
+    XSetFunction(display, gc, GXcopy);
+    XSetPlaneMask(display, gc, AllPlanes);
+
+    /* Wide rectangle outlines must retain their width under masked XOR. */
+    clear_drawable(display, dest, gc, 0xFF203040ul, STROKE_DEST, STROKE_DEST);
+    XSetFillStyle(display, gc, FillSolid);
+    XSetForeground(display, gc, 0xABCDEFul);
+    XSetFunction(display, gc, GXxor);
+    XSetPlaneMask(display, gc, 0x00FF00ul);
+    XSetLineAttributes(display, gc, 9, LineSolid, CapButt, JoinMiter);
+    XDrawRectangle(display, dest, gc, 10, 10, 40, 30);
+    cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
+                      ZPixmap);
+    CHECK(cross != NULL, "wide rectangle XOR readback");
+    CHECK((XGetPixel(cross, 20, 7) & 0xFFFFFFul) == 0x20FD40ul,
+          "wide rectangle did not cover its outer stroke");
+    CHECK((XGetPixel(cross, 10, 10) & 0xFFFFFFul) == 0x20FD40ul,
+          "wide rectangle corner did not apply XOR once");
+    CHECK((XGetPixel(cross, 30, 25) & 0xFFFFFFul) == 0x203040ul,
+          "wide rectangle filled its interior");
+    XDestroyImage(cross);
+    XSetFunction(display, gc, GXcopy);
+    XSetPlaneMask(display, gc, AllPlanes);
+    clear_drawable(display, dest, gc, 0xFF203040ul, STROKE_DEST, STROKE_DEST);
+    XSetForeground(display, gc, 0xABCDEFul);
+    XSetFunction(display, gc, GXxor);
+    XSetPlaneMask(display, gc, 0x00FF00ul);
+    XSetLineAttributes(display, gc, 5, LineSolid, CapButt, JoinMiter);
+    XDrawRectangle(display, dest, gc, 10, 10, 3, 12);
+    cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
+                      ZPixmap);
+    CHECK(cross != NULL, "narrow wide rectangle readback");
+    CHECK((XGetPixel(cross, 11, 16) & 0xFFFFFFul) == 0x203040ul,
+          "overlapping rectangle sides did not apply XOR twice");
+    CHECK((XGetPixel(cross, 9, 16) & 0xFFFFFFul) == 0x20FD40ul,
+          "rectangle side did not apply XOR once");
+    XDestroyImage(cross);
+    XSetFunction(display, gc, GXcopy);
+    XSetPlaneMask(display, gc, AllPlanes);
+
+    /* Repeated solid chord fills with XOR must restore the original pixels. */
+    clear_drawable(display, dest, gc, 0xFF203040ul, STROKE_DEST, STROKE_DEST);
+    XSetFillStyle(display, gc, FillSolid);
+    XSetForeground(display, gc, 0xABCDEFul);
+    XSetFunction(display, gc, GXxor);
+    XSetPlaneMask(display, gc, 0x00FF00ul);
+    XSetArcMode(display, gc, ArcChord);
+    XFillArc(display, dest, gc, 10, 10, 50, 40, 10 * 64, 0);
+    /* X11's scan conversion leaves one-pixel-wide odd-height arcs empty. */
+    XFillArc(display, dest, gc, 10, 10, 1, 21, 0, 360 * 64);
+    XImage *emptyArc = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST,
+                                 AllPlanes, ZPixmap);
+    CHECK(emptyArc != NULL, "empty arc readback");
+    for (int y = 0; y < STROKE_DEST; ++y)
+        for (int x = 0; x < STROKE_DEST; ++x)
+            CHECK((XGetPixel(emptyArc, x, y) & 0xFFFFFFul) == 0x203040ul,
+                  "empty arc painted pixels");
+    XDestroyImage(emptyArc);
+    XFillArc(display, dest, gc, 10, 10, 50, 40, 10 * 64, 210 * 64);
+    XImage *arcOnce = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST,
+                                AllPlanes, ZPixmap);
+    CHECK(arcOnce != NULL, "solid XOR arc first readback");
+    int arcChanged = 0;
+    for (int y = 0; y < STROKE_DEST; ++y)
+        for (int x = 0; x < STROKE_DEST; ++x)
+            if ((XGetPixel(arcOnce, x, y) & 0xFFFFFFul) != 0x203040ul)
+                ++arcChanged;
+    CHECK(arcChanged > 0, "solid XOR arc did not paint");
+    XDestroyImage(arcOnce);
+    XFillArc(display, dest, gc, 10, 10, 50, 40, 10 * 64, 210 * 64);
+    arcOnce = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST,
+                        AllPlanes, ZPixmap);
+    CHECK(arcOnce != NULL, "solid XOR arc second readback");
+    for (int y = 0; y < STROKE_DEST; ++y)
+        for (int x = 0; x < STROKE_DEST; ++x)
+            CHECK((XGetPixel(arcOnce, x, y) & 0xFFFFFFul) == 0x203040ul,
+                  "solid XOR arc did not restore background");
+    XDestroyImage(arcOnce);
+    XSetFunction(display, gc, GXcopy);
+    XSetPlaneMask(display, gc, AllPlanes);
+    XSetArcMode(display, gc, ArcPieSlice);
+
+    /* Xvfb reference: identical arcs in one request cancel under GXxor. */
+    clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetLineAttributes(display, gc, 0, LineSolid, CapButt, JoinMiter);
+    XSetFunction(display, gc, GXxor);
+    XArc duplicateArcs[] = {{20, 20, 40, 40, 0, 360 * 64},
+                            {20, 20, 40, 40, 0, 360 * 64}};
+    XDrawArcs(display, dest, gc, duplicateArcs, 2);
+    XSetFunction(display, gc, GXcopy);
+    XImage *arcs = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST,
+                             AllPlanes, ZPixmap);
+    CHECK(arcs != NULL, "duplicate arcs readback");
+    for (int y = 0; y < STROKE_DEST; ++y)
+        for (int x = 0; x < STROKE_DEST; ++x)
+            CHECK((XGetPixel(arcs, x, y) & 0xFFFFFFul) ==
+                      (crossBg & 0xFFFFFFul),
+                  "duplicate arcs did not apply XOR twice");
+    XDestroyImage(arcs);
+
+    /* Exact thin geometry: a horizontal and a 45 degree line paint exactly
+     * their pixels (endpoints included), and a shallow line paints one pixel
+     * per column.
+     */
+    unsigned long black = 0xFF000000ul;
+    clear_drawable(display, dest, gc, black, STROKE_DEST, STROKE_DEST);
+    XImage *bgImg = XGetImage(display, dest, 0, 0, 1, 1, AllPlanes, ZPixmap);
+    CHECK(bgImg != NULL, "thin geometry bg readback");
+    unsigned long bg = XGetPixel(bgImg, 0, 0);
+    XDestroyImage(bgImg);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetTSOrigin(display, gc, 1, 2);
+    XSetLineAttributes(display, gc, 0, LineSolid, CapButt, JoinMiter);
+    XDrawLine(display, dest, gc, 10, 20, 40, 20);
+    XDrawLine(display, dest, gc, 50, 5, 80, 35);
+    XDrawLine(display, dest, gc, 10, 60, 90, 70);
+    XImage *img = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST,
+                            AllPlanes, ZPixmap);
+    CHECK(img != NULL, "thin geometry readback");
+    int hLine = 0, dLine = 0, shallow = 0, other = 0;
+    int perColumn[STROKE_DEST] = {0};
+    for (int y = 0; y < STROKE_DEST; y++)
+        for (int x = 0; x < STROKE_DEST; x++) {
+            if (XGetPixel(img, x, y) == bg)
+                continue;
+            CHECK(XGetPixel(img, x, y) == tile_expect(tilePx, x, y, 1, 2),
+                  "thin tiled line pixel is not the phased tile color");
+            if (y == 20 && x >= 10 && x <= 40)
+                hLine++;
+            else if (x >= 50 && x <= 80 && y - 5 == x - 50)
+                dLine++;
+            else if (x >= 10 && x <= 90 && y >= 60 && y <= 70) {
+                shallow++;
+                perColumn[x]++;
+            } else
+                other++;
+        }
+    XDestroyImage(img);
+    CHECK(hLine == 31, "thin horizontal tiled line has wrong length");
+    CHECK(dLine == 31, "thin diagonal tiled line has wrong length");
+    CHECK(shallow == 81 && other == 0, "thin shallow tiled line coverage");
+    for (int x = 10; x <= 90; x++)
+        CHECK(perColumn[x] == 1, "shallow tiled line is not 1 pixel/column");
+
+    /* A tiled XDrawLine under a depth-mismatched tile raises BadMatch and
+     * draws nothing, as the fills do.
+     */
+    Pixmap bitmap = XCreatePixmap(display, root, 2, 2, 1);
+    CHECK(bitmap != None, "depth-1 stroke tile");
+    GC badGc = XCreateGC(display, dest, 0, NULL);
+    XSetTile(display, badGc, bitmap);
+    XSetFillStyle(display, badGc, FillTiled);
+    clear_drawable(display, dest, gc, black, STROKE_DEST, STROKE_DEST);
+    int (*oldHandler)(Display *, XErrorEvent *) =
+        XSetErrorHandler(tile_error_handler);
+    tileErrorCount = 0;
+    XSetLineAttributes(display, badGc, 3, LineSolid, CapButt, JoinMiter);
+    XDrawLine(display, dest, badGc, 5, 5, 60, 40);
+    XDrawArc(display, dest, badGc, 5, 5, 40, 40, 0, 360 * 64);
+    XSync(display, False);
+    XSetErrorHandler(oldHandler);
+    CHECK(tileErrorCount == 2 && tileErrorCode == BadMatch,
+          "mismatched tile depth did not raise BadMatch for strokes");
+    img = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
+                    ZPixmap);
+    CHECK(img != NULL, "BadMatch stroke readback");
+    for (int y = 0; y < STROKE_DEST; y++)
+        for (int x = 0; x < STROKE_DEST; x++)
+            CHECK(XGetPixel(img, x, y) == bg, "BadMatch stroke still drew");
+    XDestroyImage(img);
+    XFreeGC(display, badGc);
+    XFreePixmap(display, bitmap);
+
+    /* A window renderer takes the same tiled strokes. */
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 80, 60, 0, 0, black);
+    CHECK(win != None, "stroke window");
+    XMapWindow(display, win);
+    XSync(display, False);
+    GC wgc = XCreateGC(display, win, 0, NULL);
+    XSetTile(display, wgc, tile);
+    XSetFillStyle(display, wgc, FillTiled);
+    XSetTSOrigin(display, wgc, 2, 1);
+    XSetLineAttributes(display, wgc, 5, LineSolid, CapButt, JoinMiter);
+    XSetFunction(display, wgc, GXcopy);
+    XDrawLine(display, win, wgc, 10, 30, 70, 30);
+    img = XGetImage(display, win, 0, 0, 80, 60, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "window stroke readback");
+    for (int x = 10; x < 70; x++)
+        for (int y = 28; y <= 32; y++)
+            CHECK(XGetPixel(img, x, y) == tile_expect(tilePx, x, y, 2, 1),
+                  "tiled wide line in a window is not the phased tile");
+    CHECK(XGetPixel(img, 40, 27) == XGetPixel(img, 40, 40) &&
+              XGetPixel(img, 40, 33) == XGetPixel(img, 40, 40) &&
+              XGetPixel(img, 40, 32) != XGetPixel(img, 40, 40),
+          "window tiled line has the wrong thickness");
+    XDestroyImage(img);
+    XFreeGC(display, wgc);
+    XDestroyWindow(display, win);
+
+    XFreeGC(display, tileGc);
+    XFreeGC(display, refGc);
+    XFreeGC(display, gc);
+    XFreePixmap(display, ref);
+    XFreePixmap(display, dest);
+    XFreePixmap(display, tile);
+    return 1;
+}
+
+
 static int test_drawables_and_gcs(Display *display)
 {
     Window root = RootWindow(display, DefaultScreen(display));
@@ -15939,7 +16877,9 @@ int main(void)
     run_test("pixmaps", test_pixmaps);
     run_test("drawables_and_gcs", test_drawables_and_gcs);
     run_test("fill_tiled", test_fill_tiled);
+    run_test("fill_tiled_limits", test_fill_tiled_limits);
     run_test("eccentric_arc_coverage", test_eccentric_arc_coverage);
+    run_test("fill_tiled_strokes", test_fill_tiled_strokes);
     run_test("drawing_coverage", test_drawing_coverage);
     run_test("gxxor_self_inverse", test_gxxor_self_inverse);
     run_test("pixmap_readback_cache", test_pixmap_readback_cache);

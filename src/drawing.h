@@ -144,6 +144,9 @@ Bool fillRectsWithStyle(SDL_Renderer *renderer,
                         Drawable d,
                         const SDL_Rect *rects,
                         int count);
+Bool fillRectsWithForeground(SDL_Renderer *renderer, GC gc, Drawable d,
+                             const SDL_Rect *rects, int count,
+                             unsigned long foreground);
 
 void markPixmapReadbackDirty(Drawable drawable);
 /* Optional GLX hook; called before an X operation writes a pixmap. */

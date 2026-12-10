@@ -116,7 +116,7 @@ check-tile-rops-reference: $(OUT)/tests/probe-tile-rops-system $(OUT)/tests/prob
 
 # Keep the system-Xlib and compat binaries separate. SDL diagnostics go to
 # stderr, so they cannot contaminate a reference run's pixel stream.
-define arc_reference
+define raster_reference
 $(OUT)/tests/probe-$(1)-system: tests/$(2).c | $(OUT)
 	@mkdir -p $$(dir $$@)
 	@echo "  CC      $$< (system X11 $(1))"
@@ -145,15 +145,25 @@ check-$(1)-reference: $(OUT)/tests/probe-$(1)-system $(OUT)/tests/probe-$(1)-com
 	    done
 endef
 
-$(eval $(call arc_reference,arcs,probe-polygon-reference,-DPROBE_ARCS))
-$(eval $(call arc_reference,solid-arcs,probe-polygon-reference,-DPROBE_ARCS -DPROBE_ARC_SOLID))
-$(eval $(call arc_reference,arc-rops,probe-polygon-reference,-DPROBE_ARCS -DPROBE_ARC_ROPS))
-$(eval $(call arc_reference,arc-cardinal,probe-polygon-reference,-DPROBE_ARC_CARDINAL))
-$(eval $(call arc_reference,arc-horizontal,probe-polygon-reference,-DPROBE_ARC_HORIZONTAL))
-$(eval $(call arc_reference,arc-grid,probe-arc-grid))
-$(eval $(call arc_reference,arc-large,probe-arc-large))
-$(eval $(call arc_reference,arc-noncardinal,probe-arc-large,-DPROBE_ARC_NONCARDINAL))
-$(eval $(call arc_reference,ellipses,probe-polygon-reference,-DPROBE_ELLIPSES))
+$(eval $(call raster_reference,arcs,probe-polygon-reference,-DPROBE_ARCS))
+$(eval $(call raster_reference,solid-arcs,probe-polygon-reference,-DPROBE_ARCS -DPROBE_ARC_SOLID))
+$(eval $(call raster_reference,arc-rops,probe-polygon-reference,-DPROBE_ARCS -DPROBE_ARC_ROPS))
+$(eval $(call raster_reference,arc-cardinal,probe-polygon-reference,-DPROBE_ARC_CARDINAL))
+$(eval $(call raster_reference,arc-horizontal,probe-polygon-reference,-DPROBE_ARC_HORIZONTAL))
+$(eval $(call raster_reference,arc-grid,probe-arc-grid))
+$(eval $(call raster_reference,arc-large,probe-arc-large))
+$(eval $(call raster_reference,arc-noncardinal,probe-arc-large,-DPROBE_ARC_NONCARDINAL))
+$(eval $(call raster_reference,ellipses,probe-polygon-reference,-DPROBE_ELLIPSES))
+$(eval $(call raster_reference,stroke,probe-polygon-reference,-DPROBE_STROKES))
+$(eval $(call raster_reference,wide-groups,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_GROUPS))
+$(eval $(call raster_reference,wide-rects,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_RECTS))
+$(eval $(call raster_reference,wide-tiled-rects,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_RECTS -DPROBE_WIDE_RECTS_TILED))
+$(eval $(call raster_reference,wide-variants,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_VARIANTS))
+$(eval $(call raster_reference,thin-polyline,probe-polygon-reference,-DPROBE_THIN_POLYLINES))
+$(eval $(call raster_reference,dashed-polyline,probe-polygon-reference,-DPROBE_DASHED_POLYLINES))
+$(eval $(call raster_reference,wide-patterns,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_PATTERNS))
+$(eval $(call raster_reference,wide-dashed-groups,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_PATTERNS -DPROBE_WIDE_DASHED_GROUPS))
+$(eval $(call raster_reference,wide-joins,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_JOINS))
 
 $(XCB_REFERENCE_BIN): tests/probe-system-xcb.c | $(OUT)
 	@mkdir -p $(dir $@)

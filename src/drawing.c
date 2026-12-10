@@ -3675,6 +3675,12 @@ static Bool shouldUsePathArc(GC gc,
                              unsigned int height)
 {
     GraphicContext *gContext = GET_GC(gc);
+
+    /* A tiled outline needs the tile painted per covered pixel, which only the
+     * stroke accelerator does (any width, any function).
+     */
+    if (gContext->fillStyle == FillTiled)
+        return True;
     if (gContext->function != GXcopy)
         return False;
     /* Stroke path handles wide lines and dashing; the legacy point-spray loop
@@ -3889,6 +3895,7 @@ typedef struct {
     int w, h, pitchPixels;
     int originX, originY;
     Uint32 depthMask;
+    Bool transparentZeros;
 } TileSource;
 
 static int tilePhase(int64_t coordinate, int origin, int period)
@@ -3961,6 +3968,8 @@ static Bool rasterOpRectImpl(SDL_Renderer *renderer,
                     src = tileRow[tx++];
                     if (tx == tile->w)
                         tx = 0;
+                    if (tile->transparentZeros && src == 0)
+                        continue;
                 }
                 row[px] = applyRasterFunctionBits(function, mask, src, row[px]);
             }
@@ -5033,6 +5042,12 @@ static int drawArcOnRenderer(SDL_Renderer *renderer,
                 return 1;
         }
     }
+
+    /* The point-spray fallback below cannot sample a tile: report failure
+     * instead of painting the foreground color.
+     */
+    if (gContext->fillStyle == FillTiled)
+        return 0;
     applySdlDrawState(renderer, gc, SDL_BLENDMODE_BLEND, gContext->foreground);
     double rx = width / 2.0, ry = height / 2.0;
     if (rx <= 0.0 || ry <= 0.0)
@@ -5088,6 +5103,8 @@ int XDrawArc(Display *display,
         handleError(0, display, d, 0, BadDrawable, 0);
         return 0;
     }
+    if (!tileFillUsable(display, d, gc))
+        return 0;
     SDL_Rect arcBbox = arcDamageRect(x, y, width, height, arcStrokePad(gc));
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &arcBbox);
@@ -5096,6 +5113,8 @@ int XDrawArc(Display *display,
     shapeGuardEnd(&sg);
     if (result)
         presentDrawableRectIfVisible(d, &arcBbox);
+    else if (GET_GC(gc)->fillStyle == FillTiled)
+        handleError(0, display, d, 0, BadAlloc, 0);
     return result;
 }
 
@@ -5116,10 +5135,15 @@ int XDrawArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
         handleError(0, display, d, 0, BadDrawable, 0);
         return 0;
     }
+    if (!tileFillUsable(display, d, gc))
+        return 0;
     SDL_Rect arcsBbox = arcsUnionBbox(arcs, n_arcs, arcStrokePad(gc));
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &arcsBbox);
-    Bool canBatchPath = True;
+    /* Separate arcs are independent primitives. In particular overlapping
+     * arcs must each apply a non-idempotent raster operation such as XOR. */
+    Bool canBatchPath = GET_GC(gc)->fillStyle != FillTiled ||
+                        GET_GC(gc)->function == GXcopy;
     for (int i = 0; i < n_arcs; i++) {
         if (!shouldUsePathArc(gc, arcs[i].width, arcs[i].height)) {
             canBatchPath = False;
@@ -5150,6 +5174,7 @@ int XDrawArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
                                arcs[i].width, arcs[i].height, arcs[i].angle1,
                                arcs[i].angle2)) {
             shapeGuardEnd(&sg);
+            handleError(0, display, d, 0, BadAlloc, 0);
             return 0;
         }
     }
@@ -5553,50 +5578,59 @@ int XDrawSegments(Display *display,
         return 0;
     }
     GraphicContext *gContext = GET_GC(gc);
+    if (!tileFillUsable(display, d, gc))
+        return 0;
     SDL_Rect segUnion =
         segmentsUnionBbox(segments, nsegments, gContext->lineWidth);
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &segUnion);
-    if (gContext->function == GXcopy && gContext->lineStyle != LineSolid) {
+    if (gContext->fillStyle == FillTiled) {
+        /* XDrawSegments paints each segment independently: intersecting
+         * segments apply the raster operation once for each segment. */
         Bool ok = True;
-        for (int i = 0; ok && i < nsegments; i++)
+        for (int i = 0; ok && i < nsegments; i++) {
+            if (gContext->lineWidth == 0) {
+                SDL_Point pair[] = {{segments[i].x1, segments[i].y1},
+                                    {segments[i].x2, segments[i].y2}};
+                ok = rasterThinPolyline(renderer, d, gc, pair, 2);
+                continue;
+            }
+            Path path;
+            if (!pathInit(&path)) {
+                ok = False;
+                break;
+            }
+            ok = pathMoveTo(&path, segments[i].x1, segments[i].y1) &&
+                 pathLineTo(&path, segments[i].x2, segments[i].y2) &&
+                 rasterStrokePathOnRenderer(renderer, d, gc, &path);
+            pathFree(&path);
+        }
+        shapeGuardEnd(&sg);
+        if (!ok) {
+            handleError(0, display, d, 0, BadAlloc, 0);
+            return 0;
+        }
+        repaintSegmentDamage(display, d, segments, nsegments,
+                             gContext->lineWidth);
+        return 1;
+    }
+    if (gContext->lineWidth > 0 || gContext->lineStyle != LineSolid ||
+        gContext->fillStyle != FillSolid) {
+        /* Each XDrawSegments segment is an independent primitive, so overlap
+         * must apply non-idempotent raster operations once per segment. */
+        Bool ok = True;
+        for (int i = 0; ok && i < nsegments; ++i)
             ok = strokeLineOnRenderer(renderer, d, gc, segments[i].x1,
                                       segments[i].y1, segments[i].x2,
                                       segments[i].y2);
         shapeGuardEnd(&sg);
-        if (ok) {
-            repaintSegmentDamage(display, d, segments, nsegments,
-                                 gContext->lineWidth);
-            return 1;
+        if (!ok) {
+            handleError(0, display, d, 0, BadAlloc, 0);
+            return 0;
         }
-        return 0;
-    }
-    if (gContext->function == GXcopy && gContext->lineWidth > 1) {
-        Path path;
-        if (pathInit(&path)) {
-            Bool ok = True;
-            for (int i = 0; ok && i < nsegments; i++) {
-                ok = pathMoveTo(&path, segments[i].x1, segments[i].y1) &&
-                     pathLineTo(&path, segments[i].x2, segments[i].y2);
-            }
-            if (ok)
-                ok = rasterStrokePathOnRenderer(renderer, d, gc, &path);
-            pathFree(&path);
-            if (ok) {
-                shapeGuardEnd(&sg);
-                repaintSegmentDamage(display, d, segments, nsegments,
-                                     gContext->lineWidth);
-                return 1;
-            }
-        }
-
-        /* Wide-stroke path failed (most likely pathInit OOM). The fallback
-         * below renders each segment with SDL_RenderDrawLine, which is
-         * single-pixel only; flag the silent lineWidth downgrade.
-         */
-        LOG("%s: wide-stroke rasterizer failed; falling back to 1-pixel "
-            "lines (lineWidth=%d)\n",
-            __func__, gContext->lineWidth);
+        repaintSegmentDamage(display, d, segments, nsegments,
+                             gContext->lineWidth);
+        return 1;
     }
     if (gContext->function != GXcopy) {
         int clipCount = getGcClipIterationCount(gc, d);
@@ -5655,12 +5689,30 @@ int XDrawLine(Display *display,
         return 0;
     }
     GraphicContext *gContext = GET_GC(gc);
+    if (!tileFillUsable(display, d, gc))
+        return 0;
     SDL_Rect damage = lineDamageRect(x1, y1, x2, y2, gContext->lineWidth);
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &damage);
-    Bool wideStrokeWanted =
-        gContext->function == GXcopy &&
-        (gContext->lineWidth > 1 || gContext->lineStyle != LineSolid);
+    Bool thinSolid = gContext->lineWidth == 0 &&
+                     gContext->lineStyle == LineSolid &&
+                     gContext->fillStyle == FillSolid;
+    if (gContext->fillStyle == FillTiled || thinSolid) {
+        SDL_Point pair[] = {{x1, y1}, {x2, y2}};
+        Bool ok = gContext->lineWidth == 0
+                      ? rasterThinPolyline(renderer, d, gc, pair, 2)
+                      : strokeLineOnRenderer(renderer, d, gc, x1, y1, x2, y2);
+        shapeGuardEnd(&sg);
+        if (!ok) {
+            handleError(0, display, d, 0, BadAlloc, 0);
+            return 0;
+        }
+        repaintMappedChildrenInRect(display, d, &damage);
+        return 1;
+    }
+    Bool wideStrokeWanted = gContext->lineWidth > 0 ||
+                            gContext->lineStyle != LineSolid ||
+                            gContext->fillStyle != FillSolid;
     if (wideStrokeWanted &&
         strokeLineOnRenderer(renderer, d, gc, x1, y1, x2, y2)) {
         shapeGuardEnd(&sg);
@@ -5764,12 +5816,39 @@ int XDrawLines(Display *display,
         sdlPoints[i].y = clampToInt(accY);
     }
     GraphicContext *gContext = GET_GC(gc);
+    if (!tileFillUsable(display, d, gc)) {
+        free(heapPoints);
+        return 0;
+    }
     SDL_Rect lineDamage =
         polylineDamageRect(sdlPoints, npoints, gContext->lineWidth);
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &lineDamage);
-    if (gContext->function == GXcopy &&
-        (gContext->lineWidth > 1 || gContext->lineStyle != LineSolid)) {
+    if (gContext->fillStyle == FillTiled) {
+        Bool ok;
+        if (gContext->lineWidth == 0) {
+            ok = rasterThinPolyline(renderer, d, gc, sdlPoints, npoints);
+        } else {
+            Path path;
+            ok = pathInit(&path) &&
+                 pathMoveTo(&path, sdlPoints[0].x, sdlPoints[0].y);
+            for (int i = 1; ok && i < npoints; i++)
+                ok = pathLineTo(&path, sdlPoints[i].x, sdlPoints[i].y);
+            if (ok)
+                ok = rasterStrokePathOnRenderer(renderer, d, gc, &path);
+            pathFree(&path);
+        }
+        shapeGuardEnd(&sg);
+        free(heapPoints);
+        if (!ok) {
+            handleError(0, display, d, 0, BadAlloc, 0);
+            return 0;
+        }
+        repaintMappedChildrenInRect(display, d, &lineDamage);
+        return 1;
+    }
+    if (gContext->lineWidth > 0 || gContext->lineStyle != LineSolid ||
+        gContext->fillStyle != FillSolid) {
         Path path;
         if (pathInit(&path)) {
             Bool ok = pathMoveTo(&path, sdlPoints[0].x, sdlPoints[0].y);
@@ -6536,6 +6615,42 @@ int XCopyArea(Display *display,
     return 1;
 }
 
+/* Xorg's miPolyRectangle decomposes solid mitered outlines into independent
+ * rectangles; their overlap matters for XOR. Copyright and permission notices
+ * for that algorithm appear above appendFullEllipse. */
+static Bool drawMiteredRectangle(SDL_Renderer *renderer, Drawable d, GC gc,
+                                 int x, int y, unsigned int width,
+                                 unsigned int height)
+{
+    int64_t line = GET_GC(gc)->lineWidth;
+    int64_t before = line / 2, after = line - before;
+    SDL_Rect rects[4];
+    int count;
+    if ((int64_t) height < line || (int64_t) width < before) {
+        rects[0] = (SDL_Rect){
+            .x = clampToInt((int64_t) x - (height ? before : 0)),
+            .y = clampToInt((int64_t) y - (width ? before : 0)),
+            .w = clampToInt((int64_t) width + (height ? line : 0)),
+            .h = clampToInt((int64_t) height + (width ? line : 0)),
+        };
+        count = 1;
+    } else {
+        int left = clampToInt((int64_t) x - before);
+        int right = clampToInt((int64_t) x + width - before);
+        int top = clampToInt((int64_t) y - before);
+        int middle = clampToInt((int64_t) y + after);
+        int bottom = clampToInt((int64_t) y + height - before);
+        int wide = clampToInt((int64_t) width + line);
+        rects[0] = (SDL_Rect){left, top, wide, (int) line};
+        int tall = clampToInt((int64_t) height - line);
+        rects[1] = (SDL_Rect){left, middle, (int) line, tall};
+        rects[2] = (SDL_Rect){right, middle, (int) line, tall};
+        rects[3] = (SDL_Rect){left, bottom, wide, (int) line};
+        count = 4;
+    }
+    return fillRectsWithStyle(renderer, gc, d, rects, count);
+}
+
 int XDrawRectangle(Display *display,
                    Drawable d,
                    GC gc,
@@ -6556,6 +6671,8 @@ int XDrawRectangle(Display *display,
         return 0;
     }
     GraphicContext *gContext = GET_GC(gc);
+    if (!tileFillUsable(display, d, gc))
+        return 0;
 
     /* SDL_RenderDrawRect outlines a w-by-h pixel rect; the X11 spec is (w+1) by
      * (h+1). Clamp in int64 so an unsigned width near UINT_MAX can't wrap into
@@ -6569,8 +6686,28 @@ int XDrawRectangle(Display *display,
     };
     int rightX = clampToInt((int64_t) x + width);
     int bottomY = clampToInt((int64_t) y + height);
-    if (gContext->function == GXcopy &&
-        (gContext->lineWidth > 1 || gContext->lineStyle != LineSolid)) {
+    Bool tiledOutline = gContext->fillStyle == FillTiled;
+    Bool solidWide = gContext->fillStyle == FillSolid &&
+                     gContext->lineStyle == LineSolid && gContext->lineWidth > 1;
+    if ((tiledOutline || gContext->fillStyle == FillSolid) &&
+        gContext->lineStyle == LineSolid &&
+        gContext->joinStyle == JoinMiter && gContext->lineWidth > 0 &&
+        (width != 0 || height != 0)) {
+        SDL_Rect strokeDamage = arcDamageRect(x, y, width, height, arcStrokePad(gc));
+        ShapeGuard sg;
+        shapeGuardBegin(&sg, d, renderer, &strokeDamage);
+        Bool ok = drawMiteredRectangle(renderer, d, gc, x, y, width, height);
+        shapeGuardEnd(&sg);
+        if (!ok) {
+            handleError(0, display, d, 0, BadAlloc, 0);
+            return 0;
+        }
+        repaintMappedChildrenInRect(display, d, &strokeDamage);
+        return 1;
+    }
+    if (tiledOutline || solidWide ||
+        (gContext->function == GXcopy &&
+         (gContext->lineWidth > 1 || gContext->lineStyle != LineSolid))) {
         Path path;
         if (pathInit(&path)) {
             /* Wide / non-solid strokes paint outside the geometric rect, so
@@ -6593,6 +6730,10 @@ int XDrawRectangle(Display *display,
                 repaintMappedChildrenInRect(display, d, &strokeDamage);
                 return 1;
             }
+        }
+        if (tiledOutline || solidWide) {
+            handleError(0, display, d, 0, BadAlloc, 0);
+            return 0;
         }
     }
     ShapeGuard sg;
@@ -6803,6 +6944,11 @@ static SDL_Texture *stippleStamp(SDL_Renderer *renderer,
     return tex;
 }
 
+static Bool renderStippleRasterOp(SDL_Renderer *renderer, GC gc, Drawable d,
+                                  GraphicContext *ctx, PixmapStruct *sp,
+                                  const SDL_Rect *rects, int count,
+                                  Bool opaque, Bool clipByChildren);
+
 /* Fill rectangles with the GC stipple pattern. Magic paints most layers this
  * way (metal, wells, contacts, the darker diffusions): a 1-bpp pattern pixmap
  * selects which pixels take the foreground. Tile a cached stamp texture across
@@ -6833,6 +6979,10 @@ static Bool renderStippleRects(SDL_Renderer *renderer,
     if (!sp || sp->width == 0 || sp->height == 0 || sp->width > 4096 ||
         sp->height > 4096)
         return False;
+    if (gContext->function != GXcopy ||
+        (gContext->planeMask & 0x00ffffffu) != 0x00ffffffu)
+        return renderStippleRasterOp(renderer, gc, d, gContext, sp, rects,
+                                     count, opaque, clipByChildren);
     int sw = (int) sp->width, sh = (int) sp->height;
     unsigned long fgc = colorWithOpaqueDefault(gContext->foreground);
     unsigned long bgc = colorWithOpaqueDefault(gContext->background);
@@ -7063,6 +7213,37 @@ static Bool solidRasterOpSubrect(SDL_Renderer *renderer,
                                 gc->foreground);
 }
 
+static Bool renderStippleRasterOp(SDL_Renderer *renderer, GC gc, Drawable d,
+                                  GraphicContext *ctx, PixmapStruct *sp,
+                                  const SDL_Rect *rects, int count,
+                                  Bool opaque, Bool clipByChildren)
+{
+    SDL_Rect full = {0, 0, (int) sp->width, (int) sp->height};
+    SDL_Surface *bits = getPixmapSurfaceRect(ctx->stipple, &full);
+    if (!bits)
+        return False;
+    Uint32 fg = colorToArgb8888(colorWithOpaqueDefault(ctx->foreground));
+    Uint32 bg = opaque
+        ? colorToArgb8888(colorWithOpaqueDefault(ctx->background)) : 0;
+    Uint32 *pixels = bits->pixels;
+    int pitch = bits->pitch / (int) sizeof(Uint32);
+    for (int y = 0; y < full.h; y++)
+        for (int x = 0; x < full.w; x++) {
+            Uint32 *pixel = pixels + (size_t) y * pitch + x;
+            *pixel = (*pixel & 0xffffff00u) ? fg : bg;
+        }
+    TileFillCtx fill = {
+        .tile = {pixels, full.w, full.h, pitch, ctx->tileStipOriginX,
+                 ctx->tileStipOriginY, 0x00ffffffu, !opaque},
+        .function = ctx->function,
+        .planeMask = ctx->planeMask,
+    };
+    Bool ok = forEachFillSubrect(renderer, gc, d, rects, count, clipByChildren,
+                                 tileFillSubrect, &fill);
+    SDL_FreeSurface(bits);
+    return ok;
+}
+
 /* Bound the optional enlarged stamp. Large source tiles still use their
  * snapshot with the software path when a stamp cannot be created. */
 #define TILE_STAMP_MAX_PIXELS (64u * 1024u * 1024u)
@@ -7127,7 +7308,7 @@ static TileResult renderTiledRectsImpl(SDL_Renderer *renderer,
         .function = gContext->function,
         .planeMask = gContext->planeMask,
         .tile = {tpx, tw, th, pitchPixels, gContext->tileStipOriginX,
-                 gContext->tileStipOriginY, depthMask},
+                 gContext->tileStipOriginY, depthMask, False},
     };
 
     /* Plain copies under a full plane mask go through a stamp texture of whole
@@ -7204,13 +7385,10 @@ static TileResult renderTiledRects(SDL_Renderer *renderer,
 /* Paint rects (already scan-converted from a polygon or arc) in the GC fill
  * style. Mirrors the per-style handling in XFillRectangles.
  */
-Bool fillRectsWithStyle(SDL_Renderer *renderer,
-                        GC gc,
-                        Drawable d,
-                        const SDL_Rect *rects,
-                        int count)
+static Bool fillRectsWithContext(SDL_Renderer *renderer, GC gc, Drawable d,
+                                 const SDL_Rect *rects, int count,
+                                 GraphicContext *gContext)
 {
-    GraphicContext *gContext = GET_GC(gc);
     Bool clipByChildren =
         IS_TYPE(d, WINDOW) && gContext->subWindowMode == ClipByChildren;
     switch (gContext->fillStyle) {
@@ -7241,6 +7419,21 @@ Bool fillRectsWithStyle(SDL_Renderer *renderer,
     fillSolidRectsClipAware(renderer, gc, d, rects, count,
                             gContext->foreground, clipByChildren);
     return True;
+}
+
+Bool fillRectsWithStyle(SDL_Renderer *renderer, GC gc, Drawable d,
+                        const SDL_Rect *rects, int count)
+{
+    return fillRectsWithContext(renderer, gc, d, rects, count, GET_GC(gc));
+}
+
+Bool fillRectsWithForeground(SDL_Renderer *renderer, GC gc, Drawable d,
+                             const SDL_Rect *rects, int count,
+                             unsigned long foreground)
+{
+    GraphicContext paint = *GET_GC(gc);
+    paint.foreground = foreground;
+    return fillRectsWithContext(renderer, gc, d, rects, count, &paint);
 }
 
 int XFillRectangles(Display *display,

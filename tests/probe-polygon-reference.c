@@ -95,7 +95,18 @@ int main(void)
             XFillRectangle(d, tile, tileGc, x, y, 1, 1);
         }
     XSetTile(d, g, tile);
-#ifdef PROBE_WIDE_VARIANTS
+#ifdef PROBE_WIDE_PATTERNS
+    const char stippleBits[] = {0x02, 0x01};
+    Pixmap stipple = XCreateBitmapFromData(d, r, stippleBits, 2, 2);
+    XSetStipple(d, g, stipple);
+#ifdef PROBE_WIDE_DASHED_GROUPS
+    const int caseCount = 232;
+#else
+    const int caseCount = 216;
+#endif
+#elif defined(PROBE_WIDE_JOINS)
+    const int caseCount = 288;
+#elif defined(PROBE_WIDE_VARIANTS)
     const int caseCount = 432;
 #elif defined(PROBE_WIDE_RECTS)
     const int caseCount = 320;
@@ -190,7 +201,49 @@ int main(void)
 #endif
         XDrawLines(d, p, g, poly, 5, CoordModeOrigin);
 #elif defined(PROBE_STROKES)
-#ifdef PROBE_WIDE_RECTS
+#ifdef PROBE_WIDE_PATTERNS
+        const int fills[] = {FillSolid, FillTiled, FillStippled, FillOpaqueStippled};
+        const char dashes[] = {3, 4, 2};
+        XSetForeground(d, g, 0xabcdef);
+        XSetBackground(d, g, 0x345678);
+        XSetFillStyle(d, g, fills[k % 4]);
+        XSetFunction(d, g, (k / 4) % 2 ? GXxor : GXcopy);
+        XSetPlaneMask(d, g, (k / 8) % 2 ? 0x00ff00 : 0x00ffffff);
+        XSetDashes(d, g, k % 13, dashes, sizeof(dashes));
+        XSetLineAttributes(d, g, 2 + (k / 16) % 4, (k / 64) % 3,
+                           CapButt, JoinMiter);
+#ifdef PROBE_WIDE_DASHED_GROUPS
+        if (k >= 216) {
+            static const XPoint axes[][3] = {
+                {{5, 5}, {12, 5}, {12, 16}},
+                {{17, 17}, {10, 17}, {10, 6}},
+                {{4, 6}, {4, 13}, {18, 13}},
+                {{22, 20}, {22, 13}, {11, 13}},
+            };
+            int axis = (k - 216) % 4;
+            for (int i = 0; i < 3; ++i)
+                q[i] = axes[axis][i];
+            XSetDashes(d, g, (k - 216) / 4, dashes, sizeof(dashes));
+            XSetLineAttributes(d, g, 2 + axis, k < 224 ? LineOnOffDash
+                                                       : LineDoubleDash,
+                               CapButt, JoinMiter);
+        }
+        XDrawLines(d, p, g, q, 3, CoordModeOrigin);
+#else
+        XDrawLine(d, p, g, q[0].x, q[0].y, q[1].x, q[1].y);
+#endif
+#elif defined(PROBE_WIDE_JOINS)
+        XPoint points[] = {q[0], q[1], q[2], q[0]};
+        if ((k / 6) % 2) {
+            XSetFillStyle(d, g, FillSolid);
+            XSetForeground(d, g, 0xabcdef);
+        }
+        XSetFunction(d, g, (k / 12) % 2 ? GXxor : GXcopy);
+        XSetPlaneMask(d, g, (k / 24) % 2 ? 0x00ff00 : 0x00ffffff);
+        XSetLineAttributes(d, g, 1 + (k / 48) % 6, LineSolid,
+                           CapButt, k % 3);
+        XDrawLines(d, p, g, points, (k / 3) % 2 ? 4 : 3, CoordModeOrigin);
+#elif defined(PROBE_WIDE_RECTS)
         if (k == 0) {
             q[0].x = 10;
             q[0].y = 10;
@@ -329,6 +382,9 @@ int main(void)
     XFreePixmap(d, tile);
 #endif
     XFreePixmap(d, p);
+#ifdef PROBE_WIDE_PATTERNS
+    XFreePixmap(d, stipple);
+#endif
     XCloseDisplay(d);
     return 0;
 }

@@ -5,6 +5,7 @@
  */
 #include "rasterize.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,10 +47,24 @@ static Bool appendSpan(PathSpanList *list, int y, int xStart, int xEnd)
     return True;
 }
 
+/* Convert a crossing to a pixel column clamped to [lo, hi + 1], so hostile
+ * coordinates cannot overflow int and spans stay inside the clip. */
+static int crossingColumn(double x, int lo, int hi)
+{
+    double c = ceil(x);
+    if (c < (double) lo)
+        return lo;
+    if (c > (double) hi + 1.0)
+        return hi + 1;
+    return (int) c;
+}
+
 static Bool emitWindingSpans(PathSpanList *out,
                              Crossing *crossings,
                              size_t count,
-                             int y)
+                             int y,
+                             int lo,
+                             int hi)
 {
     int winding = 0;
     int xStart = 0;
@@ -57,9 +72,10 @@ static Bool emitWindingSpans(PathSpanList *out,
         int oldWinding = winding;
         winding += crossings[i].winding;
         if (oldWinding == 0 && winding != 0) {
-            xStart = (int) ceil(crossings[i].x);
+            xStart = crossingColumn(crossings[i].x, lo, hi);
         } else if (oldWinding != 0 && winding == 0) {
-            if (!appendSpan(out, y, xStart, (int) ceil(crossings[i].x) - 1))
+            if (!appendSpan(out, y, xStart,
+                            crossingColumn(crossings[i].x, lo, hi) - 1))
                 return False;
         }
     }
@@ -69,20 +85,22 @@ static Bool emitWindingSpans(PathSpanList *out,
 static Bool emitEvenOddSpans(PathSpanList *out,
                              Crossing *crossings,
                              size_t count,
-                             int y)
+                             int y,
+                             int lo,
+                             int hi)
 {
     for (size_t i = 0; i + 1 < count; i += 2) {
-        if (!appendSpan(out, y, (int) ceil(crossings[i].x),
-                        (int) ceil(crossings[i + 1].x) - 1)) {
+        if (!appendSpan(out, y, crossingColumn(crossings[i].x, lo, hi),
+                        crossingColumn(crossings[i + 1].x, lo, hi) - 1)) {
             return False;
         }
     }
     return True;
 }
 
-Bool pathRasterizeEdges(const PathEdgeList *edges,
-                        int fillRule,
-                        PathSpanList *out)
+static Bool rasterizeEdges(const PathEdgeList *edges, int fillRule,
+                           int x0, int y0, int x1, int y1, double sampleOffset,
+                           PathSpanList *out)
 {
     if (!edges || !out)
         return False;
@@ -95,10 +113,19 @@ Bool pathRasterizeEdges(const PathEdgeList *edges,
         return False;
 
     Bool ok = True;
-    int minY = (int) floor((double) edges->minY / (double) PATH_EDGE_FIXED_ONE);
-    int maxY = (int) ceil((double) edges->maxY / (double) PATH_EDGE_FIXED_ONE);
-    for (int y = minY; ok && y <= maxY; y++) {
-        double scanY = y + 0.5;
+    if (x1 < x0 || y1 < y0) {
+        free(crossings);
+        return True;
+    }
+    double dMinY = floor((double) edges->minY / (double) PATH_EDGE_FIXED_ONE);
+    double dMaxY = ceil((double) edges->maxY / (double) PATH_EDGE_FIXED_ONE);
+    if (dMinY < (double) y0)
+        dMinY = y0;
+    if (dMaxY > (double) y1)
+        dMaxY = y1;
+    int minY = (int) dMinY, maxY = (int) dMaxY;
+    for (int64_t y = minY; ok && y <= maxY; y++) {
+        double scanY = y + sampleOffset;
         size_t crossingCount = 0;
         for (size_t i = 0; i < edges->count; i++) {
             PathEdge edge = edges->edges[i];
@@ -119,14 +146,29 @@ Bool pathRasterizeEdges(const PathEdgeList *edges,
             continue;
         qsort(crossings, crossingCount, sizeof(Crossing), compareCrossing);
         ok = fillRule == WindingRule
-                 ? emitWindingSpans(out, crossings, crossingCount, y)
-                 : emitEvenOddSpans(out, crossings, crossingCount, y);
+                 ? emitWindingSpans(out, crossings, crossingCount, (int) y, x0, x1)
+                 : emitEvenOddSpans(out, crossings, crossingCount, (int) y, x0, x1);
     }
 
     free(crossings);
     if (!ok)
         pathFreeSpans(out);
     return ok;
+}
+
+Bool pathRasterizeEdges(const PathEdgeList *edges, int fillRule,
+                        PathSpanList *out)
+{
+    /* Region callers continue to sample pixel centers. */
+    return rasterizeEdges(edges, fillRule, INT_MIN / 2, INT_MIN / 2,
+                          INT_MAX / 2, INT_MAX / 2, 0.5, out);
+}
+
+Bool pathRasterizeEdgesClipped(const PathEdgeList *edges, int fillRule,
+                               int x0, int y0, int x1, int y1,
+                               PathSpanList *out)
+{
+    return rasterizeEdges(edges, fillRule, x0, y0, x1, y1, 0.0, out);
 }
 
 void pathFreeSpans(PathSpanList *spans)

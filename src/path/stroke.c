@@ -25,11 +25,9 @@
  */
 #define STROKE_MITER_LIMIT 10.0
 
-/* Round joins/caps tessellation step in radians. Roughly 11.25 degrees per
- * segment gives smooth strokes for the widths libx11-compat clients actually
- * use without ballooning the outline vertex count.
- */
-#define STROKE_ARC_STEP (M_PI / 16.0)
+/* A finer arc tessellation reduces visible round-cap coverage differences
+ * against X11; exact X server circle rasterization still needs work. */
+#define STROKE_ARC_STEP (M_PI / 64.0)
 
 static Bool appendArc(Path *out,
                       double cx,
@@ -166,6 +164,12 @@ static Bool appendJoin(Path *out,
         double a0 = atan2(edgeFromY - vy, edgeFromX - vx);
         double a1 = atan2(edgeToY - vy, edgeToX - vx);
         double sweep = a1 - a0;
+        if (fabs(uFromX * uToY - uFromY * uToX) < 1e-12 &&
+            uFromX * uToX + uFromY * uToY < 0) {
+            /* Reversal: sweep clockwise through the incoming direction, as a
+             * round cap does. */
+            return appendArc(out, vx, vy, halfWidth, a0, -M_PI);
+        }
         /* Sweep on the outer side: pick the direction that matches the cross
          * product of edge-from-to-edge-to (computed from V).
          */
@@ -188,6 +192,26 @@ static Bool appendJoin(Path *out,
     return pathLineTo(out, edgeToX, edgeToY);
 }
 
+/* Generate only the wedge between two butt-ended segments. The segment
+ * spans already cover the inner side of the join. */
+Bool pathAppendStrokeJoin(Path *out, PathPoint a, PathPoint b, PathPoint c,
+                          double halfWidth, int joinStyle)
+{
+    double ax = b.x - a.x, ay = b.y - a.y;
+    double bx = c.x - b.x, by = c.y - b.y;
+    double cross = ax * by - ay * bx;
+    if (cross == 0.0)
+        return True;
+    double al = hypot(ax, ay), bl = hypot(bx, by);
+    double offset = cross < 0.0 ? halfWidth : -halfWidth;
+    double fx = b.x - offset * ay / al, fy = b.y + offset * ax / al;
+    double tx = b.x - offset * by / bl, ty = b.y + offset * bx / bl;
+    return pathMoveTo(out, b.x, b.y) && pathLineTo(out, fx, fy) &&
+           appendJoin(out, b.x, b.y, fx, fy, tx, ty, ax / al, ay / al,
+                      bx / bl, by / bl, halfWidth, joinStyle, True) &&
+           pathClose(out);
+}
+
 Bool pathStrokePolyline(Path *out,
                         const PathPoint *points,
                         size_t count,
@@ -195,7 +219,7 @@ Bool pathStrokePolyline(Path *out,
                         int capStyle,
                         int joinStyle)
 {
-    if (!out || !points || count < 2 || width <= 1.0)
+    if (!out || !points || count < 2 || width <= 0.0)
         return False;
     double halfWidth = width / 2.0;
 
@@ -276,8 +300,14 @@ Bool pathStrokePolyline(Path *out,
             double nextLstartY = pts[vIdx].y + halfWidth * seg[nextSeg].ny;
             double cross =
                 seg[i].ux * seg[nextSeg].uy - seg[i].uy * seg[nextSeg].ux;
-            /* Left side is outer when the polyline turns right (cross < 0). */
-            Bool outer = cross < 0;
+            /* Left side is outer when the polyline turns right (cross < 0). A
+             * full reversal has no turn direction; its round join is the
+             * half-circle beyond the vertex, emitted on the left walk.
+             */
+            double dot =
+                seg[i].ux * seg[nextSeg].ux + seg[i].uy * seg[nextSeg].uy;
+            Bool uturn = fabs(cross) < 1e-12 && dot < 0;
+            Bool outer = cross < 0 || (uturn && joinStyle == JoinRound);
             ok = appendJoin(out, pts[vIdx].x, pts[vIdx].y, lendX, lendY,
                             nextLstartX, nextLstartY, seg[i].ux, seg[i].uy,
                             seg[nextSeg].ux, seg[nextSeg].uy, halfWidth,
