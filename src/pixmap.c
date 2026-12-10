@@ -140,6 +140,7 @@ Pixmap libx11CompatCreatePixmapWithId(Display *display,
     pixmapStruct->width = width;
     pixmapStruct->height = height;
     pixmapStruct->depth = depth;
+    atomic_init(&pixmapStruct->refs, 1);
     pixmapStruct->readback = NULL;
     pixmapStruct->readbackDirty = True;
     atomic_init(&pixmapStruct->writeSerial, 0);
@@ -176,18 +177,34 @@ Pixmap XCreatePixmap(Display *display,
                                           height, depth);
 }
 
+void retainPixmap(PixmapStruct *pixmap)
+{
+    if (pixmap)
+        atomic_fetch_add_explicit(&pixmap->refs, 1, memory_order_relaxed);
+}
+
+void releasePixmap(PixmapStruct *pixmap)
+{
+    if (!pixmap ||
+        atomic_fetch_sub_explicit(&pixmap->refs, 1, memory_order_acq_rel) != 1)
+        return;
+    freePixmapReadback(pixmap);
+    freePixmapStippleStamp(pixmap);
+    SDL_DestroyTexture(pixmap->texture);
+    free(pixmap);
+}
+
 int XFreePixmap(Display *display, Pixmap pixmap)
 {
     // https://tronche.com/gui/x/xlib/pixmap-and-cursor/XFreePixmap.html
     SET_X_SERVER_REQUEST(display, X_FreePixmap);
     TYPE_CHECK(pixmap, PIXMAP, display, 0);
     PixmapStruct *pixmapStruct = GET_PIXMAP_STRUCT(pixmap);
-    freePixmapReadback(pixmapStruct);
-    freePixmapStippleStamp(pixmapStruct);
-    SDL_DestroyTexture(pixmapStruct->texture);
-    free(pixmapStruct);
     SET_XID_VALUE(pixmap, NULL);
     SET_XID_TYPE(pixmap, CLOSED_PIXMAP);
+    /* Stipple stamps are reached through live XIDs during renderer teardown. */
+    freePixmapStippleStamp(pixmapStruct);
+    releasePixmap(pixmapStruct);
     return 1;
 }
 

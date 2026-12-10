@@ -20,6 +20,7 @@ int XFreeGC(Display *display, GC gc)
         gContext->clipRectCount = 0;
     }
     compatFontReleaseForGC(gContext->font);
+    releasePixmap(gContext->tilePixmap);
     gContext->clipRectanglesSet = False;
     free(gContext);
     XExtData *extData = gc->ext_data;
@@ -93,6 +94,7 @@ GC libx11CompatCreateGCWithId(Display *display,
     gc->fillRule = EvenOddRule;
     gc->arcMode = ArcPieSlice;
     gc->tile = None;
+    gc->tilePixmap = NULL;
     gc->stipple = None;
     gc->tileStipOriginX = 0;
     gc->tileStipOriginY = 0;
@@ -249,6 +251,15 @@ int XChangeGC(Display *display,
     return 1;
 }
 
+static void setGcTile(GraphicContext *gc, Pixmap id, PixmapStruct *pixmap)
+{
+    retainPixmap(pixmap);
+    releasePixmap(gc->tilePixmap);
+    gc->tile = id;
+    gc->tilePixmap = pixmap;
+    GC_BUMP_GENERATION(gc);
+}
+
 int XCopyGC(Display *display, GC src, unsigned long valuemask, GC dest)
 {
     // https://tronche.com/gui/x/xlib/GC/XCopyGC.html
@@ -258,8 +269,11 @@ int XCopyGC(Display *display, GC src, unsigned long valuemask, GC dest)
         return 0;
     GraphicContext *srcGraphicContext = GET_GC(src);
     gcValues.clip_mask = srcGraphicContext->clipMask;
-    if (!XChangeGC(display, dest, valuemask, &gcValues))
+    if (!XChangeGC(display, dest, valuemask & ~GCTile, &gcValues))
         return 0;
+    if (HAS_VALUE(valuemask, GCTile))
+        setGcTile(GET_GC(dest), srcGraphicContext->tile,
+                  srcGraphicContext->tilePixmap);
     return setDashes(display, GET_GC(dest), srcGraphicContext->dashes,
                      srcGraphicContext->numDashes, False)
                ? 1
@@ -409,7 +423,7 @@ int XSetTile(Display *display, GC gc, Pixmap tile)
     if (tile != None)
         TYPE_CHECK(tile, PIXMAP, display, 0);
     SET_X_SERVER_REQUEST(display, X_ChangeGC);
-    GET_GC(gc)->tile = tile;
+    setGcTile(GET_GC(gc), tile, GET_PIXMAP_STRUCT(tile));
     return 1;
 }
 

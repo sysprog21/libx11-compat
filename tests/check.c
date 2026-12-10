@@ -2440,6 +2440,439 @@ static int test_pixmaps(Display *display)
     return 1;
 }
 
+/* ---- FillTiled (TODO R3) ------------------------------------------------ */
+
+#define TILE_W 4
+#define TILE_H 3
+#define TILE_DEST 64
+
+static int tileErrorCount;
+static int tileErrorCode;
+static int tile_error_handler(Display *display, XErrorEvent *event)
+{
+    (void) display;
+    tileErrorCount++;
+    tileErrorCode = event->error_code;
+    return 0;
+}
+
+/* Paint a TILE_W x TILE_H pixmap whose twelve pixels are all distinct, and
+ * return its pixels as read back so expectations do not depend on the pixel
+ * format. The tile is deliberately not square so axis mix-ups show.
+ */
+static Bool make_tile(Display *display,
+                      Pixmap tile,
+                      GC gc,
+                      int salt,
+                      unsigned long pixels[TILE_H][TILE_W])
+{
+    for (int y = 0; y < TILE_H; y++)
+        for (int x = 0; x < TILE_W; x++) {
+            unsigned long c = 0xFF000000ul |
+                              ((unsigned long) (40 + 50 * x + salt) << 16) |
+                              ((unsigned long) (30 + 70 * y) << 8) |
+                              (unsigned long) (20 + 11 * (x + y * TILE_W));
+            XSetForeground(display, gc, c);
+            XDrawPoint(display, tile, gc, x, y);
+        }
+    XImage *img =
+        XGetImage(display, tile, 0, 0, TILE_W, TILE_H, AllPlanes, ZPixmap);
+    if (!img)
+        return False;
+    for (int y = 0; y < TILE_H; y++)
+        for (int x = 0; x < TILE_W; x++)
+            pixels[y][x] = XGetPixel(img, x, y);
+    XDestroyImage(img);
+    return True;
+}
+
+static unsigned long tile_expect(unsigned long tile[TILE_H][TILE_W],
+                                 int x,
+                                 int y,
+                                 int ox,
+                                 int oy)
+{
+    int tx = ((x - ox) % TILE_W + TILE_W) % TILE_W;
+    int ty = ((y - oy) % TILE_H + TILE_H) % TILE_H;
+    return tile[ty][tx];
+}
+
+static void clear_drawable(Display *display,
+                           Drawable d,
+                           GC gc,
+                           unsigned long color,
+                           int w,
+                           int h)
+{
+    XSetFillStyle(display, gc, FillSolid);
+    XSetForeground(display, gc, color);
+    XFillRectangle(display, d, gc, 0, 0, (unsigned) w, (unsigned) h);
+}
+
+static int test_fill_tiled(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    int depth = DefaultDepth(display, DefaultScreen(display));
+    Pixmap tile =
+        XCreatePixmap(display, root, TILE_W, TILE_H, (unsigned) depth);
+    Pixmap dest =
+        XCreatePixmap(display, root, TILE_DEST, TILE_DEST, (unsigned) depth);
+    CHECK(tile != None && dest != None, "tile test pixmaps failed");
+    GC gc = XCreateGC(display, dest, 0, NULL);
+    GC tileGc = XCreateGC(display, tile, 0, NULL);
+    CHECK(gc && tileGc, "tile test GCs failed");
+
+    unsigned long tilePx[TILE_H][TILE_W];
+    CHECK(make_tile(display, tile, tileGc, 0, tilePx), "tile paint failed");
+
+    unsigned long black = 0xFF000000ul;
+    clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
+    XImage *img = XGetImage(display, dest, 0, 0, 1, 1, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "readback of cleared dest failed");
+    unsigned long bgPixel = XGetPixel(img, 0, 0);
+    XDestroyImage(img);
+    for (int y = 0; y < TILE_H; y++)
+        for (int x = 0; x < TILE_W; x++)
+            CHECK(tilePx[y][x] != bgPixel, "tile pixel equals background");
+
+    XSetTile(display, gc, tile);
+    XSetFillStyle(display, gc, FillTiled);
+
+    /* 1. Rectangle with a non-zero and a negative-component origin. */
+    int ox = 3, oy = -2;
+    XSetTSOrigin(display, gc, ox, oy);
+    XFillRectangle(display, dest, gc, 5, 7, 40, 30);
+    img = XGetImage(display, dest, 0, 0, TILE_DEST, TILE_DEST, AllPlanes,
+                    ZPixmap);
+    CHECK(img != NULL, "tiled rectangle readback failed");
+    for (int y = 0; y < TILE_DEST; y++)
+        for (int x = 0; x < TILE_DEST; x++) {
+            Bool inside = x >= 5 && x < 45 && y >= 7 && y < 37;
+            unsigned long want =
+                inside ? tile_expect(tilePx, x, y, ox, oy) : bgPixel;
+            if (XGetPixel(img, x, y) != want) {
+                XDestroyImage(img);
+                CHECK(0, "tiled rectangle pixel mismatch (phase/bounds)");
+            }
+        }
+    XDestroyImage(img);
+
+    /* A huge negative origin must wrap, not overflow. */
+    clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    ox = -2000000001;
+    oy = 1999999999;
+    XSetTSOrigin(display, gc, ox, oy);
+    XFillRectangle(display, dest, gc, 0, 0, 16, 16);
+    img = XGetImage(display, dest, 0, 0, 16, 16, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "huge-origin readback failed");
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++)
+            CHECK(XGetPixel(img, x, y) ==
+                      tile_expect(tilePx, x, y, ox % TILE_W, oy % TILE_H),
+                  "huge tile origin did not wrap");
+    XDestroyImage(img);
+
+    /* 2. GC clip rectangle limits a tiled fill, with a clip origin. */
+    clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetTSOrigin(display, gc, 1, 1);
+    XRectangle clip = {2, 3, 9, 6};
+    XSetClipRectangles(display, gc, 10, 20, &clip, 1, Unsorted);
+    XFillRectangle(display, dest, gc, 0, 0, TILE_DEST, TILE_DEST);
+    XSetClipMask(display, gc, None);
+    img = XGetImage(display, dest, 0, 0, TILE_DEST, TILE_DEST, AllPlanes,
+                    ZPixmap);
+    CHECK(img != NULL, "clipped tile readback failed");
+    for (int y = 0; y < TILE_DEST; y++)
+        for (int x = 0; x < TILE_DEST; x++) {
+            Bool inside = x >= 12 && x < 21 && y >= 23 && y < 29;
+            unsigned long want =
+                inside ? tile_expect(tilePx, x, y, 1, 1) : bgPixel;
+            CHECK(XGetPixel(img, x, y) == want,
+                  "GC clip did not bound the tiled fill");
+        }
+    XDestroyImage(img);
+
+    /* 3. Polygons: axis-aligned square (all pixels), triangle (same coverage
+     * as a solid fill), concave star under even-odd.
+     */
+    XSetTSOrigin(display, gc, -5, 4);
+    clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XPoint square[] = {{10, 10}, {40, 10}, {40, 30}, {10, 30}};
+    XFillPolygon(display, dest, gc, square, 4, Convex, CoordModeOrigin);
+    img = XGetImage(display, dest, 0, 0, TILE_DEST, TILE_DEST, AllPlanes,
+                    ZPixmap);
+    CHECK(img != NULL, "tiled square readback failed");
+    for (int y = 0; y < TILE_DEST; y++)
+        for (int x = 0; x < TILE_DEST; x++) {
+            Bool inside = x >= 10 && x < 40 && y >= 10 && y < 30;
+            unsigned long want =
+                inside ? tile_expect(tilePx, x, y, -5, 4) : bgPixel;
+            if (XGetPixel(img, x, y) != want) {
+                XDestroyImage(img);
+                CHECK(0, "tiled polygon square mismatch");
+            }
+        }
+    XDestroyImage(img);
+
+    /* Xvfb reference coverage for a sloped polygon. Pixel-center sampling
+     * moves both edges; X uses integer scanlines for this primitive. */
+    static const int polygonXvfbSpans[20][2] = {
+        {0, -1}, {0, -1}, {0, -1}, {12, 16}, {12, 21},
+        {12, 21}, {12, 21}, {12, 21}, {12, 21}, {12, 20},
+        {12, 20}, {12, 20}, {12, 20}, {12, 19}, {11, 19},
+        {14, 19}, {17, 19}, {0, -1}, {0, -1}, {0, -1},
+    };
+    clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XPoint sloped[] = {{12, 2}, {22, 4}, {19, 17}, {11, 14}};
+    XFillPolygon(display, dest, gc, sloped, 4, Convex, CoordModeOrigin);
+    img = XGetImage(display, dest, 0, 0, 24, 20, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "sloped polygon readback failed");
+    for (int y = 0; y < 20; ++y)
+        for (int x = 0; x < 24; ++x) {
+            Bool inside = x >= polygonXvfbSpans[y][0] &&
+                          x <= polygonXvfbSpans[y][1];
+            unsigned long want =
+                inside ? tile_expect(tilePx, x, y, -5, 4) : bgPixel;
+            CHECK(XGetPixel(img, x, y) == want,
+                  "sloped tiled polygon differs from Xvfb reference");
+        }
+    XDestroyImage(img);
+
+    Pixmap ref =
+        XCreatePixmap(display, root, TILE_DEST, TILE_DEST, (unsigned) depth);
+    GC refGc = XCreateGC(display, ref, 0, NULL);
+    CHECK(ref != None && refGc, "reference pixmap failed");
+    XPoint star[] = {{32, 2},  {40, 24}, {62, 24}, {44, 38}, {50, 60},
+                     {32, 46}, {14, 60}, {20, 38}, {2, 24},  {24, 24}};
+    XPoint tri[] = {{4, 4}, {60, 20}, {20, 58}};
+    XPoint *shapes[] = {tri, star};
+    int counts[] = {3, 10};
+    int shapeKinds[] = {Convex, Nonconvex};
+    int rules[] = {WindingRule, EvenOddRule};
+    for (int k = 0; k < 2; k++) {
+        clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
+        clear_drawable(display, ref, refGc, black, TILE_DEST, TILE_DEST);
+        XSetFillStyle(display, gc, FillTiled);
+        XSetFillRule(display, gc, rules[k]);
+        XSetFillRule(display, refGc, rules[k]);
+        XSetForeground(display, refGc, 0xFFFFFFFFul);
+        XFillPolygon(display, ref, refGc, shapes[k], counts[k], shapeKinds[k],
+                     CoordModeOrigin);
+        XFillPolygon(display, dest, gc, shapes[k], counts[k], shapeKinds[k],
+                     CoordModeOrigin);
+        XImage *r = XGetImage(display, ref, 0, 0, TILE_DEST, TILE_DEST,
+                              AllPlanes, ZPixmap);
+        img = XGetImage(display, dest, 0, 0, TILE_DEST, TILE_DEST, AllPlanes,
+                        ZPixmap);
+        CHECK(r && img, "polygon readback failed");
+        int painted = 0;
+        for (int y = 0; y < TILE_DEST; y++)
+            for (int x = 0; x < TILE_DEST; x++) {
+                Bool solid = XGetPixel(r, x, y) != bgPixel;
+                unsigned long want =
+                    solid ? tile_expect(tilePx, x, y, -5, 4) : bgPixel;
+                painted += solid;
+                if (XGetPixel(img, x, y) != want) {
+                    XDestroyImage(r);
+                    XDestroyImage(img);
+                    CHECK(0, "tiled polygon differs from solid coverage");
+                }
+            }
+        XDestroyImage(r);
+        XDestroyImage(img);
+        CHECK(painted > 400, "polygon reference painted too little");
+    }
+    XSetFillRule(display, gc, WindingRule);
+
+    /* Polygon hugely larger than the drawable stays bounded and correct. */
+    clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XPoint huge[] = {
+        {-30000, -30000}, {30000, -30000}, {30000, 30000}, {-30000, 30000}};
+    XFillPolygon(display, dest, gc, huge, 4, Convex, CoordModeOrigin);
+    img = XGetImage(display, dest, 0, 0, TILE_DEST, TILE_DEST, AllPlanes,
+                    ZPixmap);
+    CHECK(img != NULL, "huge polygon readback failed");
+    CHECK(XGetPixel(img, 0, 0) == tile_expect(tilePx, 0, 0, -5, 4) &&
+              XGetPixel(img, 63, 63) == tile_expect(tilePx, 63, 63, -5, 4),
+          "oversized tiled polygon not painted to the drawable edges");
+    XDestroyImage(img);
+
+    XFillRectangle(display, dest, gc, 0, 0, 65535u, 65535u);
+    img = XGetImage(display, dest, 0, 0, TILE_DEST, TILE_DEST, AllPlanes,
+                    ZPixmap);
+    CHECK(img != NULL &&
+              XGetPixel(img, 63, 63) == tile_expect(tilePx, 63, 63, -5, 4),
+          "oversized tiled rectangle not painted to the drawable edge");
+    XDestroyImage(img);
+
+    /* 4. Raster op: GXxor against a known destination, and plane mask. */
+    clear_drawable(display, dest, gc, 0xFF102030ul, TILE_DEST, TILE_DEST);
+    XImage *base = XGetImage(display, dest, 0, 0, 1, 1, AllPlanes, ZPixmap);
+    CHECK(base != NULL, "xor base readback failed");
+    unsigned long basePx = XGetPixel(base, 0, 0);
+    XDestroyImage(base);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetTSOrigin(display, gc, 2, 1);
+    XSetFunction(display, gc, GXxor);
+    XFillRectangle(display, dest, gc, 8, 8, 20, 12);
+    XSetFunction(display, gc, GXcopy);
+    img = XGetImage(display, dest, 0, 0, 32, 32, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "xor readback failed");
+    for (int y = 0; y < 32; y++)
+        for (int x = 0; x < 32; x++) {
+            Bool inside = x >= 8 && x < 28 && y >= 8 && y < 20;
+            unsigned long want =
+                inside ? ((basePx ^ tile_expect(tilePx, x, y, 2, 1)) &
+                          0x00FFFFFFul) |
+                             (basePx & 0xFF000000ul)
+                       : basePx;
+            unsigned long got = XGetPixel(img, x, y);
+            if ((got & 0x00FFFFFFul) != (want & 0x00FFFFFFul)) {
+                XDestroyImage(img);
+                CHECK(0, "GXxor tiled fill mismatch");
+            }
+        }
+    XDestroyImage(img);
+
+    clear_drawable(display, dest, gc, 0xFF102030ul, TILE_DEST, TILE_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetPlaneMask(display, gc, 0x0000FF00ul);
+    XFillRectangle(display, dest, gc, 0, 0, 12, 12);
+    XSetPlaneMask(display, gc, AllPlanes);
+    img = XGetImage(display, dest, 0, 0, 12, 12, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "plane-mask readback failed");
+    for (int y = 0; y < 12; y++)
+        for (int x = 0; x < 12; x++) {
+            unsigned long want =
+                (basePx & ~0x0000FF00ul) |
+                (tile_expect(tilePx, x, y, 2, 1) & 0x0000FF00ul);
+            CHECK(
+                (XGetPixel(img, x, y) & 0x00FFFFFFul) == (want & 0x00FFFFFFul),
+                "plane mask ignored by tiled fill");
+        }
+    XDestroyImage(img);
+
+    /* 5. Tile mutation: a redrawn tile must show up in the next fill. */
+    unsigned long tile2[TILE_H][TILE_W];
+    CHECK(make_tile(display, tile, tileGc, 90, tile2), "tile repaint failed");
+    CHECK(tile2[0][0] != tilePx[0][0], "repainted tile identical");
+    clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetTSOrigin(display, gc, 0, 0);
+    XFillRectangle(display, dest, gc, 0, 0, 16, 16);
+    img = XGetImage(display, dest, 0, 0, 16, 16, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "mutation readback failed");
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++)
+            CHECK(XGetPixel(img, x, y) == tile_expect(tile2, x, y, 0, 0),
+                  "tiled fill used a stale tile after mutation");
+    XDestroyImage(img);
+
+    /* 6. Tile as destination: result is the snapshot, shifted. */
+    CHECK(make_tile(display, tile, tileGc, 0, tilePx), "tile reset failed");
+    XSetTSOrigin(display, gc, 1, 0);
+    XFillRectangle(display, tile, gc, 0, 0, TILE_W, TILE_H);
+    img = XGetImage(display, tile, 0, 0, TILE_W, TILE_H, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "self-fill readback failed");
+    for (int y = 0; y < TILE_H; y++)
+        for (int x = 0; x < TILE_W; x++)
+            CHECK(XGetPixel(img, x, y) == tile_expect(tilePx, x, y, 1, 0),
+                  "tile-as-destination fill was not snapshot-based");
+    XDestroyImage(img);
+    CHECK(make_tile(display, tile, tileGc, 0, tilePx), "tile reset 2 failed");
+
+    /* 7. Depth mismatch raises BadMatch and draws nothing. */
+    Pixmap bitmap = XCreatePixmap(display, root, 2, 2, 1);
+    CHECK(bitmap != None, "depth-1 tile failed");
+    clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
+    XSetFillStyle(display, gc, FillTiled);
+    XSetTile(display, gc, bitmap);
+    int (*oldHandler)(Display *, XErrorEvent *) =
+        XSetErrorHandler(tile_error_handler);
+    tileErrorCount = 0;
+    XFillRectangle(display, dest, gc, 0, 0, 8, 8);
+    XSync(display, False);
+    XSetErrorHandler(oldHandler);
+    CHECK(tileErrorCount == 1 && tileErrorCode == BadMatch,
+          "mismatched tile depth did not raise BadMatch");
+    img = XGetImage(display, dest, 0, 0, 8, 8, AllPlanes, ZPixmap);
+    CHECK(img != NULL && XGetPixel(img, 3, 3) == bgPixel,
+          "BadMatch tiled fill still drew");
+    XDestroyImage(img);
+    XSetTile(display, gc, tile);
+
+    /* 8. Two top-level windows (separate renderers) tile the same pixmap, and
+     * the pixmap survives destruction of one of them.
+     */
+    Window wins[2];
+    for (int i = 0; i < 2; i++) {
+        wins[i] = XCreateSimpleWindow(display, root, 10 * i, 10 * i, 40, 30, 0,
+                                      0, black);
+        CHECK(wins[i] != None, "tile window creation failed");
+        XMapWindow(display, wins[i]);
+    }
+    XSync(display, False);
+    for (int i = 0; i < 2; i++) {
+        GC wgc = XCreateGC(display, wins[i], 0, NULL);
+        XSetTile(display, wgc, tile);
+        XSetFillStyle(display, wgc, FillTiled);
+        XSetTSOrigin(display, wgc, 2 + i, 1);
+        XFillRectangle(display, wins[i], wgc, 4, 5, 30, 20);
+        img = XGetImage(display, wins[i], 0, 0, 40, 30, AllPlanes, ZPixmap);
+        CHECK(img != NULL, "window tiled readback failed");
+        for (int y = 5; y < 25; y++)
+            for (int x = 4; x < 34; x++)
+                CHECK(
+                    XGetPixel(img, x, y) == tile_expect(tilePx, x, y, 2 + i, 1),
+                    "tiled fill into window renderer mismatch");
+        XDestroyImage(img);
+        XFreeGC(display, wgc);
+        XDestroyWindow(display, wins[i]);
+    }
+
+    /* 9. A GC with FillTiled but no tile falls back to the foreground. */
+    GC bare = XCreateGC(display, dest, 0, NULL);
+    clear_drawable(display, dest, bare, black, TILE_DEST, TILE_DEST);
+    XSetForeground(display, bare, 0xFF00FF00ul);
+    XSetFillStyle(display, bare, FillTiled);
+    XFillRectangle(display, dest, bare, 0, 0, 4, 4);
+    img = XGetImage(display, dest, 0, 0, 4, 4, AllPlanes, ZPixmap);
+    CHECK(img != NULL && XGetPixel(img, 1, 1) != bgPixel,
+          "tile-less FillTiled painted nothing");
+    XDestroyImage(img);
+
+    /* Public pixmap deletion preserves the tiles held by GCs. The copy must
+     * take its own reference, even though the original XID is already gone. */
+    XGCValues tiledValues = {.tile = tile, .fill_style = FillTiled};
+    CHECK(XChangeGC(display, bare, GCTile | GCFillStyle, &tiledValues),
+          "could not change GC tile");
+    XFreeGC(display, tileGc);
+    XFreePixmap(display, tile);
+    CHECK(XCopyGC(display, bare, GCTile | GCFillStyle, refGc),
+          "could not copy retained GC tile");
+    XFreeGC(display, bare);
+    XFreeGC(display, gc);
+    XFillRectangle(display, dest, refGc, 0, 0, TILE_W, TILE_H);
+    img = XGetImage(display, dest, 0, 0, TILE_W, TILE_H, AllPlanes, ZPixmap);
+    CHECK(img != NULL, "retained tile readback failed");
+    for (int y = 0; y < TILE_H; y++)
+        for (int x = 0; x < TILE_W; x++)
+            CHECK(XGetPixel(img, x, y) == tile_expect(tilePx, x, y, 0, 0),
+                  "GC copy lost a tile after its pixmap and source GC were freed");
+    XDestroyImage(img);
+    XFreeGC(display, refGc);
+    XFreePixmap(display, bitmap);
+    XFreePixmap(display, ref);
+    XFreePixmap(display, dest);
+    return 1;
+}
+
+
 static int test_drawables_and_gcs(Display *display)
 {
     Window root = RootWindow(display, DefaultScreen(display));
@@ -15340,6 +15773,7 @@ int main(void)
     run_test("colors", test_colors);
     run_test("pixmaps", test_pixmaps);
     run_test("drawables_and_gcs", test_drawables_and_gcs);
+    run_test("fill_tiled", test_fill_tiled);
     run_test("drawing_coverage", test_drawing_coverage);
     run_test("gxxor_self_inverse", test_gxxor_self_inverse);
     run_test("pixmap_readback_cache", test_pixmap_readback_cache);

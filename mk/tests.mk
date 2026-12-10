@@ -66,6 +66,53 @@ endif
 XCB_REFERENCE_BIN := $(OUT)/tests/probe-system-xcb
 XCB_REFERENCE_OUT := tests/data/xcb-reference.txt
 
+.PHONY: check-polygon-reference
+POLYGON_REFERENCE_DRIVERS ?= dummy x11
+$(OUT)/tests/probe-polygon-system: tests/probe-polygon-reference.c | $(OUT)
+	@mkdir -p $(dir $@)
+	@echo "  CC      $< (system X11)"
+	$(Q)$(CC) $(CFLAGS_EXTRA) $< $$($(PKG_CONFIG) --cflags --libs x11) -o $@
+
+## Compare phased tiled rectangles and clipped polygons with a real X server.
+## Run this target for each supported SDL backend; it requires Xvfb and Xlib.
+check-polygon-reference: $(OUT)/tests/probe-polygon-system $(OUT)/tests/probe-polygon-reference
+	@command -v xvfb-run >/dev/null || { echo "Error: xvfb-run is required" >&2; exit 1; }
+	$(Q)set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	    xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	        env -u LD_LIBRARY_PATH $(OUT)/tests/probe-polygon-system >"$$tmp/reference"; \
+	    for driver in $(POLYGON_REFERENCE_DRIVERS); do \
+	        xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	            sh -c 'exec "$$@" 2>&3' sh env SDL_VIDEODRIVER=$$driver $(TEST_RUNTIME_ENV) \
+	            $(OUT)/tests/probe-polygon-reference 3>&2 >"$$tmp/actual" || exit $$?; \
+	        diff -u "$$tmp/reference" "$$tmp/actual" || exit $$?; \
+	        echo "  OK      tiled polygons ($$driver)"; \
+	    done
+
+$(OUT)/tests/probe-tile-rops-system: tests/probe-polygon-reference.c | $(OUT)
+	@mkdir -p $(dir $@)
+	@echo "  CC      $< (system X11 tiled raster ops)"
+	$(Q)$(CC) $(CFLAGS_EXTRA) -DPROBE_TILE_ROPS $< $$($(PKG_CONFIG) --cflags --libs x11) -o $@
+
+$(OUT)/tests/probe-tile-rops-compat: tests/probe-polygon-reference.c $(TARGET)
+	@mkdir -p $(dir $@)
+	@echo "  CC      $< (compat tiled raster ops)"
+	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) -DPROBE_TILE_ROPS $< \
+	    $(TARGET) $(LDLIBS) $(TEST_LDFLAGS) -o $@
+
+.PHONY: check-tile-rops-reference
+check-tile-rops-reference: $(OUT)/tests/probe-tile-rops-system $(OUT)/tests/probe-tile-rops-compat
+	@command -v xvfb-run >/dev/null || { echo "Error: xvfb-run is required" >&2; exit 1; }
+	$(Q)set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	    xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	        env -u LD_LIBRARY_PATH $(OUT)/tests/probe-tile-rops-system >"$$tmp/reference"; \
+	    for driver in $(POLYGON_REFERENCE_DRIVERS); do \
+	        xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	            sh -c 'exec "$$@" 2>&3' sh env SDL_VIDEODRIVER=$$driver $(TEST_RUNTIME_ENV) \
+	            $(OUT)/tests/probe-tile-rops-compat >"$$tmp/actual" 3>&2; \
+	        diff -u "$$tmp/reference" "$$tmp/actual" || exit $$?; \
+	        echo "  OK      tiled raster ops ($$driver)"; \
+	    done
+
 $(XCB_REFERENCE_BIN): tests/probe-system-xcb.c | $(OUT)
 	@mkdir -p $(dir $@)
 	@echo "  CC      $< (system XCB)"
