@@ -90,6 +90,20 @@ int main(void)
     XVisualInfo *vis = glXChooseVisual(dpy, screen, attribs);
     CHECK(vis != NULL, "glXChooseVisual returns a visual");
 
+    /* No overlay/underlay planes exist behind EGL: a non-main GLX_LEVEL must
+     * fail, while an explicit main level (0) is accepted.
+     */
+    int overlayAttribs[] = {GLX_RGBA, GLX_LEVEL, 1, None};
+    CHECK(glXChooseVisual(dpy, screen, overlayAttribs) == NULL,
+          "glXChooseVisual rejects an overlay level");
+    int underlayAttribs[] = {GLX_RGBA, GLX_LEVEL, -1, None};
+    CHECK(glXChooseVisual(dpy, screen, underlayAttribs) == NULL,
+          "glXChooseVisual rejects an underlay level");
+    int mainLevelAttribs[] = {GLX_RGBA, GLX_LEVEL, 0, None};
+    XVisualInfo *mainLevelVis = glXChooseVisual(dpy, screen, mainLevelAttribs);
+    CHECK(mainLevelVis != NULL, "glXChooseVisual accepts the main level");
+    XFree(mainLevelVis);
+
     int shallowAttribs[] = {GLX_RGBA, GLX_RED_SIZE, 1, None};
     XVisualInfo *vis2 = glXChooseVisual(dpy, screen, shallowAttribs);
     CHECK(vis2 != NULL && vis2->visualid != vis->visualid,
@@ -137,6 +151,30 @@ int main(void)
     CHECK(glXMakeCurrent(dpy, win, ctx), "glXMakeCurrent binds the drawable");
     CHECK(glXGetCurrentContext() == ctx, "current context is the one we bound");
     CHECK(glXGetCurrentDrawable() == win, "current drawable is the window");
+
+    /* The fake provider has no GL upload entry points. A first pixmap bind
+     * must fail without replacing the previously current context/drawable. */
+    Pixmap initialPixmap = XCreatePixmap(dpy, win, 8, 8, (unsigned) vis->depth);
+    GLXPixmap initialGlxPixmap = glXCreateGLXPixmap(dpy, vis, initialPixmap);
+    CHECK(initialGlxPixmap != None, "create pixmap for failed initialization");
+    CHECK(!glXMakeCurrent(dpy, initialGlxPixmap, ctx),
+          "pixmap bind fails when its initial upload is unavailable");
+    CHECK(glXGetCurrentContext() == ctx && glXGetCurrentDrawable() == win &&
+              glXGetCurrentReadDrawable() == win,
+          "failed initial upload restores the previous GLX bindings");
+    CHECK(currentDrawEqualsRead() && hasCurrentRead(),
+          "failed initial upload restores the previous EGL bindings");
+    CHECK(glXMakeCurrent(dpy, None, NULL),
+          "release before failed initial bind");
+    CHECK(!glXMakeCurrent(dpy, initialGlxPixmap, ctx),
+          "initial upload failure without a previous context");
+    CHECK(glXGetCurrentContext() == NULL && glXGetCurrentDrawable() == None &&
+              glXGetCurrentReadDrawable() == None && !hasCurrentRead(),
+          "failed initial bind leaves no context current");
+    CHECK(glXMakeCurrent(dpy, win, ctx),
+          "restore window after failed initial bind");
+    glXDestroyGLXPixmap(dpy, initialGlxPixmap);
+    XFreePixmap(dpy, initialPixmap);
 
     /* Independent encode check: the EGL side must have received each GLX
      * channel request in the CORRECT EGL channel slot (catches a swapped table

@@ -105,6 +105,8 @@ check-unit: $(CHECK_BINS)
 	$(Q)LIBX11_COMPAT_GLX=$(GLX) $(PYTHON) tests/check-api-symbols.py $(TARGET) tests/api-symbols.txt
 	@printf "$(BLUE)RUN$(RESET) tests/check-host-link-audit.py\n"
 	$(Q)$(PYTHON) tests/check-host-link-audit.py $(wildcard $(OUT)/lib*-compat.so)
+	@printf "$(BLUE)RUN$(RESET) tests/test-assert-image-content.py\n"
+	$(Q)$(PYTHON) tests/test-assert-image-content.py
 ifeq ($(XCB),1)
 	@printf "$(BLUE)RUN$(RESET) tests/test-check-xcb-symbols.py\n"
 	$(Q)$(PYTHON) tests/test-check-xcb-symbols.py
@@ -144,6 +146,8 @@ check-glx:
 	$(Q)$(MAKE) --no-print-directory check-paperplane-linux
 	@printf "$(BLUE)RUN$(RESET) check-gl4es-wrap\n"
 	$(Q)$(MAKE) --no-print-directory check-gl4es-wrap
+	@printf "$(BLUE)RUN$(RESET) check-glx-direct\n"
+	$(Q)$(MAKE) --no-print-directory check-glx-direct
 
 ## Run all system-libX11-vs-libx11-compat differential checks
 check-differential: $(DIFFERENTIAL_TARGETS)

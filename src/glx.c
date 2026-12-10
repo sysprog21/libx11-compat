@@ -24,6 +24,9 @@
 #include <dlfcn.h>
 
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -37,8 +40,10 @@ extern void *sel_registerName(const char *name);
 extern void objc_msgSend(void);
 #endif
 
+#include "display.h"
 #include "drawing.h"
 #include "egl-wrapper.h"
+#include "glx-pixel.h"
 #include "resource-types.h"
 #include "sdl-compat.h"
 #include "util.h"
@@ -181,6 +186,15 @@ typedef struct {
      * read back and composited into its parent (see glXSwapBuffers).
      */
     Bool onScreen;
+    /* For a GLXPixmap: the X pixmap and display its rendering is copied back
+     * into at glXWaitGL / destroy (see syncGlxPixmap). None otherwise.
+     */
+    Pixmap pixmap;
+    Display *pixmapDpy;
+    Bool pixmapInitialized;
+    uint64_t pixmapWriteSerial;
+    /* Created by glXCreateGLXPixmap; stays set after the display closes. */
+    Bool isGlxPixmap;
 } DrawableSurface;
 
 #define MAX_VISUAL_CONFIGS 64
@@ -537,6 +551,27 @@ static EGLint chooseEglConfigs(EGLint *attribs,
     return numConfigs;
 }
 
+/* True if a glXChooseVisual list asks for a non-main frame-buffer level
+ * (GLX_LEVEL > 0 overlay, < 0 underlay). There are no overlay planes behind
+ * EGL, so such a request must fail like it does on a server without overlay
+ * visuals; toolkits (e.g. Open Inventor's SoXt) then skip the overlay window
+ * instead of compositing an opaque one over the main scene.
+ */
+static Bool visualRequestsOverlayLevel(const int *attribList)
+{
+    const int *p = attribList;
+    for (int i = 0; p && i < MAX_ATTRIB_TOKENS && *p != None; i++) {
+        if (!visualAttribHasValue(*p)) {
+            p++;
+            continue;
+        }
+        if (*p == GLX_LEVEL && p[1] != 0)
+            return True;
+        p += 2;
+    }
+    return False;
+}
+
 XVisualInfo *glXChooseVisual(Display *dpy, int screen, int *attribList)
 {
     /* Only confirm a provider is loaded (cheap, no eglInitialize); the config
@@ -546,7 +581,7 @@ XVisualInfo *glXChooseVisual(Display *dpy, int screen, int *attribList)
      * deferred glXCreateContext can pick a matching config later
      * (realizeLazyContext).
      */
-    if (!eglLoad())
+    if (!eglLoad() || visualRequestsOverlayLevel(attribList))
         return NULL;
     /* Reuse an existing slot for an identical request so repeated
      * glXChooseVisual calls do not exhaust the fixed, never-reclaimed table.
@@ -679,6 +714,16 @@ static GLXContext createContextFromConfig(EGLConfig config,
     return ctx;
 }
 
+/* Pick the EGL config for a recorded glXChooseVisual attribute list. */
+static Bool chooseConfigForGlxAttribs(const int *glxAttribs, EGLConfig *out)
+{
+    EGLint eglAttribs[64];
+    Bool doubleBuffered;
+    int written =
+        translateVisualAttribs(glxAttribs, eglAttribs, 64, &doubleBuffered);
+    return written >= 0 && chooseEglConfigs(eglAttribs, written, out, 1) >= 1;
+}
+
 /* Realize a context deferred by glXCreateContext: initialize the provider (the
  * expensive step this whole lazy path exists to postpone), choose a config for
  * the recorded glXChooseVisual attributes, and create the EGL context. Called
@@ -693,15 +738,8 @@ static Bool realizeLazyContext(GLXContext ctx)
     if (ctx->share && !realizeLazyContext(ctx->share))
         return False;
 
-    EGLint eglAttribs[64];
-    Bool doubleBuffered;
-    int written = translateVisualAttribs(ctx->glxAttribs, eglAttribs, 64,
-                                         &doubleBuffered);
-    if (written < 0)
-        return False;
-    (void) doubleBuffered;
     EGLConfig config;
-    if (chooseEglConfigs(eglAttribs, written, &config, 1) < 1)
+    if (!chooseConfigForGlxAttribs(ctx->glxAttribs, &config))
         return False;
 
     EGLenum apiType;
@@ -916,6 +954,8 @@ static void tearDownContext(GLXContext ctx)
     free(ctx);
 }
 
+static void syncGlxPixmap(GLXDrawable drawable);
+
 void glXDestroyContext(Display *dpy, GLXContext ctx)
 {
     (void) dpy;
@@ -935,6 +975,7 @@ void glXDestroyContext(Display *dpy, GLXContext ctx)
 
     GLXContext dead;
     if (currentContext == ctx) {
+        syncGlxPixmap(currentDrawable);
         if (eglIsAvailable())
             eglApi()->makeCurrent(eglDefaultDisplay(), EGL_NO_SURFACE,
                                   EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -983,7 +1024,9 @@ static EGLSurface registerDrawableSurface(GLXDrawable drawable,
                                           EGLSurface surface,
                                           unsigned int width,
                                           unsigned int height,
-                                          Bool onScreen)
+                                          Bool onScreen,
+                                          Display *pixmapDpy,
+                                          Pixmap pixmap)
 {
     EGLSurface result = surface;
     pthread_mutex_lock(&glxLock);
@@ -992,8 +1035,9 @@ static EGLSurface registerDrawableSurface(GLXDrawable drawable,
         result =
             drawableSurfaces[idx].surface; /* another thread won the race */
     else if (drawableSurfaceCount < MAX_DRAWABLE_SURFACES)
-        drawableSurfaces[drawableSurfaceCount++] =
-            (DrawableSurface) {drawable, surface, width, height, onScreen};
+        drawableSurfaces[drawableSurfaceCount++] = (DrawableSurface) {
+            drawable, surface,   width, height, onScreen,
+            pixmap,   pixmapDpy, False, 0,      pixmapDpy != NULL};
     else
         result = EGL_NO_SURFACE; /* table full */
     pthread_mutex_unlock(&glxLock);
@@ -1206,7 +1250,8 @@ static EGLSurface surfaceForDrawable(Display *dpy,
     if (surface == EGL_NO_SURFACE)
         return EGL_NO_SURFACE;
 
-    return registerDrawableSurface(drawable, surface, width, height, onScreen);
+    return registerDrawableSurface(drawable, surface, width, height, onScreen,
+                                   NULL, None);
 }
 
 /* GLES resolver handed to a desktop-GL translation layer (gl4es): it must call
@@ -1280,6 +1325,24 @@ static void activateGl4esContextState(GLXContext ctx)
         gl4esActivateState(ctx->gl4esState);
 }
 
+static Bool glxHasExtension(const char *extensions, const char *name)
+{
+    if (!extensions)
+        return False;
+    size_t length = strlen(name);
+    const char *p = extensions;
+    while ((p = strstr(p, name))) {
+        if ((p == extensions || p[-1] == ' ') &&
+            (p[length] == '\0' || p[length] == ' '))
+            return True;
+        p += length;
+    }
+    return False;
+}
+
+static Bool uploadGlxPixmap(GLXDrawable drawable, EGLSurface surface);
+static Bool initializeGlxPixmap(GLXDrawable drawable, EGLSurface surface);
+
 Bool glXMakeContextCurrent(Display *dpy,
                            GLXDrawable draw,
                            GLXDrawable read,
@@ -1289,6 +1352,9 @@ Bool glXMakeContextCurrent(Display *dpy,
         return False;
 
     const EglApi *egl = eglApi();
+    if (currentContext && (!ctx || draw == None || ctx != currentContext ||
+                           draw != currentDrawable))
+        syncGlxPixmap(currentDrawable);
     if (!ctx || draw == None) {
         /* Release. Only touch the provider if it was ever initialized: a client
          * that unbinds defensively before any render must not trigger the
@@ -1354,17 +1420,60 @@ Bool glXMakeContextCurrent(Display *dpy,
     initGlTranslationLayerIfPresent();
     activateGl4esContextState(ctx);
 
+    Display *prevDisplay = currentDisplay;
+    GLXDrawable prevDrawable = currentDrawable;
+    GLXDrawable prevReadDrawable = currentReadDrawable;
+    EGLSurface prevDrawSurface = currentDrawSurface;
+    EGLSurface prevReadSurface = currentReadSurface;
+    GLXContext prev = currentContext;
     currentDisplay = dpy;
     currentDrawable = draw;
     currentReadDrawable = (read == None) ? draw : read;
     currentDrawSurface = drawSurface;
     currentReadSurface = readSurface;
+    currentContext = ctx;
+    if (!initializeGlxPixmap(draw, drawSurface) ||
+        (currentReadDrawable != draw &&
+         !initializeGlxPixmap(currentReadDrawable, readSurface))) {
+        /* Do not expose an uninitialized pbuffer or copy it back to X. Keep
+         * the old context's current-use reference until it is rebound. EGL
+         * tracks a current context per API, so release ctx under its own API
+         * first; otherwise it stays bound there when prev uses another API. */
+        if (egl->bindAPI(ctx->apiType))
+            egl->makeCurrent(eglDefaultDisplay(), EGL_NO_SURFACE,
+                             EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        Bool restored = egl->bindAPI(prev ? prev->apiType : ctx->apiType) &&
+                        egl->makeCurrent(eglDefaultDisplay(), prevDrawSurface,
+                                         prevReadSurface,
+                                         prev ? prev->egl : EGL_NO_CONTEXT);
+        if (!restored) {
+            egl->makeCurrent(eglDefaultDisplay(), EGL_NO_SURFACE,
+                             EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            currentDisplay = NULL;
+            currentDrawable = None;
+            currentReadDrawable = None;
+            currentDrawSurface = EGL_NO_SURFACE;
+            currentReadSurface = EGL_NO_SURFACE;
+            currentContext = NULL;
+            releaseCurrentRef(ctx);
+            releaseCurrentRef(prev);
+            return False;
+        }
+        if (prev)
+            activateGl4esContextState(prev);
+        currentDisplay = prevDisplay;
+        currentDrawable = prevDrawable;
+        currentReadDrawable = prevReadDrawable;
+        currentDrawSurface = prevDrawSurface;
+        currentReadSurface = prevReadSurface;
+        currentContext = prev;
+        releaseCurrentRef(ctx);
+        return False;
+    }
     /* Install: the reserved reference above is now this thread's current one,
      * so just let go of the previously-current context. Rebinding the same
      * context leaves the reservation as a duplicate, so drop it.
      */
-    GLXContext prev = currentContext;
-    currentContext = ctx;
     if (prev == ctx)
         releaseCurrentRef(ctx);
     else
@@ -1376,6 +1485,9 @@ Bool glXMakeCurrent(Display *dpy, GLXDrawable drawable, GLXContext ctx)
 {
     return glXMakeContextCurrent(dpy, drawable, drawable, ctx);
 }
+
+/* Live GLXPixmaps; lets glXWaitGL skip the registry lock for everyone else. */
+static atomic_int liveGlxPixmaps;
 
 /* Destroy the EGL surface backing an X drawable and drop its registry entry.
  * Called from the window teardown path (src/window-internal.c) via the hook
@@ -1399,6 +1511,10 @@ static void glxDrawableDestroyed(GLXDrawable drawable)
     for (int i = 0; i < drawableSurfaceCount; i++) {
         if (drawableSurfaces[i].drawable == drawable) {
             surface = drawableSurfaces[i].surface;
+            /* Decrement with the removal so every destroy path (GLXPixmap,
+             * pbuffer, display close) balances the create exactly once. */
+            if (drawableSurfaces[i].pixmap != None)
+                atomic_fetch_sub(&liveGlxPixmaps, 1);
             drawableSurfaces[i] = drawableSurfaces[--drawableSurfaceCount];
             break;
         }
@@ -1434,9 +1550,30 @@ static void glxDrawableDestroyed(GLXDrawable drawable)
  * GLX=0 this whole file is absent and the hook pointer there stays NULL.
  */
 extern void (*glxDrawableDestroyedHook)(GLXDrawable drawable);
+static void syncBeforePixmapWrite(Drawable drawable);
+
+/* XCloseDisplay frees the Display; drop every GLXPixmap's link to it so a later
+ * glXWaitGL/glXDestroyGLXPixmap never dereferences it. The pbuffer itself stays
+ * until glXDestroyGLXPixmap. */
+static void glxDisplayClosed(Display *display)
+{
+    pthread_mutex_lock(&glxLock);
+    for (int i = 0; i < drawableSurfaceCount; i++) {
+        if (drawableSurfaces[i].pixmapDpy == display &&
+            drawableSurfaces[i].pixmap != None) {
+            drawableSurfaces[i].pixmap = None;
+            drawableSurfaces[i].pixmapDpy = NULL;
+            atomic_fetch_sub(&liveGlxPixmaps, 1);
+        }
+    }
+    pthread_mutex_unlock(&glxLock);
+}
+
 __attribute__((constructor)) static void glxRegisterHooks(void)
 {
+    glxDisplayClosedHook = glxDisplayClosed;
     glxDrawableDestroyedHook = glxDrawableDestroyed;
+    glxBeforePixmapWriteHook = syncBeforePixmapWrite;
 }
 
 static void compositeOffscreenWindow(GLXDrawable window,
@@ -1575,6 +1712,10 @@ typedef void (*GlPixelStoreiFn)(unsigned int pname, int param);
  */
 static GlReadPixelsFn compositeReadPixels = NULL;
 static GlPixelStoreiFn compositePixelStorei = NULL;
+static void (*compositeGetIntegerv)(unsigned int, int *) = NULL;
+static const unsigned char *(*compositeGetString)(unsigned int) = NULL;
+static void (*compositeBindBuffer)(unsigned int, unsigned int) = NULL;
+static void (*compositeBindFramebuffer)(unsigned int, unsigned int) = NULL;
 static void (*compositeFlush)(void) = NULL;
 static pthread_once_t compositeResolveOnce = PTHREAD_ONCE_INIT;
 
@@ -1650,6 +1791,35 @@ static void resolveCompositeReadback(void)
     if (!compositePixelStorei && systemGlSafe)
         compositePixelStorei =
             (GlPixelStoreiFn) dlsym(RTLD_DEFAULT, "glPixelStorei");
+    compositeGetIntegerv =
+        (void (*)(unsigned int, int *)) eglApi()->getProcAddress(
+            "glGetIntegerv");
+    compositeGetString =
+        (const unsigned char *(*) (unsigned int) ) eglApi()->getProcAddress(
+            "glGetString");
+    compositeBindBuffer =
+        (void (*)(unsigned int, unsigned int)) eglApi()->getProcAddress(
+            "glBindBuffer");
+    compositeBindFramebuffer =
+        (void (*)(unsigned int, unsigned int)) eglApi()->getProcAddress(
+            "glBindFramebuffer");
+    if (!compositeBindFramebuffer)
+        compositeBindFramebuffer =
+            (void (*)(unsigned int, unsigned int)) eglApi()->getProcAddress(
+                "glBindFramebufferEXT");
+    if (systemGlSafe) {
+        if (!compositeGetIntegerv)
+            compositeGetIntegerv = dlsym(RTLD_DEFAULT, "glGetIntegerv");
+        if (!compositeGetString)
+            compositeGetString = dlsym(RTLD_DEFAULT, "glGetString");
+        if (!compositeBindBuffer)
+            compositeBindBuffer = dlsym(RTLD_DEFAULT, "glBindBuffer");
+        if (!compositeBindFramebuffer)
+            compositeBindFramebuffer = dlsym(RTLD_DEFAULT, "glBindFramebuffer");
+        if (!compositeBindFramebuffer)
+            compositeBindFramebuffer =
+                dlsym(RTLD_DEFAULT, "glBindFramebufferEXT");
+    }
 
     /* gl4es batches immediate-mode and fixed-function draws and only emits them
      * to real GLES on a flush. It flushes inside its own glXSwapBuffers, but
@@ -1665,6 +1835,89 @@ static void resolveCompositeReadback(void)
             (void (*)(void)) resolveGl4esSymbol(gl4esInitSymbol, "glFlush");
     if (!compositeFlush)
         compositeFlush = (void (*)(void)) eglApi()->getProcAddress("glFlush");
+}
+
+/* Read into client memory without inheriting the caller's pixel-pack layout or
+ * pixel-buffer binding. ES 2 has only alignment; ES 3 and desktop GL have the
+ * row/skip fields and pixel buffer objects. */
+static Bool readTightlyPackedPixels(int w, int h, void *pixels)
+{
+    if (!compositeReadPixels)
+        return False;
+    if (!compositePixelStorei) {
+        /* No way to alter or restore pack state; read as the pre-existing
+         * composite path did rather than leaving the window uncomposited. */
+        compositeReadPixels(0, 0, w, h, 0x1908, 0x1401, pixels);
+        return True;
+    }
+    /* Without the query entry points the caller's pack/buffer state cannot be
+     * inspected; fall back to forcing the one setting that prevents an
+     * overrun of the tightly packed destination. */
+    if (!compositeGetIntegerv || !compositeGetString) {
+        compositePixelStorei(0x0D05 /* GL_PACK_ALIGNMENT */, 4);
+        compositeReadPixels(0, 0, w, h, 0x1908, 0x1401, pixels);
+        return True;
+    }
+    const char *version = (const char *) compositeGetString(0x1F02);
+    if (!version)
+        return False;
+    Bool es = strncmp(version, "OpenGL ES", 9) == 0;
+    int major = 0, minor = 0;
+    const char *number = version;
+    while (*number && (*number < '0' || *number > '9'))
+        number++;
+    if (sscanf(number, "%d.%d", &major, &minor) != 2)
+        return False;
+    Bool rows = !es || major >= 3;
+    Bool pbo = es ? major >= 3 : (major > 2 || (major == 2 && minor >= 1));
+    Bool separateFramebuffer = major >= 3;
+    Bool framebuffer = es || major >= 3;
+    if (major < 3) {
+        const char *extensions = (const char *) compositeGetString(0x1F03);
+        if (!extensions)
+            return False;
+        if (es && glxHasExtension(extensions, "GL_NV_pack_subimage"))
+            rows = True;
+        if (glxHasExtension(extensions, "GL_NV_pixel_buffer_object") ||
+            glxHasExtension(extensions, "GL_EXT_pixel_buffer_object") ||
+            glxHasExtension(extensions, "GL_ARB_pixel_buffer_object"))
+            pbo = True;
+        if (!es && glxHasExtension(extensions, "GL_ARB_framebuffer_object"))
+            separateFramebuffer = framebuffer = True;
+        else if (!es &&
+                 glxHasExtension(extensions, "GL_EXT_framebuffer_object"))
+            framebuffer = True;
+    }
+    /* A binding that cannot be made through a missing entry point (e.g. no
+     * framebuffer objects in an ES 1 context) cannot be in effect either. */
+    pbo = pbo && compositeBindBuffer;
+    framebuffer = framebuffer && compositeBindFramebuffer;
+    const unsigned int names[] = {0x0D05, 0x0D02, 0x0D03, 0x0D04};
+    int values[4] = {0}, binding = 0, framebufferBinding = 0;
+    int count = rows ? 4 : 1;
+    for (int i = 0; i < count; i++) {
+        compositeGetIntegerv(names[i], &values[i]);
+        compositePixelStorei(names[i], i == 0 ? 4 : 0);
+    }
+    if (pbo) {
+        compositeGetIntegerv(0x88ED /* GL_PIXEL_PACK_BUFFER_BINDING */,
+                             &binding);
+        compositeBindBuffer(0x88EB /* GL_PIXEL_PACK_BUFFER */, 0);
+    }
+    if (framebuffer) {
+        compositeGetIntegerv(separateFramebuffer ? 0x8CAA : 0x8CA6,
+                             &framebufferBinding);
+        compositeBindFramebuffer(separateFramebuffer ? 0x8CA8 : 0x8D40, 0);
+    }
+    compositeReadPixels(0, 0, w, h, 0x1908, 0x1401, pixels);
+    if (framebuffer)
+        compositeBindFramebuffer(separateFramebuffer ? 0x8CA8 : 0x8D40,
+                                 (unsigned int) framebufferBinding);
+    if (pbo)
+        compositeBindBuffer(0x88EB, (unsigned int) binding);
+    for (int i = 0; i < count; i++)
+        compositePixelStorei(names[i], values[i]);
+    return True;
 }
 
 static void compositeOffscreenWindow(GLXDrawable window,
@@ -1683,12 +1936,6 @@ static void compositeOffscreenWindow(GLXDrawable window,
         return;
     if (compositeFlush)
         compositeFlush();
-    /* glReadPixels writes rows padded to GL_PACK_ALIGNMENT; force 4 so a client
-     * that raised it to 8 cannot overrun the tightly packed w*h*4 buffer below
-     * (each row is w*4 bytes, always 4-aligned).
-     */
-    if (compositePixelStorei)
-        compositePixelStorei(0x0D05 /* GL_PACK_ALIGNMENT */, 4);
     /* Readback buffer is cached on the window (grown on demand) so an animating
      * widget does no per-frame allocation and the buffer is freed with the
      * window rather than leaked per thread. This runs on the thread holding the
@@ -1700,8 +1947,8 @@ static void compositeOffscreenWindow(GLXDrawable window,
     unsigned char *buf = glxAcquireCompositeReadback(window, need);
     if (!buf)
         return;
-    readPixels(0, 0, (int) w, (int) h, 0x1908 /* GL_RGBA */,
-               0x1401 /* GL_UNSIGNED_BYTE */, buf);
+    if (!readTightlyPackedPixels((int) w, (int) h, buf))
+        return;
     glxCompositeToWindow(window, buf, (int) w, (int) h);
 }
 
@@ -1827,16 +2074,668 @@ Bool glXIsDirect(Display *dpy, GLXContext ctx)
     return eglIsAvailable() && ctx ? True : False;
 }
 
+static COMPAT_THREAD_LOCAL Bool inPixmapSync;
+
+/* Record the X drawing serial whose contents were last synchronized. */
+static void setPixmapWriteSerial(GLXDrawable drawable,
+                                 EGLSurface surface,
+                                 uint64_t serial)
+{
+    pthread_mutex_lock(&glxLock);
+    int idx = findDrawableLocked(drawable);
+    if (idx >= 0 && drawableSurfaces[idx].surface == surface)
+        drawableSurfaces[idx].pixmapWriteSerial = serial;
+    pthread_mutex_unlock(&glxLock);
+}
+
+/* Copy a GLXPixmap's pixels into its X pixmap. The GL side renders into an EGL
+ * pbuffer that shares no storage with the pixmap, so GLX's "GL before X"
+ * ordering (glXWaitGL) is where the frame is read back and uploaded with
+ * XPutImage. Must run on the thread that has the pixmap's drawable current.
+ * The accepted 24- and 32-bit pixmaps use the screen's TrueColor layout.
+ */
+static void syncGlxPixmap(GLXDrawable drawable)
+{
+    if (drawable == None || !atomic_load(&liveGlxPixmaps))
+        return;
+    Pixmap pixmap = None;
+    Display *dpy = NULL;
+    unsigned int w = 0, h = 0, depth = 0;
+    Bool initialized = False;
+    uint64_t synchronizedSerial = 0;
+    pthread_mutex_lock(&glxLock);
+    int idx = findDrawableLocked(drawable);
+    if (idx >= 0) {
+        pixmap = drawableSurfaces[idx].pixmap;
+        dpy = drawableSurfaces[idx].pixmapDpy;
+        w = drawableSurfaces[idx].width;
+        h = drawableSurfaces[idx].height;
+        initialized = drawableSurfaces[idx].pixmapInitialized;
+        synchronizedSerial = drawableSurfaces[idx].pixmapWriteSerial;
+    }
+    pthread_mutex_unlock(&glxLock);
+    if (pixmap == None)
+        return;
+    PixmapStruct *xPixmap = GET_PIXMAP_STRUCT(pixmap);
+    if (!xPixmap ||
+        (initialized &&
+         atomic_load_explicit(&xPixmap->writeSerial, memory_order_relaxed) !=
+             synchronizedSerial))
+        return; /* X has newer pixels which have not yet been imported. */
+    Window root;
+    int x, y;
+    unsigned int geometryWidth, geometryHeight, border;
+    if (!XGetGeometry(dpy, pixmap, &root, &x, &y, &geometryWidth,
+                      &geometryHeight, &border, &depth))
+        return;
+
+    int screen = DefaultScreen(dpy);
+    Visual *visual = DefaultVisual(dpy, screen);
+    unsigned long rm = visual->red_mask, gm = visual->green_mask,
+                  bm = visual->blue_mask;
+    pthread_once(&compositeResolveOnce, resolveCompositeReadback);
+    if (!compositeReadPixels || !rm || !gm || !bm || w >= 32768 || h >= 32768)
+        return;
+    unsigned char *rgba = calloc((size_t) w * h, 4);
+    XImage *img =
+        rgba ? XCreateImage(dpy, visual, depth, ZPixmap, 0, NULL, w, h, 32, 0)
+             : NULL;
+    if (img && img->bytes_per_line > 0)
+        img->data = calloc((size_t) h, (size_t) img->bytes_per_line);
+    if (!img || !img->data) {
+        if (img)
+            XDestroyImage(img);
+        free(rgba);
+        return;
+    }
+
+    if (compositeFlush)
+        compositeFlush();
+    Bool rebound = currentReadSurface != currentDrawSurface;
+    if (rebound &&
+        !eglApi()->makeCurrent(eglDefaultDisplay(), currentDrawSurface,
+                               currentDrawSurface, currentContext->egl)) {
+        XDestroyImage(img);
+        free(rgba);
+        return;
+    }
+    Bool readOk = readTightlyPackedPixels((int) w, (int) h, rgba);
+    if (rebound)
+        eglApi()->makeCurrent(eglDefaultDisplay(), currentDrawSurface,
+                              currentReadSurface, currentContext->egl);
+    if (!readOk) {
+        XDestroyImage(img);
+        free(rgba);
+        return;
+    }
+
+    /* GL rows are bottom-up; scale to the visual's channel widths. */
+    unsigned long am = depth == 32 ? ~(rm | gm | bm) & 0xffffffffUL : 0;
+    for (unsigned int row = 0; row < h; row++) {
+        const unsigned char *src = rgba + (size_t) (h - 1 - row) * w * 4;
+        for (unsigned int col = 0; col < w; col++, src += 4) {
+            unsigned long pixel =
+                glxPackChannel(src[0], rm) | glxPackChannel(src[1], gm) |
+                glxPackChannel(src[2], bm) | glxPackChannel(src[3], am);
+            XPutPixel(img, (int) col, (int) row, pixel);
+        }
+    }
+    GC gc = XCreateGC(dpy, pixmap, 0, NULL);
+    if (gc) {
+        inPixmapSync = True;
+        XPutImage(dpy, pixmap, gc, img, 0, 0, 0, 0, w, h);
+        inPixmapSync = False;
+        XFreeGC(dpy, gc);
+        xPixmap = GET_PIXMAP_STRUCT(pixmap);
+        if (xPixmap)
+            setPixmapWriteSerial(drawable, currentDrawSurface,
+                                 atomic_load_explicit(&xPixmap->writeSerial,
+                                                      memory_order_relaxed));
+    }
+    XDestroyImage(img);
+    free(rgba);
+}
+
+/* X and GL render into separate stores. Before an X write, make the current GL
+ * image the X pixmap's base so a partial X operation preserves GL pixels. The
+ * GL-to-X copy itself uses XPutImage, so suppress re-entry on this thread.
+ * Limitation: only the calling thread's current draw drawable is merged. An X
+ * write from another thread, or to a pixmap bound only as the read drawable,
+ * bumps writeSerial without a merge; later GL pixels then reach X only after
+ * the next glXWaitX imports the X side. */
+static void syncBeforePixmapWrite(Drawable drawable)
+{
+    if (inPixmapSync || !currentContext || currentDrawable == None ||
+        !atomic_load(&liveGlxPixmaps))
+        return;
+    pthread_mutex_lock(&glxLock);
+    int idx = findDrawableLocked(currentDrawable);
+    Bool isCurrent = idx >= 0 && drawableSurfaces[idx].pixmap == drawable &&
+                     drawableSurfaces[idx].pixmapInitialized;
+    uint64_t synchronizedSerial =
+        isCurrent ? drawableSurfaces[idx].pixmapWriteSerial : 0;
+    pthread_mutex_unlock(&glxLock);
+    PixmapStruct *pixmap = isCurrent ? GET_PIXMAP_STRUCT(drawable) : NULL;
+    /* Once X has started modifying the pixmap, keep its subsequent writes;
+     * they will be imported together at glXWaitX. */
+    if (pixmap &&
+        atomic_load_explicit(&pixmap->writeSerial, memory_order_relaxed) ==
+            synchronizedSerial)
+        syncGlxPixmap(currentDrawable);
+}
+
 void glXWaitGL(void)
 {
-    /* No-op: a GLX drawable bypasses the 2D pixman path, so there is no X
-     * stream to synchronize against.
+    /* A window drawable bypasses the 2D pixman path, so there is no X stream
+     * to synchronize against; only a GLXPixmap needs its pixels copied over.
      */
+    syncGlxPixmap(currentDrawable);
+}
+
+/* A private GLES context keeps the upload's shader, vertex and texture state
+ * independent of the application's context and any gl4es shadow state. */
+/* Returns -1 if the application's EGL binding could not be restored. */
+static int uploadPixmapGles(EGLSurface surface,
+                            unsigned int w,
+                            unsigned int h,
+                            const unsigned char *rgba)
+{
+    typedef unsigned int U;
+    typedef int I;
+    typedef unsigned char B;
+    const EglApi *egl = eglApi();
+#define GLES(type, name) type name = (type) egl->getProcAddress("gl" #name)
+    typedef U (*CreateShaderFn)(U);
+    typedef void (*ShaderSourceFn)(U, I, const char *const *, const I *);
+    typedef void (*OneUFn)(U);
+    typedef void (*GetShaderFn)(U, U, I *);
+    typedef U (*CreateProgramFn)(void);
+    typedef void (*TwoUFn)(U, U);
+    typedef I (*GetLocationFn)(U, const char *);
+    typedef void (*GenFn)(I, U *);
+    typedef void (*DeleteFn)(I, const U *);
+    typedef void (*TexParamFn)(U, U, I);
+    typedef void (*ImageFn)(U, I, I, I, I, I, U, U, const void *);
+    typedef void (*AttribFn)(U, I, U, B, I, const void *);
+    typedef void (*ViewportFn)(I, I, I, I);
+    typedef void (*DrawFn)(U, I, I);
+    typedef void (*FinishFn)(void);
+    typedef U (*GetErrorFn)(void);
+    typedef void (*GetIntegerFn)(U, I *);
+    typedef void (*BufferDataFn)(U, intptr_t, const void *, U);
+    GLES(CreateShaderFn, CreateShader);
+    GLES(ShaderSourceFn, ShaderSource);
+    GLES(OneUFn, CompileShader);
+    GLES(GetShaderFn, GetShaderiv);
+    GLES(OneUFn, DeleteShader);
+    GLES(CreateProgramFn, CreateProgram);
+    GLES(TwoUFn, AttachShader);
+    GLES(OneUFn, LinkProgram);
+    GLES(GetShaderFn, GetProgramiv);
+    GLES(OneUFn, DeleteProgram);
+    GLES(OneUFn, UseProgram);
+    GLES(GetLocationFn, GetAttribLocation);
+    GLES(GenFn, GenTextures);
+    GLES(DeleteFn, DeleteTextures);
+    GLES(GenFn, GenBuffers);
+    GLES(DeleteFn, DeleteBuffers);
+    GLES(TwoUFn, BindBuffer);
+    GLES(BufferDataFn, BufferData);
+    GLES(TwoUFn, BindTexture);
+    GLES(TexParamFn, TexParameteri);
+    GLES(ImageFn, TexImage2D);
+    GLES(AttribFn, VertexAttribPointer);
+    GLES(OneUFn, EnableVertexAttribArray);
+    GLES(ViewportFn, Viewport);
+    GLES(DrawFn, DrawArrays);
+    GLES(FinishFn, Finish);
+    GLES(OneUFn, Disable);
+    GLES(GetErrorFn, GetError);
+    GLES(GetIntegerFn, GetIntegerv);
+#undef GLES
+    if (!CreateShader || !ShaderSource || !CompileShader || !GetShaderiv ||
+        !DeleteShader || !CreateProgram || !AttachShader || !LinkProgram ||
+        !GetProgramiv || !DeleteProgram || !UseProgram || !GetAttribLocation ||
+        !GenTextures || !DeleteTextures || !GenBuffers || !DeleteBuffers ||
+        !BindBuffer || !BufferData || !BindTexture || !TexParameteri ||
+        !TexImage2D || !VertexAttribPointer || !EnableVertexAttribArray ||
+        !Viewport || !DrawArrays || !Finish || !Disable || !GetError ||
+        !GetIntegerv)
+        return False;
+    if (compositeFlush)
+        compositeFlush();
+    const EGLint attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    EGLDisplay display = eglDefaultDisplay();
+    if (!egl->bindAPI(EGL_OPENGL_ES_API))
+        return False;
+    EGLContext temp = egl->createContext(display, currentContext->config,
+                                         EGL_NO_CONTEXT, attrs);
+    if (temp == EGL_NO_CONTEXT) {
+        egl->bindAPI(currentContext->apiType);
+        return False;
+    }
+    if (!egl->makeCurrent(display, surface, surface, temp)) {
+        egl->destroyContext(display, temp);
+        egl->bindAPI(currentContext->apiType);
+        return False;
+    }
+    static const char *vs =
+        "attribute vec2 p; varying vec2 uv; void main() { "
+        "uv = (p + 1.0) * 0.5; gl_Position = vec4(p, 0.0, 1.0); }";
+    static const char *fs =
+        "precision mediump float; varying vec2 uv; uniform sampler2D tex; "
+        "void main() { gl_FragColor = texture2D(tex, uv); }";
+    static const float vertices[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    U vertex = CreateShader(0x8B31), fragment = CreateShader(0x8B30);
+    U program = 0, texture = 0, buffer = 0;
+    I okVertex = 0, okFragment = 0, linked = 0;
+    if (vertex && fragment) {
+        ShaderSource(vertex, 1, &vs, NULL);
+        ShaderSource(fragment, 1, &fs, NULL);
+        CompileShader(vertex);
+        CompileShader(fragment);
+        GetShaderiv(vertex, 0x8B81, &okVertex);
+        GetShaderiv(fragment, 0x8B81, &okFragment);
+    }
+    if (okVertex && okFragment) {
+        program = CreateProgram();
+        if (program) {
+            AttachShader(program, vertex);
+            AttachShader(program, fragment);
+            LinkProgram(program);
+            GetProgramiv(program, 0x8B82, &linked);
+        }
+    }
+    if (linked) {
+        I position = GetAttribLocation(program, "p");
+        I maxTexture = 0;
+        GetIntegerv(0x0D33 /* GL_MAX_TEXTURE_SIZE */, &maxTexture);
+        unsigned int tileSize = maxTexture <= 0    ? 0
+                                : maxTexture > 512 ? 512
+                                                   : (unsigned int) maxTexture;
+        unsigned char *tile =
+            tileSize ? malloc((size_t) tileSize * tileSize * 4) : NULL;
+        if (position >= 0 && tile) {
+            GenTextures(1, &texture);
+            BindTexture(0x0DE1, texture);
+            TexParameteri(0x0DE1, 0x2801, 0x2600);
+            TexParameteri(0x0DE1, 0x2800, 0x2600);
+            TexParameteri(0x0DE1, 0x2802, 0x812F);
+            TexParameteri(0x0DE1, 0x2803, 0x812F);
+            UseProgram(program);
+            Disable(0x0BD0 /* GL_DITHER */);
+            GenBuffers(1, &buffer);
+            BindBuffer(0x8892 /* GL_ARRAY_BUFFER */, buffer);
+            BufferData(0x8892, sizeof(vertices), vertices,
+                       0x88E4 /* GL_STATIC_DRAW */);
+            VertexAttribPointer((U) position, 2, 0x1406, 0, 0, NULL);
+            EnableVertexAttribArray((U) position);
+            /* Small tiles fit every GLES 2 texture limit and keep normalized
+             * coordinates accurate even with mediump fragment precision. */
+            for (unsigned int y = 0; y < h; y += tileSize) {
+                unsigned int th = h - y < tileSize ? h - y : tileSize;
+                for (unsigned int x = 0; x < w; x += tileSize) {
+                    unsigned int tw = w - x < tileSize ? w - x : tileSize;
+                    for (unsigned int row = 0; row < th; row++)
+                        memcpy(tile + (size_t) row * tw * 4,
+                               rgba + ((size_t) (y + row) * w + x) * 4,
+                               (size_t) tw * 4);
+                    TexImage2D(0x0DE1, 0, 0x1908, (I) tw, (I) th, 0, 0x1908,
+                               0x1401, tile);
+                    Viewport((I) x, (I) y, (I) tw, (I) th);
+                    DrawArrays(0x0005, 0, 4);
+                }
+            }
+            Finish();
+            if (GetError() != 0)
+                linked = 0;
+        } else {
+            linked = 0;
+        }
+        free(tile);
+    }
+    if (buffer)
+        DeleteBuffers(1, &buffer);
+    if (texture)
+        DeleteTextures(1, &texture);
+    if (program)
+        DeleteProgram(program);
+    if (vertex)
+        DeleteShader(vertex);
+    if (fragment)
+        DeleteShader(fragment);
+    /* Release the ES slot (EGL tracks a current context per API) so temp is
+     * not left pinned, then restore the application's binding. */
+    egl->makeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    egl->bindAPI(currentContext->apiType);
+    Bool restored = egl->makeCurrent(display, currentDrawSurface,
+                                     currentReadSurface, currentContext->egl);
+    egl->destroyContext(display, temp);
+    return restored ? !!linked : -1;
+}
+
+/* Copy the X image to the default framebuffer of a current pixmap surface.
+ * Prefer an isolated GLES context; the desktop compatibility path is a fallback
+ * for EGL configurations that cannot create one. */
+static Bool uploadGlxPixmap(GLXDrawable drawable, EGLSurface surface)
+{
+    Pixmap pixmap = None;
+    Display *dpy = NULL;
+    unsigned int w = 0, h = 0;
+    Bool initialized = False;
+    uint64_t synchronizedSerial = 0;
+    pthread_mutex_lock(&glxLock);
+    int idx = findDrawableLocked(drawable);
+    if (idx >= 0) {
+        pixmap = drawableSurfaces[idx].pixmap;
+        dpy = drawableSurfaces[idx].pixmapDpy;
+        w = drawableSurfaces[idx].width;
+        h = drawableSurfaces[idx].height;
+        initialized = drawableSurfaces[idx].pixmapInitialized;
+        synchronizedSerial = drawableSurfaces[idx].pixmapWriteSerial;
+    }
+    pthread_mutex_unlock(&glxLock);
+    if (!pixmap || !dpy || !w || !h || w >= 32768 || h >= 32768)
+        return False;
+    /* GLX keeps a GLXPixmap's storage alive after the X pixmap is freed, so a
+     * gone pixmap just has nothing left to import. */
+    PixmapStruct *xPixmap = GET_PIXMAP_STRUCT(pixmap);
+    if (!xPixmap)
+        return True;
+    uint64_t writeSerial =
+        atomic_load_explicit(&xPixmap->writeSerial, memory_order_relaxed);
+    if (initialized && writeSerial == synchronizedSerial)
+        return True;
+
+    XImage *img = XGetImage(dpy, pixmap, 0, 0, w, h, AllPlanes, ZPixmap);
+    if (!img)
+        return False;
+    Visual *visual = DefaultVisual(dpy, DefaultScreen(dpy));
+    unsigned long masks[] = {visual->red_mask, visual->green_mask,
+                             visual->blue_mask};
+    unsigned long alphaMask =
+        img->depth == 32 ? ~(masks[0] | masks[1] | masks[2]) & 0xffffffffUL : 0;
+    if (!masks[0] || !masks[1] || !masks[2]) {
+        XDestroyImage(img);
+        return False;
+    }
+    unsigned char *rgba = malloc((size_t) w * h * 4);
+    if (!rgba) {
+        XDestroyImage(img);
+        return False;
+    }
+    for (unsigned int y = 0; y < h; y++)
+        for (unsigned int x = 0; x < w; x++) {
+            unsigned long pixel = XGetPixel(img, x, h - 1 - y);
+            unsigned char *out = rgba + ((size_t) y * w + x) * 4;
+            for (int c = 0; c < 3; c++) {
+                out[c] = glxUnpackChannel(pixel, masks[c]);
+            }
+            if (alphaMask) {
+                out[3] = glxUnpackChannel(pixel, alphaMask);
+            } else {
+                out[3] = 255;
+            }
+        }
+    int uploadResult = uploadPixmapGles(surface, w, h, rgba);
+    if (uploadResult != 0) {
+        free(rgba);
+        if (uploadResult > 0)
+            setPixmapWriteSerial(drawable, surface, writeSerial);
+        XDestroyImage(img);
+        return uploadResult > 0;
+    }
+    /* Desktop-GL fallback only: a gl4es layer is handled by the GLES path. */
+    if (currentContext->apiType != EGL_OPENGL_API ||
+        dlsym(RTLD_DEFAULT, "initialize_gl4es")) {
+        free(rgba);
+        XDestroyImage(img);
+        return False;
+    }
+#define UPLOAD_PROC(type, name) \
+    type name = (type) eglApi()->getProcAddress("gl" #name)
+    typedef void (*EnumFn)(unsigned int);
+    typedef void (*VoidFn)(void);
+    typedef void (*StoreFn)(unsigned int, int);
+    typedef void (*FloatFn)(unsigned int, float);
+    typedef void (*PosFn)(int, int);
+    typedef void (*ZoomFn)(float, float);
+    typedef void (*MaskFn)(unsigned char, unsigned char, unsigned char,
+                           unsigned char);
+    typedef void (*DrawFn)(int, int, unsigned int, unsigned int, const void *);
+    typedef void (*GetFn)(unsigned int, int *);
+    typedef void (*BindFn)(unsigned int, unsigned int);
+    typedef const unsigned char *(*StringFn)(unsigned int);
+    UPLOAD_PROC(EnumFn, PushAttrib);
+    UPLOAD_PROC(EnumFn, PushClientAttrib);
+    UPLOAD_PROC(VoidFn, PopAttrib);
+    UPLOAD_PROC(VoidFn, PopClientAttrib);
+    UPLOAD_PROC(EnumFn, Disable);
+    UPLOAD_PROC(StoreFn, PixelStorei);
+    UPLOAD_PROC(StoreFn, PixelTransferi);
+    UPLOAD_PROC(FloatFn, PixelTransferf);
+    UPLOAD_PROC(PosFn, WindowPos2i);
+    UPLOAD_PROC(ZoomFn, PixelZoom);
+    UPLOAD_PROC(MaskFn, ColorMask);
+    UPLOAD_PROC(DrawFn, DrawPixels);
+    UPLOAD_PROC(GetFn, GetIntegerv);
+    UPLOAD_PROC(BindFn, BindBuffer);
+    UPLOAD_PROC(BindFn, BindFramebuffer);
+    UPLOAD_PROC(EnumFn, UseProgram);
+    UPLOAD_PROC(EnumFn, ActiveTexture);
+    UPLOAD_PROC(StringFn, GetString);
+#undef UPLOAD_PROC
+    if (!PushAttrib || !PushClientAttrib || !PopAttrib || !PopClientAttrib ||
+        !Disable || !PixelStorei || !PixelTransferi || !PixelTransferf ||
+        !PixelZoom || !ColorMask || !DrawPixels || !GetIntegerv || !GetString) {
+        free(rgba);
+        XDestroyImage(img);
+        return False;
+    }
+    const char *version = (const char *) GetString(0x1F02);
+    int major = 0, minor = 0, profile = 0;
+    if (!version || sscanf(version, "%d.%d", &major, &minor) != 2 ||
+        major < 1) {
+        free(rgba);
+        XDestroyImage(img);
+        return False;
+    }
+    if (major > 3 || (major == 3 && minor >= 2)) {
+        GetIntegerv(0x9126 /* GL_CONTEXT_PROFILE_MASK */, &profile);
+        if (!(profile &
+              0x00000002 /* GL_CONTEXT_COMPATIBILITY_PROFILE_BIT */)) {
+            free(rgba);
+            XDestroyImage(img);
+            return False;
+        }
+    }
+    int serverDepth, serverLimit, clientDepth, clientLimit;
+    GetIntegerv(0x0BB0 /* GL_ATTRIB_STACK_DEPTH */, &serverDepth);
+    GetIntegerv(0x0D35 /* GL_MAX_ATTRIB_STACK_DEPTH */, &serverLimit);
+    GetIntegerv(0x0BB1 /* GL_CLIENT_ATTRIB_STACK_DEPTH */, &clientDepth);
+    GetIntegerv(0x0D3B /* GL_MAX_CLIENT_ATTRIB_STACK_DEPTH */, &clientLimit);
+    if (serverDepth >= serverLimit || clientDepth >= clientLimit) {
+        free(rgba);
+        XDestroyImage(img);
+        return False;
+    }
+    const char *extensions =
+        (const char *) GetString(0x1F03 /* GL_EXTENSIONS */);
+#define HAS_EXT(name) glxHasExtension(extensions, name)
+    Bool windowPos = major > 1 || (major == 1 && minor >= 4) ||
+                     HAS_EXT("GL_ARB_window_pos") ||
+                     HAS_EXT("GL_MESA_window_pos");
+    if (!WindowPos2i && windowPos)
+        WindowPos2i = (PosFn) eglApi()->getProcAddress("glWindowPos2iARB");
+    if (!WindowPos2i && windowPos)
+        WindowPos2i = (PosFn) eglApi()->getProcAddress("glWindowPos2iMESA");
+    if (!windowPos || !WindowPos2i ||
+        (major == 3 && minor == 1 && !HAS_EXT("GL_ARB_compatibility"))) {
+        free(rgba);
+        XDestroyImage(img);
+        return False;
+    }
+    Bool separateFramebuffer =
+        major >= 3 || HAS_EXT("GL_ARB_framebuffer_object");
+    Bool framebuffer =
+        separateFramebuffer || HAS_EXT("GL_EXT_framebuffer_object");
+    Bool pixelBuffer = major > 2 || (major == 2 && minor >= 1) ||
+                       HAS_EXT("GL_ARB_pixel_buffer_object") ||
+                       HAS_EXT("GL_EXT_pixel_buffer_object");
+    Bool shader = major >= 2 || HAS_EXT("GL_ARB_shader_objects");
+    Bool multitexture = major > 1 || (major == 1 && minor >= 3) ||
+                        HAS_EXT("GL_ARB_multitexture");
+    Bool texture3d =
+        major > 1 || (major == 1 && minor >= 2) || HAS_EXT("GL_EXT_texture3D");
+    Bool cube = major > 1 || (major == 1 && minor >= 3) ||
+                HAS_EXT("GL_ARB_texture_cube_map") ||
+                HAS_EXT("GL_EXT_texture_cube_map");
+    Bool rectangle = major > 3 || (major == 3 && minor >= 1) ||
+                     HAS_EXT("GL_ARB_texture_rectangle") ||
+                     HAS_EXT("GL_EXT_texture_rectangle") ||
+                     HAS_EXT("GL_NV_texture_rectangle");
+    Bool multisample = major > 1 || (major == 1 && minor >= 3) ||
+                       HAS_EXT("GL_ARB_multisample");
+    Bool fragmentProgram = HAS_EXT("GL_ARB_fragment_program");
+    if (!BindFramebuffer && framebuffer)
+        BindFramebuffer =
+            (BindFn) eglApi()->getProcAddress("glBindFramebufferEXT");
+    if (!BindBuffer && pixelBuffer)
+        BindBuffer = (BindFn) eglApi()->getProcAddress("glBindBufferARB");
+    if (!UseProgram && shader)
+        UseProgram = (EnumFn) eglApi()->getProcAddress("glUseProgramObjectARB");
+    if (!ActiveTexture && multitexture)
+        ActiveTexture = (EnumFn) eglApi()->getProcAddress("glActiveTextureARB");
+#undef HAS_EXT
+    if ((framebuffer && !BindFramebuffer) || (pixelBuffer && !BindBuffer) ||
+        (shader && !UseProgram) || (multitexture && !ActiveTexture)) {
+        free(rgba);
+        XDestroyImage(img);
+        return False;
+    }
+    if (compositeFlush)
+        compositeFlush();
+    Bool rebound = surface != currentDrawSurface;
+    if (rebound &&
+        !eglApi()->makeCurrent(eglDefaultDisplay(), surface, currentReadSurface,
+                               currentContext->egl)) {
+        free(rgba);
+        XDestroyImage(img);
+        return False;
+    }
+    PushAttrib(0x000fffff);       /* GL_ALL_ATTRIB_BITS */
+    PushClientAttrib(0x00000001); /* GL_CLIENT_PIXEL_STORE_BIT */
+    int unpackBuffer = 0, drawFramebuffer = 0, program = 0;
+    int activeTexture = 0, textureUnits = 0;
+    if (shader) {
+        GetIntegerv(0x8B8D /* GL_CURRENT_PROGRAM */, &program);
+        UseProgram(0);
+    }
+    if (pixelBuffer) {
+        GetIntegerv(0x88EF /* GL_PIXEL_UNPACK_BUFFER_BINDING */, &unpackBuffer);
+        BindBuffer(0x88EC /* GL_PIXEL_UNPACK_BUFFER */, 0);
+    }
+    unsigned int framebufferTarget = separateFramebuffer ? 0x8CA9 : 0x8D40;
+    if (framebuffer) {
+        GetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &drawFramebuffer);
+        BindFramebuffer(framebufferTarget, 0);
+    }
+    const unsigned int disabled[] = {0x0B90, 0x0B71, 0x0BC0, 0x0BE2,
+                                     0x0C11, 0x0BF2, 0x0BD0, 0x0B60};
+    for (size_t i = 0; i < sizeof(disabled) / sizeof(disabled[0]); i++)
+        Disable(disabled[i]);
+    if (major >= 3)
+        Disable(0x8C89 /* GL_RASTERIZER_DISCARD */);
+    if (multisample) {
+        Disable(0x809E /* GL_SAMPLE_ALPHA_TO_COVERAGE */);
+        Disable(0x80A0 /* GL_SAMPLE_COVERAGE */);
+    }
+    if (fragmentProgram)
+        Disable(0x8804 /* GL_FRAGMENT_PROGRAM_ARB */);
+    textureUnits = 1;
+    if (multitexture) {
+        GetIntegerv(0x84E0 /* GL_ACTIVE_TEXTURE */, &activeTexture);
+        GetIntegerv(0x84E2 /* GL_MAX_TEXTURE_UNITS */, &textureUnits);
+    }
+    for (int unit = 0; unit < textureUnits; unit++) {
+        if (multitexture)
+            ActiveTexture(0x84C0 + (unsigned int) unit);
+        Disable(0x0DE0 /* GL_TEXTURE_1D */);
+        Disable(0x0DE1 /* GL_TEXTURE_2D */);
+        if (texture3d)
+            Disable(0x806F /* GL_TEXTURE_3D */);
+        if (cube)
+            Disable(0x8513 /* GL_TEXTURE_CUBE_MAP */);
+        if (rectangle)
+            Disable(0x84F5 /* GL_TEXTURE_RECTANGLE */);
+    }
+    if (multitexture)
+        ActiveTexture((unsigned int) activeTexture);
+    ColorMask(1, 1, 1, 1);
+    PixelStorei(0x0CF5, 1);    /* GL_UNPACK_ALIGNMENT */
+    PixelStorei(0x0CF2, 0);    /* GL_UNPACK_ROW_LENGTH */
+    PixelStorei(0x0CF3, 0);    /* GL_UNPACK_SKIP_ROWS */
+    PixelStorei(0x0CF4, 0);    /* GL_UNPACK_SKIP_PIXELS */
+    PixelTransferi(0x0D10, 0); /* GL_MAP_COLOR */
+    const unsigned int scales[] = {0x0D14, 0x0D18, 0x0D1A, 0x0D1C};
+    const unsigned int biases[] = {0x0D15, 0x0D19, 0x0D1B, 0x0D1D};
+    for (int i = 0; i < 4; i++) {
+        PixelTransferf(scales[i], 1);
+        PixelTransferf(biases[i], 0);
+    }
+    PixelZoom(1, 1);
+    WindowPos2i(0, 0);
+    DrawPixels((int) w, (int) h, 0x1908, 0x1401, rgba);
+    if (framebuffer)
+        BindFramebuffer(framebufferTarget, (unsigned int) drawFramebuffer);
+    if (shader)
+        UseProgram((unsigned int) program);
+    PopClientAttrib();
+    PopAttrib();
+    if (pixelBuffer)
+        BindBuffer(0x88EC, (unsigned int) unpackBuffer);
+    if (compositeFlush)
+        compositeFlush();
+    if (rebound)
+        eglApi()->makeCurrent(eglDefaultDisplay(), currentDrawSurface,
+                              currentReadSurface, currentContext->egl);
+    free(rgba);
+    XDestroyImage(img);
+    setPixmapWriteSerial(drawable, surface, writeSerial);
+    return True;
+}
+
+/* A pbuffer has no initial relationship to the X pixmap. Populate it once,
+ * including when first used as a separate read drawable; later X writes are
+ * imported only at the explicit glXWaitX boundary. */
+static Bool initializeGlxPixmap(GLXDrawable drawable, EGLSurface surface)
+{
+    pthread_mutex_lock(&glxLock);
+    int idx = findDrawableLocked(drawable);
+    Bool needed = idx >= 0 && drawableSurfaces[idx].pixmap != None &&
+                  !drawableSurfaces[idx].pixmapInitialized;
+    pthread_mutex_unlock(&glxLock);
+    if (!needed)
+        return True;
+    pthread_once(&compositeResolveOnce, resolveCompositeReadback);
+    if (!uploadGlxPixmap(drawable, surface))
+        return False;
+    pthread_mutex_lock(&glxLock);
+    idx = findDrawableLocked(drawable);
+    if (idx >= 0 && drawableSurfaces[idx].surface == surface)
+        drawableSurfaces[idx].pixmapInitialized = True;
+    pthread_mutex_unlock(&glxLock);
+    return True;
 }
 
 void glXWaitX(void)
 {
-    /* No-op; see glXWaitGL. */
+    if (!currentContext || !atomic_load(&liveGlxPixmaps))
+        return;
+    pthread_once(&compositeResolveOnce, resolveCompositeReadback);
+    uploadGlxPixmap(currentDrawable, currentDrawSurface);
+    if (currentReadDrawable != currentDrawable)
+        uploadGlxPixmap(currentReadDrawable, currentReadSurface);
 }
 
 void glXUseXFont(Font font, int first, int count, int listBase)
@@ -1958,6 +2857,8 @@ static const struct {
     {"glXCreateContextAttribsARB",
      (__GLXextFuncPtr) glXCreateContextAttribsARB},
     {"glXCreateWindow", (__GLXextFuncPtr) glXCreateWindow},
+    {"glXCreateGLXPixmap", (__GLXextFuncPtr) glXCreateGLXPixmap},
+    {"glXDestroyGLXPixmap", (__GLXextFuncPtr) glXDestroyGLXPixmap},
     {"glXDestroyWindow", (__GLXextFuncPtr) glXDestroyWindow},
     {"glXUseXFont", (__GLXextFuncPtr) glXUseXFont},
     {"glXCreatePbuffer", (__GLXextFuncPtr) glXCreatePbuffer},
@@ -2258,6 +3159,38 @@ void glXDestroyWindow(Display *dpy, GLXWindow win)
     glxDrawableDestroyed(win);
 }
 
+/* Create an EGL pbuffer of the given size and register it under a fresh XID so
+ * it can be passed to glXMakeCurrent like any other GLXDrawable. A real GLX
+ * pbuffer is offscreen but must never be composited to a window (it is not a
+ * WINDOW drawable), so onScreen is False.
+ */
+static GLXPbuffer createPbufferDrawable(EGLConfig config,
+                                        unsigned int width,
+                                        unsigned int height,
+                                        Display *pixmapDpy,
+                                        Pixmap pixmap)
+{
+    const EGLint pbufferAttribs[] = {EGL_WIDTH, (EGLint) width, EGL_HEIGHT,
+                                     (EGLint) height, EGL_NONE};
+    EGLSurface surface = eglApi()->createPbufferSurface(eglDefaultDisplay(),
+                                                        config, pbufferAttribs);
+    if (surface == EGL_NO_SURFACE)
+        return None;
+
+    GLXPbuffer id = ALLOC_XID();
+    if (id == None) {
+        eglApi()->destroySurface(eglDefaultDisplay(), surface);
+        return None;
+    }
+    SET_XID_TYPE(id, GLX_PBUFFER_RESOURCE);
+    if (registerDrawableSurface(id, surface, width, height, False, pixmapDpy,
+                                pixmap) == EGL_NO_SURFACE) {
+        FREE_XID(id);
+        return None;
+    }
+    return id;
+}
+
 /* GLX 1.3 pbuffer lifecycle. A pbuffer is an offscreen drawable; it maps to an
  * EGL pbuffer surface, keyed by a freshly allocated XID so it can be passed to
  * glXMakeCurrent like any other GLXDrawable. It carries no X window, so it is
@@ -2282,28 +3215,7 @@ GLXPbuffer glXCreatePbuffer(Display *dpy,
             height = (unsigned int) p[1];
     }
 
-    const EGLint pbufferAttribs[] = {EGL_WIDTH, (EGLint) width, EGL_HEIGHT,
-                                     (EGLint) height, EGL_NONE};
-    EGLSurface surface = eglApi()->createPbufferSurface(
-        eglDefaultDisplay(), config->egl, pbufferAttribs);
-    if (surface == EGL_NO_SURFACE)
-        return None;
-
-    GLXPbuffer id = ALLOC_XID();
-    if (id == None) {
-        eglApi()->destroySurface(eglDefaultDisplay(), surface);
-        return None;
-    }
-    SET_XID_TYPE(id, GLX_PBUFFER_RESOURCE);
-    /* A real GLX pbuffer is offscreen but must never be composited to a window
-     * (it is not a WINDOW drawable); onScreen is moot, pass False.
-     */
-    if (registerDrawableSurface(id, surface, width, height, False) ==
-        EGL_NO_SURFACE) {
-        FREE_XID(id);
-        return None;
-    }
-    return id;
+    return createPbufferDrawable(config->egl, width, height, NULL, None);
 }
 
 void glXDestroyPbuffer(Display *dpy, GLXPbuffer pbuf)
@@ -2320,6 +3232,55 @@ void glXDestroyPbuffer(Display *dpy, GLXPbuffer pbuf)
     if (eglIsAvailable())
         glxDrawableDestroyed(pbuf);
     FREE_XID(pbuf);
+}
+
+/* GLX 1.0 pixmap drawable (offscreen renderers, e.g. Open Inventor's
+ * SoOffscreenRenderer). There is no X server to share a pixmap's storage with
+ * GL, so the GLXPixmap is an EGL pbuffer sized to the X pixmap and typed as a
+ * pbuffer resource: rendering lands in the pbuffer and is synchronized with
+ * the X pixmap at the GLX wait and context-switch boundaries. The
+ * config is the visual's own (or the lazy visual's choice, which matches what a
+ * context realized from the same visual picks), so the context binds to it.
+ */
+GLXPixmap glXCreateGLXPixmap(Display *dpy, XVisualInfo *vis, Pixmap pixmap)
+{
+    if (!eglLoad() || !vis || pixmap == None || GET_XID_TYPE(pixmap) != PIXMAP)
+        return None;
+    VisualConfig vc;
+    if (!lookupVisual(vis->visualid, &vc) || !eglEnsureReady())
+        return None;
+
+    EGLConfig config = vc.config;
+    if (vc.lazy && !chooseConfigForGlxAttribs(vc.glxAttribs, &config))
+        return None;
+
+    Window root;
+    int x, y;
+    unsigned int width, height, border, depth;
+    if (!XGetGeometry(dpy, pixmap, &root, &x, &y, &width, &height, &border,
+                      &depth) ||
+        width == 0 || height == 0 || (depth != 24 && depth != 32))
+        return None;
+
+    GLXPixmap id = createPbufferDrawable(config, width, height, dpy, pixmap);
+    if (id != None)
+        atomic_fetch_add(&liveGlxPixmaps, 1);
+    return id;
+}
+
+void glXDestroyGLXPixmap(Display *dpy, GLXPixmap pix)
+{
+    /* A GLXPixmap and a real pbuffer share a resource type; only tear down
+     * the former so a mixed-up call cannot destroy a live pbuffer. */
+    pthread_mutex_lock(&glxLock);
+    int idx = findDrawableLocked(pix);
+    Bool isPixmap = idx >= 0 && drawableSurfaces[idx].isGlxPixmap;
+    pthread_mutex_unlock(&glxLock);
+    if (!isPixmap)
+        return;
+    if (pix == currentDrawable)
+        syncGlxPixmap(pix);
+    glXDestroyPbuffer(dpy, pix);
 }
 
 void glXQueryDrawable(Display *dpy,

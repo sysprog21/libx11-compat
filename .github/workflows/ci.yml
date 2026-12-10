@@ -417,6 +417,23 @@ jobs:
           # ("Motif requires a UTF-8 capable libX11").
           make XCB=1 CFLAGS_EXTRA="$SAN_FLAGS" LDFLAGS="$SAN_FLAGS" check-unit
 
+      # The GLX checks (direct GL, GLXPixmap synchronization and the vendored
+      # gl4es regressions) run under the same sanitizers. The gl4es loader and
+      # the GLES wrapper skip RTLD_DEEPBIND in sanitizer builds, which is what
+      # lets them load here. REQUIRE_GLX_DIRECT=1 makes a missing Mesa/EGL
+      # runtime or X display a failure instead of a silent skip.
+      - name: GLX checks with ASan + UBSan
+        env:
+          SAN_FLAGS: "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -g -O1"
+          ASAN_OPTIONS: detect_leaks=0:detect_odr_violation=0:abort_on_error=1:strict_string_checks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+          REQUIRE_GLX_DIRECT: "1"
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            libegl-dev libgles-dev libopengl-dev libgl1-mesa-dri xvfb
+          make CFLAGS_EXTRA="$SAN_FLAGS" LDFLAGS="$SAN_FLAGS" -j"$(nproc)" \
+            check-glx-direct
+
       - name: ccache stats
         run: ccache --show-stats
 

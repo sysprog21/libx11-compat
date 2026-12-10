@@ -2395,11 +2395,22 @@ void invalidateStippleStampsForRenderer(SDL_Renderer *renderer)
     forEachXidResourceOfType(PIXMAP, dropStampIfRenderer, renderer);
 }
 
+void (*glxBeforePixmapWriteHook)(Drawable drawable) = NULL;
+
 void markPixmapReadbackDirty(Drawable drawable)
 {
     PixmapStruct *pixmap = GET_PIXMAP_STRUCT(drawable);
     if (pixmap) {
+        if (glxBeforePixmapWriteHook)
+            glxBeforePixmapWriteHook(drawable);
+        /* The hook can invoke X operations and error handlers, which may
+         * destroy the pixmap before it returns. */
+        pixmap = GET_PIXMAP_STRUCT(drawable);
+        if (!pixmap)
+            return;
         pixmap->readbackDirty = True;
+        atomic_fetch_add_explicit(&pixmap->writeSerial, 1,
+                                  memory_order_relaxed);
 
         /* The stipple stamp is derived from this content; drop it so a later
          * fill rebuilds it from the changed pixels.
@@ -4625,7 +4636,7 @@ int XCopyPlane(Display *display,
     }
 
     SDL_Renderer *srcRenderer;
-    GET_RENDERER(src, srcRenderer);
+    GET_RENDERER_READONLY(src, srcRenderer);
     if (!srcRenderer) {
         handleError(0, display, src, 0, BadDrawable, 0);
         return 0;
@@ -5389,7 +5400,7 @@ static int xCopyAreaRasterOp(Display *display,
      * silently corrupt the GXxor/GXand result.
      */
     SDL_Renderer *srcRenderer = NULL;
-    GET_RENDERER(src, srcRenderer);
+    GET_RENDERER_READONLY(src, srcRenderer);
     if (!srcRenderer) {
         handleError(0, display, src, 0, BadDrawable, 0);
         return -1;
@@ -5735,7 +5746,7 @@ int XCopyArea(Display *display,
             }
         }
         SDL_Renderer *srcRenderer;
-        GET_RENDERER(src, srcRenderer);
+        GET_RENDERER_READONLY(src, srcRenderer);
         if (!srcRenderer) {
             handleError(0, display, src, 0, BadDrawable, 0);
             return 0;
@@ -5855,7 +5866,7 @@ int XCopyArea(Display *display,
     }
 
     SDL_Renderer *srcRenderer;
-    GET_RENDERER(src, srcRenderer);
+    GET_RENDERER_READONLY(src, srcRenderer);
     if (!srcRenderer) {
         handleError(0, display, src, 0, BadDrawable, 0);
         return 0;
