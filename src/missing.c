@@ -963,8 +963,13 @@ int XGetErrorText(register Display *dpy,
                   int nbytes)
 {
     (void) dpy;
-    if (buffer && nbytes > 0)
-        snprintf(buffer, (size_t) nbytes, "X error %d", code);
+    if (buffer && nbytes > 0) {
+        const char *text = errorCodeText(code);
+        if (text)
+            snprintf(buffer, (size_t) nbytes, "%s", text);
+        else
+            snprintf(buffer, (size_t) nbytes, "X error %d", code);
+    }
     return 0;
 }
 

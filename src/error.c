@@ -232,48 +232,82 @@ int _XDefaultError(Display *display, XErrorEvent *event)
     return defaultErrorHandler(display, event);
 }
 
+/* Shared per-code error table. `format` is the request-specific printf format
+ * used by defaultErrorHandler (NULL when the handler has none and falls back to
+ * its generic line); `text` is the request-independent description that
+ * XGetErrorText reports via errorCodeText().
+ */
+static const struct errorMessage {
+    unsigned char code;
+    const char *format;
+    const char *text;
+} errorMessages[] = {
+    {BadRequest, NULL, "BadRequest (invalid request code or no such operation)"},
+    {BadValue,
+     "Parameter mismatch: An int parameter was out of range for "
+     "request %d!\n",
+     "BadValue (integer parameter out of range for operation)"},
+    {BadWindow,
+     "Parameter mismatch: A parameter was not a Window for request %d!\n",
+     "BadWindow (invalid Window parameter)"},
+    {BadPixmap,
+     "Parameter mismatch: A parameter was not a Pixmap for request %d!\n",
+     "BadPixmap (invalid Pixmap parameter)"},
+    {BadAtom, "Parameter invalid: Got an invalid Atom for request %d!\n",
+     "BadAtom (invalid Atom parameter)"},
+    {BadCursor,
+     "Parameter mismatch: A parameter was not a Cursor for request %d!\n",
+     "BadCursor (invalid Cursor parameter)"},
+    {BadFont,
+     "Parameter mismatch: A parameter was not a Font for request %d!\n",
+     "BadFont (invalid Font parameter)"},
+    {BadMatch,
+     "Parameter mismatch: A parameter was not valid for request %d!\n",
+     "BadMatch (parameter mismatch)"},
+    {BadDrawable,
+     "Parameter mismatch: A parameter was not a Drawable for "
+     "request %d!\n",
+     "BadDrawable (invalid Pixmap or Window parameter)"},
+    {BadAccess, NULL, "BadAccess (attempt to access private resource denied)"},
+    {BadAlloc,
+     "Out of memory: Failed to allocate memory while processing "
+     "request : %d\n",
+     "BadAlloc (insufficient resources for operation)"},
+    {BadColor,
+     "Parameter invalid: A parameter did not name a defined "
+     "color for request %d!\n",
+     "BadColor (invalid Colormap parameter)"},
+    {BadGC, "Parameter mismatch: A parameter was not a GC for request %d!\n",
+     "BadGC (invalid GC parameter)"},
+    {BadIDChoice, NULL,
+     "BadIDChoice (invalid resource ID chosen for this connection)"},
+    {BadName, "Parameter invalid: Got an unknown name for request %d!\n",
+     "BadName (named color or font does not exist)"},
+    {BadLength, NULL, "BadLength (request length incorrect)"},
+    {BadImplementation, NULL, "BadImplementation (server is defective)"},
+};
+
+static const struct errorMessage *findErrorMessage(int code)
+{
+    for (size_t i = 0; i < sizeof(errorMessages) / sizeof(errorMessages[0]);
+         i++) {
+        if (errorMessages[i].code == code)
+            return &errorMessages[i];
+    }
+    return NULL;
+}
+
+const char *errorCodeText(int code)
+{
+    const struct errorMessage *message = findErrorMessage(code);
+    return message ? message->text : NULL;
+}
+
 int defaultErrorHandler(Display *display, XErrorEvent *event)
 {
     (void) display;
-    static const struct {
-        unsigned char code;
-        const char *format;
-    } errorMessages[] = {
-        {BadAlloc,
-         "Out of memory: Failed to allocate memory while processing "
-         "request : %d\n"},
-        {BadMatch,
-         "Parameter mismatch: A parameter was not valid for request %d!\n"},
-        {BadValue,
-         "Parameter mismatch: An int parameter was out of range for "
-         "request %d!\n"},
-        {BadGC,
-         "Parameter mismatch: A parameter was not a GC for request %d!\n"},
-        {BadDrawable,
-         "Parameter mismatch: A parameter was not a Drawable for "
-         "request %d!\n"},
-        {BadPixmap,
-         "Parameter mismatch: A parameter was not a Pixmap for request %d!\n"},
-        {BadWindow,
-         "Parameter mismatch: A parameter was not a Window for request %d!\n"},
-        {BadName, "Parameter invalid: Got an unknown name for request %d!\n"},
-        {BadAtom, "Parameter invalid: Got an invalid Atom for request %d!\n"},
-        {BadFont,
-         "Parameter mismatch: A parameter was not a Font for request %d!\n"},
-        {BadCursor,
-         "Parameter mismatch: A parameter was not a Cursor for request %d!\n"},
-        {BadColor,
-         "Parameter invalid: A parameter did not name a defined "
-         "color for request %d!\n"},
-    };
-    const char *format = NULL;
-    for (size_t i = 0; i < sizeof(errorMessages) / sizeof(errorMessages[0]);
-         i++) {
-        if (errorMessages[i].code == event->error_code) {
-            format = errorMessages[i].format;
-            break;
-        }
-    }
+    const struct errorMessage *message = findErrorMessage(event->error_code);
+    const char *format = message ? message->format : NULL;
 
     /* Now that the handler returns instead of exiting, a client that reissues
      * the same bad request every frame (a Tk redraw hitting one over-strict
