@@ -7150,14 +7150,50 @@ static int test_ewmh_wm_state_initial_property(Display *display)
     CHECK(XMapWindow(display, window), "ewmh-initial: window map failed");
     SDL_Window *sdlWindow = GET_WINDOW_STRUCT(window)->sdlWindow;
     CHECK(sdlWindow != NULL, "ewmh-initial: window has no SDL backing");
-    CHECK(wait_window_flag(sdlWindow, SDL_WINDOW_FULLSCREEN, True),
-          "ewmh-initial: initial FULLSCREEN was not applied on map");
+    Bool checkNativeFullscreen = True;
+#ifdef LIBX11_COMPAT_SDL3
+    const char *driver = SDL_GetCurrentVideoDriver();
+    const char *noWm = getenv("LIBX11_COMPAT_TEST_X11_NO_WM");
+    /* The dedicated Xvfb target starts no EWMH window manager. SDL3's X11
+     * fullscreen request in that session cannot be acknowledged. */
+    if (driver && strcmp(driver, "x11") == 0 && noWm &&
+        strcmp(noWm, "1") == 0) {
+        checkNativeFullscreen = False;
+        puts("skip ewmh-initial native fullscreen (Xvfb without a window manager)");
+    }
+#endif
+    if (checkNativeFullscreen)
+        CHECK(wait_window_flag(sdlWindow, SDL_WINDOW_FULLSCREEN, True),
+              "ewmh-initial: initial FULLSCREEN was not applied on map");
+
+    Atom actualType = None;
+    int actualFormat = 0;
+    unsigned long count = 0, remaining = 0;
+    unsigned char *state = NULL;
+    CHECK(XGetWindowProperty(display, window, netWmState, 0, 1, False,
+                             XA_ATOM, &actualType, &actualFormat, &count,
+                             &remaining, &state) == Success,
+          "ewmh-initial: could not read the mapped window state");
+    Bool storedFullscreen = actualType == XA_ATOM && actualFormat == 32 &&
+                            count == 1 && state &&
+                            *(Atom *) state == netWmStateFullscreen;
+    XFree(state);
+    CHECK(storedFullscreen, "ewmh-initial: mapped window lost FULLSCREEN atom");
 
     CHECK(XChangeProperty(display, window, netWmState, XA_ATOM, 32,
                           PropModeReplace, NULL, 0),
           "ewmh-initial: empty _NET_WM_STATE rewrite failed");
-    CHECK(wait_window_flag(sdlWindow, SDL_WINDOW_FULLSCREEN, False),
-          "ewmh-initial: direct _NET_WM_STATE rewrite did not clear SDL state");
+    state = NULL;
+    CHECK(XGetWindowProperty(display, window, netWmState, 0, 1, False,
+                             XA_ATOM, &actualType, &actualFormat, &count,
+                             &remaining, &state) == Success,
+          "ewmh-initial: could not read the cleared window state");
+    XFree(state);
+    CHECK(count == 0 && remaining == 0,
+          "ewmh-initial: empty rewrite left state atoms");
+    if (checkNativeFullscreen)
+        CHECK(wait_window_flag(sdlWindow, SDL_WINDOW_FULLSCREEN, False),
+              "ewmh-initial: direct _NET_WM_STATE rewrite did not clear SDL state");
 
     XDestroyWindow(display, window);
     return 1;
@@ -8379,8 +8415,12 @@ static int test_windows(Display *display)
     CHECK(XMapWindow(display, overrideTop), "override-redirect map failed");
     SDL_Window *overrideSdl = GET_WINDOW_STRUCT(overrideTop)->sdlWindow;
     CHECK(overrideSdl != NULL, "override-redirect top-level did not realize");
-    CHECK((SDL_GetWindowFlags(overrideSdl) & SDL_WINDOW_BORDERLESS) != 0,
-          "override-redirect top-level was not SDL borderless");
+    Uint64 decorationFree = SDL_WINDOW_BORDERLESS;
+#ifdef LIBX11_COMPAT_SDL3
+    decorationFree |= SDL_WINDOW_POPUP_MENU;
+#endif
+    CHECK((SDL_GetWindowFlags(overrideSdl) & decorationFree) != 0,
+          "override-redirect top-level was neither an SDL popup nor borderless");
 
     Window partialTop =
         XCreateSimpleWindow(display, root, 20, 20, 64, 48, 0, 0, 0);
@@ -14702,9 +14742,11 @@ static int test_overlap_pointer_routing(Display *display)
     XSetWindowAttributes upperAttrs;
     memset(&upperAttrs, 0, sizeof(upperAttrs));
     upperAttrs.override_redirect = True;
+#ifndef LIBX11_COMPAT_SDL3
     CHECK(XChangeWindowAttributes(display, upper, CWOverrideRedirect,
                                   &upperAttrs),
           "overlap upper-window override_redirect setup failed");
+#endif
     XSelectInput(display, upper, ButtonPressMask | ButtonReleaseMask);
     CHECK(XMapWindow(display, upper), "overlap upper-window map failed");
     XSync(display, False);
@@ -14753,6 +14795,15 @@ static int test_overlap_pointer_routing(Display *display)
           "overlap owner-events grab release produced no ButtonRelease");
     CHECK(XUngrabPointer(display, CurrentTime),
           "overlap owner-events pointer ungrab failed");
+
+#ifdef LIBX11_COMPAT_SDL3
+    /* The explicit-grab case above uses an unrelated toplevel. Under SDL3
+     * marking it override-redirect before mapping can turn it into an
+     * anchored popup, which has its own routing behavior during capture. */
+    CHECK(XChangeWindowAttributes(display, upper, CWOverrideRedirect,
+                                  &upperAttrs),
+          "overlap upper-window override_redirect setup failed");
+#endif
 
     SDL_Event hover;
     SDL_zero(hover);

@@ -168,6 +168,17 @@ ifeq ($(XCB),1)
 	    tests/xcb-symbols.txt
 endif
 
+ifeq ($(SDL_BACKEND),sdl3)
+.PHONY: check-sdl3-x11-headless
+## Run the Xlib unit binary on SDL3's native X11 driver under bare Xvfb.
+check-sdl3-x11-headless: $(OUT)/tests/check
+	@command -v xvfb-run >/dev/null || { echo "Error: xvfb-run is required" >&2; exit 1; }
+	$(Q)xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
+	    env $(TEST_RUNTIME_ENV) SDL_VIDEODRIVER=x11 \
+	    LIBX11_COMPAT_TEST_X11_NO_WM=1 LIBX11_COMPAT_STATE_SNAPSHOT_TIMEOUT_SEC=2 \
+	    $(OUT)/tests/check
+endif
+
 ## Full local regression suite: unit tests, motif link/demos gates, the
 ## replay smoke tier, and the SSH-backed differential screenshots. The
 ## sub-targets are invoked via $(MAKE) so progress markers stay ordered

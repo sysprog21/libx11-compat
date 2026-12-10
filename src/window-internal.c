@@ -2617,6 +2617,16 @@ Bool configureWindow(Display *display,
                 SDL_AtomicSet(&windowStruct->suppressSdlResizeEcho, 1);
                 SDL_SetWindowSize(windowStruct->sdlWindow, logicalWidth,
                                   logicalHeight);
+#ifdef LIBX11_COMPAT_SDL3
+                /* The SDL3 X11 driver can commit the requested size after
+                 * SDL_SetWindowSize returns. Settle it while its events are
+                 * still suppressed so gravity uses the accepted dimensions. */
+                const char *driver = SDL_GetCurrentVideoDriver();
+                if (driver && strcmp(driver, "x11") == 0 &&
+                    !SDL_SyncWindow(windowStruct->sdlWindow))
+                    LOG("configureWindow: SDL_SyncWindow failed: %s\n",
+                        SDL_GetError());
+#endif
                 SDL_PumpEvents();
                 SDL_AtomicSet(&windowStruct->suppressSdlResizeEcho, 0);
                 SDL_GetWindowSize(windowStruct->sdlWindow, &logicalWidth,
