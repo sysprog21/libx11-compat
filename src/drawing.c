@@ -3443,6 +3443,19 @@ static SDL_Rect arcsUnionBbox(const XArc *arcs, int n_arcs, int64_t strokePad)
     return bbox;
 }
 
+static SDL_Rect filledArcDamage(Drawable d, int x, int y, unsigned int w,
+                                unsigned int h)
+{
+    /* Emitted span coordinates wrap to 16 bits and can reach the drawable
+     * origin even when the unwrapped ellipse lies far from it. */
+    if ((int64_t) x + w > 65536 || (int64_t) y + h > 65536) {
+        SDL_Rect bounds = {0};
+        getDrawableSize(d, &bounds.w, &bounds.h);
+        return bounds;
+    }
+    return arcDamageRect(x, y, w, h, 0);
+}
+
 static SDL_Rect lineDamageRect(int x1, int y1, int x2, int y2, int lineWidth)
 {
     int64_t minX = x1 < x2 ? x1 : x2, minY = y1 < y2 ? y1 : y2;
@@ -3659,25 +3672,11 @@ static Bool isConvexPolygon(const SDL_Point *points, int npoints)
 
 static Bool shouldUsePathArc(GC gc,
                              unsigned int width,
-                             unsigned int height,
-                             Bool fill)
+                             unsigned int height)
 {
     GraphicContext *gContext = GET_GC(gc);
     if (gContext->function != GXcopy)
         return False;
-    if (fill) {
-        if (gContext->fillStyle != FillSolid)
-            return False;
-
-        /* ArcChord rendering requires honoring the chord/pie distinction, which
-         * only the path accelerator does. Force the path even for small arcs to
-         * avoid the legacy pie-only fallback.
-         */
-        if (gContext->arcMode == ArcChord)
-            return True;
-        return width >= 16 || height >= 16;
-    }
-
     /* Stroke path handles wide lines and dashing; the legacy point-spray loop
      * draws disconnected dots for wide arcs and ignores LineOnOffDash /
      * LineDoubleDash entirely.
@@ -4220,6 +4219,413 @@ static void spanListAppend(SpanList *list, int x1, int y, int x2)
     list->rects[list->count++] = (SDL_Rect){x1, y, x2 - x1 + 1, 1};
 }
 
+/* Integer ellipse recurrence adapted from Xorg mi/mifillarc.c.
+ * Copyright 1987, 1989, 1998 The Open Group. Permission to use, copy, modify,
+ * distribute, and sell this software and its documentation for any purpose
+ * is hereby granted without fee, provided that the above copyright notice
+ * appear in all copies and that both that copyright notice and this
+ * permission notice appear in supporting documentation.
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * OPEN GROUP BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+ * AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ *
+ * Except as contained in this notice, the name of The Open Group shall not be
+ * used in advertising or otherwise to promote the sale, use or other dealings
+ * in this Software without prior written authorization from The Open Group.
+ *
+ * Copyright 1987 by Digital Equipment Corporation, Maynard, Massachusetts.
+ * All Rights Reserved.
+ * Permission to use, copy, modify, and distribute this software and its
+ * documentation for any purpose and without fee is hereby granted, provided
+ * that the above copyright notice appear in all copies and that both that
+ * copyright notice and this permission notice appear in supporting
+ * documentation, and that the name of Digital not be used in advertising or
+ * publicity pertaining to distribution of the software without specific,
+ * written prior permission.
+ * DIGITAL DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE, INCLUDING
+ * ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS, IN NO EVENT SHALL
+ * DIGITAL BE LIABLE FOR ANY SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR
+ * ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+ * WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ * ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS
+ * SOFTWARE.
+ */
+/* Xorg stores emitted span positions in signed 16-bit DDXPoint fields. Keep
+ * the original y while clipping partial arcs, then wrap the emitted span. */
+static int arcSpanCoordinate(int64_t value)
+{
+    unsigned int low = (unsigned int) ((uint64_t) value & 0xffffu);
+    return low < 0x8000u ? (int) low : (int) low - 0x10000;
+}
+
+static int64_t arcEdgeInt32(int64_t value)
+{
+    uint32_t low = (uint32_t) (uint64_t) value;
+    return low <= INT32_MAX ? (int64_t) low : (int64_t) low - 0x100000000LL;
+}
+
+static void appendFullEllipse(SpanList *spans, int x, int y,
+                              unsigned int width, unsigned int height,
+                              int drawableHeight, Bool wrapCoordinates,
+                              SpanList *lowerHalf)
+{
+    int64_t yy = height / 2, dy = height & 1u;
+    int64_t xorg = (int64_t) x + width / 2 + (width & 1u);
+    int64_t yorg = (int64_t) y + yy;
+    int64_t dx = 1 - (width & 1u);
+    int64_t xm, ym, xk, yk, error;
+    if (width == height) {
+        xm = ym = 8;
+        yk = yy * 8;
+        if (!dx) {
+            xk = 0;
+            error = -1;
+        } else {
+            ++yy;
+            yk += 4;
+            xk = -4;
+            error = -yy * 8;
+        }
+    } else {
+        ym = (int64_t) width * width * 8;
+        xm = (int64_t) height * height * 8;
+        yk = yy * ym;
+        if (!dy)
+            yk -= ym / 2;
+        if (!dx) {
+            xk = 0;
+            error = -xm / 8;
+        } else {
+            ++yy;
+            yk += ym;
+            xk = -xm / 2;
+            error = xk - yk;
+        }
+    }
+    int64_t xx = 0;
+    while (yy > 0 && !spans->failed) {
+        error += yk;
+        while (error >= 0) {
+            ++xx;
+            xk -= xm;
+            error += xk;
+        }
+        --yy;
+        yk -= ym;
+        int64_t length = xx * 2 + dx;
+        if (error == xk && length > 1)
+            --length;
+        int64_t left = xorg - xx, right = left + length - 1;
+        if (wrapCoordinates) {
+            left = arcSpanCoordinate(left);
+            right = left + length - 1;
+        }
+        if (length <= 0 || right < spans->clipX1 || left > spans->clipX2)
+            continue;
+        int leftClipped = clampToInt(left), rightClipped = clampToInt(right);
+        int64_t top = yorg - yy, bottom = yorg + yy + dy;
+        int topVisible = arcSpanCoordinate(top);
+        int bottomVisible = arcSpanCoordinate(bottom);
+        if (topVisible >= 0 && topVisible < drawableHeight)
+            spanListAppend(spans, leftClipped,
+                           wrapCoordinates ? topVisible : (int) top, rightClipped);
+        if ((lowerHalf || (yy + dy != 0 && (length > 1 || error != xk))) &&
+            bottomVisible >= 0 && bottomVisible < drawableHeight)
+            spanListAppend(lowerHalf ? lowerHalf : spans, leftClipped,
+                           wrapCoordinates ? bottomVisible : (int) bottom,
+                           rightClipped);
+    }
+}
+
+typedef struct {
+    int64_t x, step, delta, error, dx, dy;
+} ArcChordEdge;
+
+typedef struct {
+    ArcChordEdge top, bottom;
+    int64_t yorg, initialY, parity, minTop, maxTop, minBottom, maxBottom;
+    Bool rightBound, valid, horizontal;
+} ArcChordClip;
+
+/* Initialize the directed edges using Xorg's integer edge rules (see the
+ * Open Group notice above). */
+static void initChordEdge(ArcChordEdge *edge, int x, unsigned int width,
+                          unsigned int height, int64_t dx, int64_t dy,
+                          int64_t k, Bool top, Bool left)
+{
+    int64_t yy = height / 2 + !(width & 1u);
+    if (!top)
+        yy = -yy - (height & 1u);
+    /* miGetArcEdge uses 32-bit int arithmetic, including its overflow at
+     * protocol-limit sizes. Reproduce the deployed server's wrapping without
+     * invoking signed-overflow undefined behavior in this library. */
+    int64_t xady = arcEdgeInt32(k + yy * dx);
+    int64_t xx = xady <= 0
+                     ? arcEdgeInt32(-(arcEdgeInt32(-xady) / dy + 1))
+                     : (xady - 1) / dy;
+    edge->error = arcEdgeInt32(xady - xx * dy);
+    if ((top && dx < 0) || (!top && dx > 0))
+        edge->error = dy - edge->error + 1;
+    edge->x = xx + left + (int64_t) x + width / 2;
+    edge->delta = dx > 0 ? 1 : -1;
+    edge->step = dx > 0 ? dx / dy : -((-dx) / dy);
+    edge->dx = llabs(dx) % dy;
+    edge->dy = dy;
+    if (!top) {
+        edge->delta = -edge->delta;
+        edge->step = -edge->step;
+    }
+}
+
+static void chordEndpoint(int64_t angle, unsigned int width,
+                          unsigned int height, double *x, double *y)
+{
+    switch (angle) {
+    case 0: *x = width / 2.0; *y = 0.0; break;
+    case 90 * 64: *x = 0.0; *y = height / 2.0; break;
+    case 180 * 64: *x = -(double) width / 2.0; *y = 0.0; break;
+    case 270 * 64: *x = 0.0; *y = -(double) height / 2.0; break;
+    default: {
+        double radians = angle * (M_PI / 11520.0);
+        *x = cos(radians) * width / 2.0;
+        *y = sin(radians) * height / 2.0;
+        break;
+    }
+    }
+}
+
+static ArcChordClip makeChordClip(int x, int y, unsigned int width,
+                                   unsigned int height, int64_t firstAngle,
+                                   int64_t lastAngle)
+{
+    ArcChordClip result = {0};
+    double x1, y1, x2, y2;
+    chordEndpoint(firstAngle, width, height, &x1, &y1);
+    chordEndpoint(lastAngle, width, height, &x2, &y2);
+    double deltaX = x2 - x1, deltaY = y2 - y1;
+    Bool integral = firstAngle % (90 * 64) == 0 &&
+                    lastAngle % (90 * 64) == 0;
+    double adx = fabs(deltaX), ady = fabs(deltaY);
+    double scale = fmax(adx, ady);
+    if (scale == 0.0)
+        return result;
+    int64_t dx = integral ? (int64_t) lround(adx * 2.0)
+                          : (int64_t) floor(adx * 32768.0 / scale + 0.5);
+    int64_t dy = integral ? (int64_t) lround(ady * 2.0)
+                          : (int64_t) floor(ady * 32768.0 / scale + 0.5);
+    int signX = deltaX < 0.0 ? -1 : 1;
+    int signY = deltaY < 0.0 ? -1 : 1;
+    if (height & 1u) {
+        y1 -= 0.5;
+        y2 -= 0.5;
+    }
+    if (width & 1u) {
+        x1 += 0.5;
+        x2 += 0.5;
+    }
+    result.rightBound = signY < 0;
+    result.yorg = (int64_t) y + height / 2;
+    result.initialY = height / 2 + !(width & 1u);
+    result.parity = height & 1u;
+    if (!dy) {
+        result.minTop = 0;
+        result.maxTop = height / 2;
+        result.minBottom = 1 - result.parity;
+        result.maxBottom = result.maxTop - 1;
+        int64_t edgeY = (int64_t) floor(y1 + (signX < 0 ? 1.0 : 0.0));
+        if (signX < 0) {
+            if (edgeY >= 0) {
+                result.minTop = edgeY;
+                result.minBottom = height;
+            } else {
+                result.maxBottom = -edgeY - result.parity;
+            }
+        } else if (edgeY >= 0) {
+            result.maxTop = edgeY;
+        } else {
+            result.minTop = height;
+            result.minBottom = -edgeY - result.parity;
+        }
+        result.horizontal = True;
+        result.valid = True;
+        return result;
+    }
+    if (!dx) {
+        int64_t edgeX = (int64_t) ceil(x1 - (signY < 0 ? 1.0 : 0.0)) +
+                        x + width / 2;
+        result.top = (ArcChordEdge){.x = edgeX, .error = 1, .dy = 1};
+        result.bottom = result.top;
+        result.valid = True;
+        return result;
+    }
+    dx *= signX * signY;
+    int64_t k = (int64_t) ceil(((x1 + x2) * dy - (y1 + y2) * dx) / 2.0);
+    initChordEdge(&result.top, x, width, height, dx, dy, k, True,
+                  !result.rightBound);
+    initChordEdge(&result.bottom, x, width, height, dx, dy, k, False,
+                  !result.rightBound);
+    result.valid = True;
+    return result;
+}
+
+static int64_t arcEdgeAt(const ArcChordEdge *edge, int64_t steps)
+{
+    int64_t crossings = (steps * edge->dx + edge->dy - edge->error) / edge->dy;
+    return edge->x - steps * edge->step - crossings * edge->delta;
+}
+
+static Bool clipChordSpan(const ArcChordClip *clip, int py,
+                          int64_t *left, int64_t *right)
+{
+    Bool top = py <= clip->yorg;
+    if (clip->horizontal) {
+        int64_t yy = top ? clip->yorg - py : py - clip->yorg - clip->parity;
+        Bool inside = top ? (yy >= clip->minTop && yy <= clip->maxTop)
+                          : (yy >= clip->minBottom && yy <= clip->maxBottom);
+        if (top && !clip->parity && yy == 0)
+            inside = inside || (clip->minBottom <= 0 && clip->maxBottom >= 0);
+        /* Xorg uses x=65536 as the stationary right edge for a horizontal
+         * chord; it becomes observable for arcs near the protocol limit. */
+        if (*right > 65536)
+            *right = 65536;
+        return inside;
+    }
+    const ArcChordEdge *edge = top ? &clip->top : &clip->bottom;
+    int64_t yy = top ? clip->yorg - py : py - clip->yorg - clip->parity;
+    int64_t steps = clip->initialY - yy;
+    int64_t edgeX = arcEdgeAt(edge, steps);
+    if (clip->rightBound && *right > edgeX)
+        *right = edgeX;
+    if (!clip->rightBound && *left < edgeX)
+        *left = edgeX;
+    return True;
+}
+
+typedef struct {
+    ArcChordEdge edge1, edge2;
+    int64_t yorg, initialY, parity, minTop, maxTop, minBottom, maxBottom;
+    Bool edge1Top, edge2Top, flipTop, flipBottom;
+} ArcPieClip;
+
+static void initPieEdge(ArcChordEdge *edge, int x, unsigned int width,
+                        unsigned int height, int64_t angle, Bool top, Bool left)
+{
+    double radians = angle * (M_PI / 11520.0);
+    double fx = cos(radians) * width, fy = sin(radians) * height;
+    int64_t dx, dy;
+    if (angle == 0 || angle == 180 * 64) {
+        dx = angle == 0 ? -1 : 1;
+        dy = 0;
+    } else if (angle == 90 * 64 || angle == 270 * 64) {
+        dx = 0;
+        dy = angle == 90 * 64 ? 1 : -1;
+    } else {
+        double scale = fmax(fabs(fx), fabs(fy));
+        dx = (int64_t) floor(fabs(fx) * 32768.0 / scale + 0.5);
+        dy = (int64_t) floor(fabs(fy) * 32768.0 / scale + 0.5);
+        if (fx < 0.0)
+            dx = -dx;
+        if (fy < 0.0)
+            dy = -dy;
+    }
+    if (!dy) {
+        *edge = (ArcChordEdge){.x = left ? -65536 : 65536,
+                               .error = 1, .dy = 1};
+    } else if (!dx) {
+        int64_t edgeX = (int64_t) x + width / 2;
+        if (left && (width & 1u))
+            ++edgeX;
+        else if (!left && !(width & 1u))
+            --edgeX;
+        *edge = (ArcChordEdge){.x = edgeX, .error = 1, .dy = 1};
+    } else {
+        if (dy < 0) {
+            dx = -dx;
+            dy = -dy;
+        }
+        int64_t k = (height & 1u) ? dx : 0;
+        if (width & 1u)
+            k += dy;
+        initChordEdge(edge, x, width, height, dx * 2, dy * 2, k, top, left);
+    }
+}
+
+static ArcPieClip makePieClip(int x, int y, unsigned int width,
+                              unsigned int height, int64_t first, int64_t last)
+{
+    ArcPieClip clip = {0};
+    clip.yorg = (int64_t) y + height / 2;
+    clip.initialY = height / 2 + !(width & 1u);
+    clip.parity = height & 1u;
+    clip.minTop = 0;
+    clip.maxTop = height / 2;
+    clip.minBottom = 1 - clip.parity;
+    clip.maxBottom = clip.maxTop - 1;
+    clip.edge1Top = first < 180 * 64;
+    clip.edge2Top = last <= 180 * 64;
+    if (last == 0 || first == 180 * 64) {
+        clip.minTop = (last ? clip.edge2Top : clip.edge1Top)
+                          ? clip.minBottom : height;
+        clip.minBottom = 0;
+    } else if (first == 0 || last == 180 * 64) {
+        clip.minTop = clip.minBottom;
+        clip.minBottom = (first ? clip.edge1Top : clip.edge2Top) ? height : 0;
+    } else if (clip.edge1Top == clip.edge2Top) {
+        if (last < first) {
+            clip.flipTop = clip.edge1Top;
+            clip.flipBottom = !clip.edge1Top;
+        } else if (clip.edge1Top) {
+            clip.minTop = 1;
+            clip.minBottom = height;
+        } else {
+            clip.minBottom = 0;
+            clip.minTop = height;
+        }
+    }
+    initPieEdge(&clip.edge1, x, width, height, first, clip.edge1Top,
+                !clip.edge1Top);
+    initPieEdge(&clip.edge2, x, width, height, last, clip.edge2Top,
+                clip.edge2Top);
+    return clip;
+}
+
+static Bool clipPieSpan(const ArcPieClip *clip, int py, Bool top, int part,
+                        int64_t *spanLeft, int64_t *spanRight)
+{
+    int64_t yy = top ? clip->yorg - py : py - clip->yorg - clip->parity;
+    if (top ? (yy < clip->minTop || yy > clip->maxTop)
+            : (yy < clip->minBottom || yy > clip->maxBottom))
+        return False;
+    int64_t steps = clip->initialY - yy;
+    int64_t left = INT64_MIN / 4, right = INT64_MAX / 4;
+    if (clip->edge1Top == top) {
+        int64_t edge = arcEdgeAt(&clip->edge1, steps);
+        if (top)
+            right = edge;
+        else
+            left = edge;
+    }
+    if (clip->edge2Top == top) {
+        int64_t edge = arcEdgeAt(&clip->edge2, steps);
+        if (top)
+            left = edge;
+        else
+            right = edge;
+    }
+    Bool flip = top ? clip->flipTop : clip->flipBottom;
+    if ((!flip || part == 1) && *spanLeft < left)
+        *spanLeft = left;
+    if ((!flip || part == 0) && *spanRight > right)
+        *spanRight = right;
+    return True;
+}
+
 static void drawFilledSpan(SDL_Renderer *renderer,
                            const GraphicContext *gContext,
                            SpanList *sink,
@@ -4491,51 +4897,73 @@ static int fillArcOnRenderer(SDL_Renderer *renderer,
                              int angle1,
                              int angle2)
 {
-    GraphicContext *gContext = GET_GC(gc);
-    if (shouldUsePathArc(gc, width, height, True)) {
-        Path path;
-        if (pathInit(&path)) {
-            Bool ok = appendXArcPath(&path, x, y, width, height, angle1, angle2,
-                                     gContext->arcMode) &&
-                      rasterFillPathOnRenderer(renderer, d, gc, &path);
-            pathFree(&path);
-            if (ok)
-                return 1;
-        }
-    }
-    SDL_BlendMode blendMode =
-        gContext->function == GXcopy ? SDL_BLENDMODE_NONE : SDL_BLENDMODE_BLEND;
-    applySdlDrawState(renderer, gc, blendMode, gContext->foreground);
-    double rx = width / 2.0, ry = height / 2.0;
-    if (rx <= 0.0 || ry <= 0.0)
+    if (width == 0 || height == 0 || angle2 == 0 ||
+        (width == 1 && (height & 1u)))
         return 1;
-    double cx = x + rx, cy = y + ry;
-    double start = angle1 / 64.0;
-    double extent = angle2 / 64.0;
-    int clipCount = getGcClipIterationCount(gc, d);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, d))
-            continue;
-        for (int py = y; py < y + (int) height; py++) {
-            for (int px = x; px < x + (int) width; px++) {
-                double nx = (px + 0.5 - cx) / rx, ny = (py + 0.5 - cy) / ry;
-                if (nx * nx + ny * ny > 1.0)
-                    continue;
-                double degrees = atan2(-ny, nx) * 180.0 / M_PI;
-                if (degrees < 0.0)
-                    degrees += 360.0;
-                double rel = degrees - start;
-                while (rel < 0.0)
-                    rel += 360.0;
-                Bool inArc =
-                    extent >= 0.0 ? rel <= extent : rel >= 360.0 + extent;
-                if (fabs(extent) >= 360.0 || inArc)
-                    SDL_RenderDrawPoint(renderer, px, py);
+    int dw = 0, dh = 0;
+    if (!getDrawableSize(d, &dw, &dh) || dw <= 0 || dh <= 0)
+        return 1;
+
+    SpanList spans = {.clipX1 = 0, .clipX2 = dw - 1};
+    if (angle2 >= 360 * 64 || angle2 <= -360 * 64) {
+        appendFullEllipse(&spans, x, y, width, height, dh, True, NULL);
+    } else {
+        const int turn = 360 * 64;
+        int first = angle1 + (angle2 < 0 ? angle2 : 0);
+        int last = angle1 + (angle2 > 0 ? angle2 : 0);
+        first = (first % turn + turn) % turn;
+        last = (last % turn + turn) % turn;
+        Bool chord = GET_GC(gc)->arcMode == ArcChord;
+        ArcChordClip chordClip = {0};
+        ArcPieClip pieClip = {0};
+        if (chord) {
+            chordClip = makeChordClip(x, y, width, height, first, last);
+            if (!chordClip.valid)
+                return 1;
+        } else {
+            pieClip = makePieClip(x, y, width, height, first, last);
+        }
+
+        /* Clip the slice before wrapping the emitted span start to the
+         * signed 16-bit DDXPoint coordinate used by Xorg. */
+        Bool wrapX = (int64_t) x + width > 65536;
+        SpanList upper = {.clipX1 = wrapX ? INT_MIN : 0,
+                          .clipX2 = wrapX ? INT_MAX : dw - 1};
+        SpanList lower = {.clipX1 = upper.clipX1, .clipX2 = upper.clipX2};
+        appendFullEllipse(&upper, x, y, width, height, dh, False,
+                          chord ? NULL : &lower);
+        spans.failed = upper.failed || lower.failed;
+        for (int half = 0; half < (chord ? 1 : 2); ++half) {
+            const SpanList *rows = half ? &lower : &upper;
+            int parts = !chord && (half ? pieClip.flipBottom : pieClip.flipTop)
+                            ? 2 : 1;
+            for (size_t i = 0; i < rows->count && !spans.failed; ++i) {
+                SDL_Rect row = rows->rects[i];
+                for (int py = row.y; py < row.y + row.h; ++py) {
+                    for (int part = 0; part < parts; ++part) {
+                        int64_t left = row.x, right = left + row.w - 1;
+                        Bool inside = chord
+                            ? clipChordSpan(&chordClip, py, &left, &right)
+                            : clipPieSpan(&pieClip, py, !half, part, &left, &right);
+                        if (inside && left <= right) {
+                            int outputLeft = wrapX ? arcSpanCoordinate(left)
+                                                   : (int) left;
+                            spanListAppend(&spans, outputLeft,
+                                           arcSpanCoordinate(py),
+                                           outputLeft + (int) (right - left));
+                        }
+                    }
+                }
             }
         }
+        free(upper.rects);
+        free(lower.rects);
     }
-    clearRendererClip(renderer);
-    return 1;
+    Bool ok = !spans.failed && spans.count <= INT_MAX;
+    if (ok && spans.count)
+        ok = fillRectsWithStyle(renderer, gc, d, spans.rects, (int) spans.count);
+    free(spans.rects);
+    return ok;
 }
 
 int XFillArc(Display *display,
@@ -4561,7 +4989,16 @@ int XFillArc(Display *display,
         handleError(0, display, d, 0, BadDrawable, 0);
         return 0;
     }
-    SDL_Rect arcBbox = arcDamageRect(x, y, width, height, 0);
+    if (GET_GC(gc)->fillStyle == FillTiled && !tileFillUsable(display, d, gc))
+        return 0;
+    /* Xlib encodes each field of a fill arc in 16 bits. */
+    x = arcSpanCoordinate(x);
+    y = arcSpanCoordinate(y);
+    width &= 0xffffu;
+    height &= 0xffffu;
+    angle1 = arcSpanCoordinate(angle1);
+    angle2 = arcSpanCoordinate(angle2);
+    SDL_Rect arcBbox = filledArcDamage(d, x, y, width, height);
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &arcBbox);
     int result =
@@ -4569,6 +5006,8 @@ int XFillArc(Display *display,
     shapeGuardEnd(&sg);
     if (result)
         presentDrawableRectIfVisible(d, &arcBbox);
+    else
+        handleError(0, display, d, 0, BadAlloc, 0);
     return result;
 }
 
@@ -4583,7 +5022,7 @@ static int drawArcOnRenderer(SDL_Renderer *renderer,
                              int angle2)
 {
     GraphicContext *gContext = GET_GC(gc);
-    if (shouldUsePathArc(gc, width, height, False)) {
+    if (shouldUsePathArc(gc, width, height)) {
         Path path;
         if (pathInit(&path)) {
             Bool ok = appendXArcPath(&path, x, y, width, height, angle1, angle2,
@@ -4682,7 +5121,7 @@ int XDrawArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
     shapeGuardBegin(&sg, d, renderer, &arcsBbox);
     Bool canBatchPath = True;
     for (int i = 0; i < n_arcs; i++) {
-        if (!shouldUsePathArc(gc, arcs[i].width, arcs[i].height, False)) {
+        if (!shouldUsePathArc(gc, arcs[i].width, arcs[i].height)) {
             canBatchPath = False;
             break;
         }
@@ -4736,7 +5175,15 @@ int XFillArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
         handleError(0, display, d, 0, BadDrawable, 0);
         return 0;
     }
-    SDL_Rect fillBbox = arcsUnionBbox(arcs, n_arcs, 0);
+    if (GET_GC(gc)->fillStyle == FillTiled && !tileFillUsable(display, d, gc))
+        return 0;
+    SDL_Rect fillBbox = filledArcDamage(d, arcs[0].x, arcs[0].y,
+                                        arcs[0].width, arcs[0].height);
+    for (int i = 1; i < n_arcs; i++) {
+        SDL_Rect damage = filledArcDamage(d, arcs[i].x, arcs[i].y,
+                                          arcs[i].width, arcs[i].height);
+        unionRect(&fillBbox, &damage, &fillBbox);
+    }
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &fillBbox);
     for (int i = 0; i < n_arcs; i++) {
@@ -4744,6 +5191,8 @@ int XFillArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
                                arcs[i].width, arcs[i].height, arcs[i].angle1,
                                arcs[i].angle2)) {
             shapeGuardEnd(&sg);
+            presentDrawableRectIfVisible(d, &fillBbox);
+            handleError(0, display, d, 0, BadAlloc, 0);
             return 0;
         }
     }

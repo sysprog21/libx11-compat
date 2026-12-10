@@ -17,6 +17,7 @@
 #include <X11/keysym.h>
 #include <X11/cursorfont.h>
 #include "sdl-compat.h"
+#include <limits.h>
 #include <wchar.h>
 #include <fontconfig/fontconfig.h>
 
@@ -2509,6 +2510,81 @@ static void clear_drawable(Display *display,
     XFillRectangle(display, d, gc, 0, 0, (unsigned) w, (unsigned) h);
 }
 
+/* Exercise both the unwrapped geometry and the shim's signed span-coordinate
+ * conversion. The wrapped case is deliberately a shim-only assertion. */
+static int test_eccentric_arc_coverage(Display *display)
+{
+    enum { SIDE = 12, CENTER = 8, LONG_AXIS = 65000, SHORT_AXIS = 32 };
+    const unsigned long background = 0x294967;
+    const unsigned long planeMask = 0xffff00;
+    Window root = DefaultRootWindow(display);
+    int depth = DefaultDepth(display, DefaultScreen(display));
+    Pixmap dest = XCreatePixmap(display, root, SIDE, SIDE, depth);
+    Pixmap tile = XCreatePixmap(display, root, TILE_W, TILE_H, depth);
+    CHECK(dest != None && tile != None, "eccentric arc pixmap allocation failed");
+    GC gc = XCreateGC(display, dest, 0, NULL);
+    GC tileGc = XCreateGC(display, tile, 0, NULL);
+    CHECK(gc && tileGc, "eccentric arc GC allocation failed");
+    unsigned long tilePx[TILE_H][TILE_W];
+    CHECK(make_tile(display, tile, tileGc, 0, tilePx), "arc tile setup failed");
+    XSetTile(display, gc, tile);
+    XSetTSOrigin(display, gc, 1, 2);
+    XRectangle clip = {2, 2, 9, 9};
+    for (int layout = 0; layout < 3; ++layout) {
+        Bool tall = layout != 0;
+        Bool wrapped = layout == 2;
+        for (int chord = 0; chord < 2; ++chord) {
+            clear_drawable(display, dest, gc, background, SIDE, SIDE);
+            XSetClipRectangles(display, gc, 0, 0, &clip, 1, Unsorted);
+            XSetFillStyle(display, gc, FillTiled);
+            XSetFunction(display, gc, GXxor);
+            XSetPlaneMask(display, gc, planeMask);
+            XSetArcMode(display, gc, chord ? ArcChord : ArcPieSlice);
+            int width = tall ? SHORT_AXIS : LONG_AXIS;
+            int height = tall ? LONG_AXIS : SHORT_AXIS;
+            int originY = wrapped ? SHRT_MAX : CENTER - height / 2;
+            CHECK(XFillArc(display, dest, gc, CENTER - width / 2, originY,
+                           width, height, 35 * 64, 215 * 64),
+                  "eccentric arc fill failed");
+
+            XImage *image = XGetImage(display, dest, 0, 0, SIDE, SIDE,
+                                      AllPlanes, ZPixmap);
+            CHECK(image != NULL, "eccentric arc readback failed");
+            for (int y = 0; y < SIDE; ++y)
+                for (int x = 0; x < SIDE; ++x) {
+                    int axis = tall ? x : y;
+                    Bool clipped = x < clip.x || x >= clip.x + clip.width ||
+                                   y < clip.y || y >= clip.y + clip.height;
+                    /* The tall crops sample rows close to the horizontal axis
+                     * (y + 65536 in the wrapped case). Their left and right
+                     * columns are near 180 and 0 degrees respectively.
+                     * The wide arc samples the 90 and 270 degree sides.
+                     * The chord contains the entire crop in both cases.
+                     * Skip the pie boundary where pixel quantization matters. */
+                    if (!clipped && !chord && axis >= CENTER - 1 &&
+                        axis <= CENTER + 1)
+                        continue;
+                    /* Red varies with x and green with y in make_tile.
+                     * The nonzero background distinguishes XOR from copy. */
+                    unsigned long expected = background;
+                    if (!clipped && (chord || axis < CENTER))
+                        expected ^= tile_expect(tilePx, x, y, 1, 2) & planeMask;
+                    CHECK((XGetPixel(image, x, y) & 0xffffff) == expected,
+                          "eccentric arc coverage differs from geometry");
+                }
+            XDestroyImage(image);
+            XSetClipMask(display, gc, None);
+            XSetFunction(display, gc, GXcopy);
+            XSetPlaneMask(display, gc, AllPlanes);
+        }
+    }
+    XFreeGC(display, tileGc);
+    XFreeGC(display, gc);
+    XFreePixmap(display, tile);
+    XFreePixmap(display, dest);
+    return 1;
+}
+
 static int test_fill_tiled(Display *display)
 {
     Window root = RootWindow(display, DefaultScreen(display));
@@ -2710,7 +2786,45 @@ static int test_fill_tiled(Display *display)
           "oversized tiled rectangle not painted to the drawable edge");
     XDestroyImage(img);
 
-    /* 4. Raster op: GXxor against a known destination, and plane mask. */
+    /* 4. Solid and tiled pie and chord fills share their span coverage. */
+    int arcModes[] = {ArcPieSlice, ArcChord};
+    for (int m = 0; m < 2; m++) {
+        for (int pass = 0; pass < 2; pass++) {
+            int a1 = pass ? 30 * 64 : 0, a2 = pass ? 250 * 64 : 360 * 64;
+            clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
+            clear_drawable(display, ref, refGc, black, TILE_DEST, TILE_DEST);
+            XSetFillStyle(display, gc, FillTiled);
+            XSetArcMode(display, gc, arcModes[m]);
+            XSetArcMode(display, refGc, arcModes[m]);
+            XSetForeground(display, refGc, 0xFFFFFFFFul);
+            XFillArc(display, ref, refGc, 6, 8, 50, 44, a1, a2);
+            XFillArc(display, dest, gc, 6, 8, 50, 44, a1, a2);
+            XImage *r = XGetImage(display, ref, 0, 0, TILE_DEST, TILE_DEST,
+                                  AllPlanes, ZPixmap);
+            img = XGetImage(display, dest, 0, 0, TILE_DEST, TILE_DEST,
+                            AllPlanes, ZPixmap);
+            CHECK(r && img, "arc readback failed");
+            int disagree = 0, painted = 0;
+            for (int y = 0; y < TILE_DEST; y++)
+                for (int x = 0; x < TILE_DEST; x++) {
+                    unsigned long got = XGetPixel(img, x, y);
+                    Bool solid = XGetPixel(r, x, y) != bgPixel;
+                    if (got != bgPixel) {
+                        painted++;
+                        CHECK(got == tile_expect(tilePx, x, y, -5, 4),
+                              "tiled arc pixel is not the phased tile color");
+                    }
+                    disagree += solid != (got != bgPixel);
+                }
+            XDestroyImage(r);
+            XDestroyImage(img);
+            CHECK(painted > 600, "tiled arc painted too little");
+            CHECK(disagree == 0, "tiled arc coverage differs from solid arc");
+        }
+    }
+    XSetArcMode(display, gc, ArcPieSlice);
+
+    /* 5. Raster op: GXxor against a known destination, and plane mask. */
     clear_drawable(display, dest, gc, 0xFF102030ul, TILE_DEST, TILE_DEST);
     XImage *base = XGetImage(display, dest, 0, 0, 1, 1, AllPlanes, ZPixmap);
     CHECK(base != NULL, "xor base readback failed");
@@ -2757,7 +2871,7 @@ static int test_fill_tiled(Display *display)
         }
     XDestroyImage(img);
 
-    /* 5. Tile mutation: a redrawn tile must show up in the next fill. */
+    /* 6. Tile mutation: a redrawn tile must show up in the next fill. */
     unsigned long tile2[TILE_H][TILE_W];
     CHECK(make_tile(display, tile, tileGc, 90, tile2), "tile repaint failed");
     CHECK(tile2[0][0] != tilePx[0][0], "repainted tile identical");
@@ -2773,7 +2887,7 @@ static int test_fill_tiled(Display *display)
                   "tiled fill used a stale tile after mutation");
     XDestroyImage(img);
 
-    /* 6. Tile as destination: result is the snapshot, shifted. */
+    /* 7. Tile as destination: result is the snapshot, shifted. */
     CHECK(make_tile(display, tile, tileGc, 0, tilePx), "tile reset failed");
     XSetTSOrigin(display, gc, 1, 0);
     XFillRectangle(display, tile, gc, 0, 0, TILE_W, TILE_H);
@@ -2786,7 +2900,7 @@ static int test_fill_tiled(Display *display)
     XDestroyImage(img);
     CHECK(make_tile(display, tile, tileGc, 0, tilePx), "tile reset 2 failed");
 
-    /* 7. Depth mismatch raises BadMatch and draws nothing. */
+    /* 8. Depth mismatch raises BadMatch and draws nothing. */
     Pixmap bitmap = XCreatePixmap(display, root, 2, 2, 1);
     CHECK(bitmap != None, "depth-1 tile failed");
     clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
@@ -2806,7 +2920,7 @@ static int test_fill_tiled(Display *display)
     XDestroyImage(img);
     XSetTile(display, gc, tile);
 
-    /* 8. Two top-level windows (separate renderers) tile the same pixmap, and
+    /* 9. Two top-level windows (separate renderers) tile the same pixmap, and
      * the pixmap survives destruction of one of them.
      */
     Window wins[2];
@@ -2835,7 +2949,7 @@ static int test_fill_tiled(Display *display)
         XDestroyWindow(display, wins[i]);
     }
 
-    /* 9. A GC with FillTiled but no tile falls back to the foreground. */
+    /* 10. A GC with FillTiled but no tile falls back to the foreground. */
     GC bare = XCreateGC(display, dest, 0, NULL);
     clear_drawable(display, dest, bare, black, TILE_DEST, TILE_DEST);
     XSetForeground(display, bare, 0xFF00FF00ul);
@@ -15825,6 +15939,7 @@ int main(void)
     run_test("pixmaps", test_pixmaps);
     run_test("drawables_and_gcs", test_drawables_and_gcs);
     run_test("fill_tiled", test_fill_tiled);
+    run_test("eccentric_arc_coverage", test_eccentric_arc_coverage);
     run_test("drawing_coverage", test_drawing_coverage);
     run_test("gxxor_self_inverse", test_gxxor_self_inverse);
     run_test("pixmap_readback_cache", test_pixmap_readback_cache);

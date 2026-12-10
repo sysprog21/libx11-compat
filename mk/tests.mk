@@ -114,6 +114,47 @@ check-tile-rops-reference: $(OUT)/tests/probe-tile-rops-system $(OUT)/tests/prob
 	        echo "  OK      tiled raster ops ($$driver)"; \
 	    done
 
+# Keep the system-Xlib and compat binaries separate. SDL diagnostics go to
+# stderr, so they cannot contaminate a reference run's pixel stream.
+define arc_reference
+$(OUT)/tests/probe-$(1)-system: tests/$(2).c | $(OUT)
+	@mkdir -p $$(dir $$@)
+	@echo "  CC      $$< (system X11 $(1))"
+	$$(Q)$$(CC) $$(CFLAGS_EXTRA) $(3) $$< $$$$($$(PKG_CONFIG) --cflags --libs x11) -o $$@
+
+$(OUT)/tests/probe-$(1)-compat: tests/$(2).c $(TARGET)
+	@mkdir -p $$(dir $$@)
+	@echo "  CC      $$< (compat $(1))"
+	$$(Q)$$(CC) $$(CPPFLAGS) $$(FP_CFLAGS) $$(CFLAGS_EXTRA) $(3) $$< \
+	    $$(TARGET) $$(LDLIBS) $$(TEST_LDFLAGS) -o $$@
+
+.PHONY: check-$(1)-reference
+check-$(1)-reference: $(OUT)/tests/probe-$(1)-system $(OUT)/tests/probe-$(1)-compat
+	@command -v xvfb-run >/dev/null || { echo "Error: xvfb-run is required" >&2; exit 1; }
+	$$(Q)set -e; tmp=$$$$(mktemp -d); trap 'rm -rf "$$$$tmp"' EXIT; \
+	    xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	        env -u LD_LIBRARY_PATH $(OUT)/tests/probe-$(1)-system >"$$$$tmp/reference"; \
+	    for driver in $$(POLYGON_REFERENCE_DRIVERS); do \
+	        xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	            sh -c 'exec "$$$$@" 2>&3' sh env SDL_VIDEODRIVER=$$$$driver $$(TEST_RUNTIME_ENV) \
+	            $(OUT)/tests/probe-$(1)-compat >"$$$$tmp/actual" 3>&2; \
+	        if ! cmp -s "$$$$tmp/reference" "$$$$tmp/actual"; then \
+	            diff -u "$$$$tmp/reference" "$$$$tmp/actual" | head -60; exit 1; \
+	        fi; \
+	        echo "  OK      $(1) ($$$$driver)"; \
+	    done
+endef
+
+$(eval $(call arc_reference,arcs,probe-polygon-reference,-DPROBE_ARCS))
+$(eval $(call arc_reference,solid-arcs,probe-polygon-reference,-DPROBE_ARCS -DPROBE_ARC_SOLID))
+$(eval $(call arc_reference,arc-rops,probe-polygon-reference,-DPROBE_ARCS -DPROBE_ARC_ROPS))
+$(eval $(call arc_reference,arc-cardinal,probe-polygon-reference,-DPROBE_ARC_CARDINAL))
+$(eval $(call arc_reference,arc-horizontal,probe-polygon-reference,-DPROBE_ARC_HORIZONTAL))
+$(eval $(call arc_reference,arc-grid,probe-arc-grid))
+$(eval $(call arc_reference,arc-large,probe-arc-large))
+$(eval $(call arc_reference,arc-noncardinal,probe-arc-large,-DPROBE_ARC_NONCARDINAL))
+$(eval $(call arc_reference,ellipses,probe-polygon-reference,-DPROBE_ELLIPSES))
+
 $(XCB_REFERENCE_BIN): tests/probe-system-xcb.c | $(OUT)
 	@mkdir -p $(dir $@)
 	@echo "  CC      $< (system XCB)"
