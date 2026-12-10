@@ -3,6 +3,7 @@
  *
  * Search order (first hit wins):
  *   1. $LIBX11_COMPAT_EGL       -- explicit override, pins ANGLE vs Mesa.
+ *      $LIBX11_COMPAT_EGL_STRICT=1 disables further provider discovery.
  *   2. plugins/<platform>/libEGL -- the vendored ANGLE build shipped next to
  *      libx11-compat (macOS today), located relative to this module via
  *      dladdr so it works regardless of the install prefix.
@@ -67,12 +68,23 @@ static char *pluginCandidatePath(void)
 static void *dlopenEgl(void)
 {
     const char *override = getenv("LIBX11_COMPAT_EGL");
+    const char *strictEnv = getenv("LIBX11_COMPAT_EGL_STRICT");
+    bool strict = strictEnv && strcmp(strictEnv, "1") == 0;
     if (override && override[0]) {
         void *handle = dlopen(override, RTLD_NOW | RTLD_LOCAL);
         if (handle)
             return handle;
+        if (strict) {
+            fprintf(stderr, "EGL: required provider %s failed to load: %s\n",
+                    override, dlerror());
+            return NULL;
+        }
         LOG("EGL: LIBX11_COMPAT_EGL=%s did not load: %s\n", override,
             dlerror());
+    }
+    if (strict) {
+        fputs("EGL: strict mode requires LIBX11_COMPAT_EGL\n", stderr);
+        return NULL;
     }
 
     char *plugin = pluginCandidatePath();

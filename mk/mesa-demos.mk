@@ -29,7 +29,7 @@ MESA_DEMOS_NAMES := $(MESA_DEMOS_SIMPLE)
 MESA_DEMOS_BINS := $(addprefix $(MESA_DEMOS_BUILD_DIR)/,$(MESA_DEMOS_NAMES))
 MESA_DEMOS_GIT_Q := $(if $(filter 1,$(V)),,--quiet)
 
-.PHONY: mesa-demos check-mesa-demos
+.PHONY: mesa-demos check-mesa-demos check-mesa-demos-metal
 
 $(MESA_DEMOS_SRC_STAMP): mk/mesa-demos.mk
 	@echo "  GIT     $(MESA_DEMOS_URL)"
@@ -148,14 +148,25 @@ endef
 
 ifeq ($(UNAME_S),Darwin)
 check-mesa-demos:
-	$(Q)if ! test -f $(MESA_DEMOS_ANGLE); then \
+	$(Q)if ! test -f "$(MESA_DEMOS_ANGLE)"; then \
 	    echo "  SKIP    mesa-demos GLX render (needs ANGLE; run make build-angle)"; \
 	    exit 0; \
 	fi; \
+	$(MAKE) --no-print-directory check-mesa-demos-metal
+
+## Required ANGLE/Metal run. The pinned ANGLE build only includes Metal.
+check-mesa-demos-metal:
+	$(Q)set -e; \
+	egl="$(abspath $(OUT)/angle/libEGL.dylib)"; \
+	if ! test -f "$$egl" || ! test -f "$(MESA_DEMOS_ANGLE)"; then \
+	    echo "Error: ANGLE/Metal requires make fetch-angle and make build-angle" >&2; exit 1; \
+	fi; \
+	echo "  EGL     $$egl (required ANGLE/Metal provider)"; \
 	$(MAKE) --no-print-directory mesa-demos; \
-	set -e; for name in $(MESA_DEMOS_NAMES); do \
+	for name in $(MESA_DEMOS_NAMES); do \
 	    echo "  CHECK   mesa-demo $$name"; \
-	    scripts/run-mesa-demo.sh $$name --snapshot $(OUT)/mesa-demo-$$name.png; \
+	    LIBX11_COMPAT_EGL="$$egl" LIBX11_COMPAT_EGL_STRICT=1 \
+	        scripts/run-mesa-demo.sh $$name --snapshot $(OUT)/mesa-demo-$$name.png; \
 	    $(call MESA_DEMO_ASSERT,$$name); \
 	done
 else
@@ -175,9 +186,15 @@ check-mesa-demos:
 	        $(call MESA_DEMO_ASSERT,$$name); \
 	    done
 endif
+
 else
 mesa-demos:
 	@echo "  SKIP    mesa-demos (needs GLX=1 on Darwin+ANGLE or Linux+Mesa)"
 check-mesa-demos:
 	@echo "  SKIP    mesa-demos GLX render (needs GLX=1 on Darwin+ANGLE or Linux+Mesa)"
+endif
+
+ifneq ($(UNAME_S):$(MESA_DEMOS_GL4ES),Darwin:1)
+check-mesa-demos-metal:
+	@echo "Error: check-mesa-demos-metal requires macOS and GLX=1" >&2; exit 1
 endif
