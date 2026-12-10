@@ -110,6 +110,13 @@ static void set_text_input_event(SDL_Event *event, const char *text)
     XC_SET_TEXT_EVENT(*event, text);
 }
 
+static Bool anyKeyPressPredicate(Display *display, XEvent *event, XPointer arg)
+{
+    (void) display;
+    (void) arg;
+    return event->type == KeyPress;
+}
+
 static XIC reentrantIC;
 static int reentrantDrawCount;
 static int reentrantCaretCount;
@@ -11452,6 +11459,70 @@ static int test_input_methods(Display *display)
         CHECK(convertEvent(display, &chordText, &ignored, True) == 0 &&
                   ignored.xkey.keycode == 0,
               "the commit of the right Option was not delivered");
+
+        /* The retrieval paths drain SDL's queue into their own batch before
+         * converting, so the commit of the keydown is no longer in SDL's queue
+         * when the keydown is converted. Each path must still deliver the
+         * Option keypress as the one commit.
+         */
+        libx11CompatSetOptionAsMeta(0);
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_l);
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_LALT);
+        XEvent batched;
+        for (int path = 0; path < 3; path++) {
+            while (XCheckTypedEvent(display, KeyPress, &batched))
+                ;
+            SDL_PushEvent(&keyEvent);
+            set_text_input_event(&chordText, "@");
+            SDL_PushEvent(&chordText);
+            if (path == 0)
+                CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
+                          batched.xkey.keycode == 0 &&
+                          !(batched.xkey.state & Mod1Mask),
+                      "XCheckTypedEvent delivered the Option keydown "
+                      "before its commit");
+            else if (path == 1) {
+                XPending(display);
+                CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
+                          batched.xkey.keycode == 0 &&
+                          !(batched.xkey.state & Mod1Mask),
+                      "XPending delivered the Option keydown before its "
+                      "commit");
+            } else
+                CHECK(XCheckIfEvent(display, &batched, anyKeyPressPredicate,
+                                    NULL) &&
+                          batched.xkey.keycode == 0 &&
+                          !(batched.xkey.state & Mod1Mask),
+                      "XCheckIfEvent delivered the Option keydown before its "
+                      "commit");
+            CHECK(!XCheckTypedEvent(display, KeyPress, &batched),
+                  "the Option commit was delivered twice");
+        }
+
+        /* The text behind a later key belongs to that key, not to the Option
+         * keydown ahead of it: the chord has no commit of its own and stays a
+         * chord, and the later key is delivered once (its text is the
+         * duplicate of its own raw keydown).
+         */
+        while (XCheckTypedEvent(display, KeyPress, &batched))
+            ;
+        SDL_PushEvent(&keyEvent);
+        SDL_Event laterKey = keyEvent;
+        XC_EVENT_SET_KEYSYM(&laterKey, SDLK_a);
+        XC_EVENT_SET_KEYMOD(&laterKey, 0);
+        SDL_PushEvent(&laterKey);
+        set_text_input_event(&chordText, "a");
+        SDL_PushEvent(&chordText);
+        XPending(display);
+        CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
+                  batched.xkey.keycode == SDLK_l &&
+                  (batched.xkey.state & Mod1Mask),
+              "Option keydown lost its chord to the text of a later key");
+        CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
+                  batched.xkey.keycode == SDLK_a,
+              "the later key was not delivered once");
+        CHECK(!XCheckTypedEvent(display, KeyPress, &batched),
+              "the later key produced an extra KeyPress");
         libx11CompatSetOptionAsMeta(0);
     }
     XSelectInput(display, focus, KeyPressMask);

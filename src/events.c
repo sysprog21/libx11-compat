@@ -1387,6 +1387,34 @@ static int countPutBackEvents(Display *display)
     return count;
 }
 
+/* The events a retrieval path took out of SDL's queue and has not converted
+ * yet. The paths drain the whole queue into a local batch before converting, so
+ * a question about "what is still queued behind this event" must read the batch
+ * as well as SDL's own queue. Only the conversion loop sets it.
+ */
+static const SDL_Event *drainedBatchTail;
+static int drainedBatchTailCount;
+
+/* Convert batch[index] of a drained batch, with the events behind it visible to
+ * the converter. Every retrieval path converts its drained batch through here
+ * so the converter sees the same queue whichever path drained it.
+ */
+static int convertDrainedEvent(Display *display,
+                               SDL_Event *batch,
+                               int count,
+                               int index,
+                               XEvent *converted)
+{
+    const SDL_Event *savedTail = drainedBatchTail;
+    int savedCount = drainedBatchTailCount;
+    drainedBatchTail = batch + index + 1;
+    drainedBatchTailCount = count - index - 1;
+    int result = convertEvent(display, &batch[index], converted, True);
+    drainedBatchTail = savedTail;
+    drainedBatchTailCount = savedCount;
+    return result;
+}
+
 static int drainSdlEventsToPutBack(Display *display)
 {
     /* Serialize this compound drain-convert-refill-and-wake-accounting against
@@ -1444,7 +1472,7 @@ static int drainSdlEventsToPutBack(Display *display)
         READ_EVENT_IN_PIPE(display);
     for (int i = 0; i < qlen; i++) {
         XEvent converted;
-        if (convertEvent(display, &events[i], &converted, True) == 0)
+        if (convertDrainedEvent(display, events, qlen, i, &converted) == 0)
 
             /* convertEvent already ran its terminal timelineTapXEvent for these
              * events; mark them so popPutBackEvent does not tap a second time
@@ -2205,7 +2233,7 @@ void discardQueuedEventsForWindow(Display *display, Window window)
         READ_EVENT_IN_PIPE(display);
     for (int i = 0; i < qlen; i++) {
         XEvent converted;
-        if (convertEvent(display, &events[i], &converted, True) != 0)
+        if (convertDrainedEvent(display, events, qlen, i, &converted) != 0)
             continue;
         if (converted.xany.window == window) {
             /* Discarded with the window: release any IM commit it carried so
@@ -2861,10 +2889,19 @@ static Bool optionKeyActsAsMeta(SDL_Keymod modifiers)
 
 /* True when the platform already queued the text commit of the keydown being
  * converted. Cocoa queues the SDL_TEXTINPUT inside the same keyDown: that
- * queued the keydown, so the commit is the next text event in the queue.
+ * queued the keydown, so the commit is the next text event in the queue. The
+ * queue is SDL's own and the batch a retrieval path already drained from it.
  */
 static Bool textCommitIsQueued(void)
 {
+    for (int i = 0; i < drainedBatchTailCount; i++) {
+        if (drainedBatchTail[i].type == SDL_TEXTINPUT)
+            return True;
+        /* A later key transition owns any text behind it. */
+        if (drainedBatchTail[i].type == SDL_KEYDOWN ||
+            drainedBatchTail[i].type == SDL_KEYUP)
+            return False;
+    }
     SDL_Event next;
     return SDL_PeepEvents(&next, 1, SDL_PEEKEVENT, SDL_TEXTINPUT,
                           SDL_TEXTINPUT) == 1;
@@ -6095,7 +6132,8 @@ static Bool checkTypedEvent(Display *display,
         Bool foundMatch = False;
         for (int i = 0; i < qlen; i++) {
             XEvent convertedEvent;
-            if (convertEvent(display, &tmp[i], &convertedEvent, True) != 0)
+            if (convertDrainedEvent(display, tmp, qlen, i, &convertedEvent) !=
+                0)
                 continue;
             if (!foundMatch && predicate(w, type, mask, &convertedEvent)) {
                 memcpy(event, &convertedEvent, sizeof(XEvent));
@@ -6162,7 +6200,8 @@ static Bool checkIfEvent(Display *display,
         Bool foundMatch = False;
         for (int i = 0; i < qlen; i++) {
             XEvent convertedEvent;
-            if (convertEvent(display, &tmp[i], &convertedEvent, True) != 0)
+            if (convertDrainedEvent(display, tmp, qlen, i, &convertedEvent) !=
+                0)
                 continue;
             if (!foundMatch && predicate(display, &convertedEvent, arg)) {
                 memcpy(event, &convertedEvent, sizeof(XEvent));
