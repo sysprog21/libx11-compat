@@ -11,6 +11,7 @@ CHECK_BINS := $(OUT)/tests/check $(OUT)/tests/symbol-coverage \
               $(OUT)/tests/test-xi-link \
               $(OUT)/tests/test-libxpm-link \
               $(OUT)/tests/test-xft-link \
+              $(OUT)/tests/test-xft-bounds \
               $(OUT)/tests/test-xlibint-link \
               $(OUT)/tests/test-xtest
 ifeq ($(XCB),1)
@@ -300,7 +301,7 @@ $(OUT)/tests/test-xi-link: tests/test-xi-link.c $(XI_COMPAT_TARGET) $(TARGET)
 	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) $< \
 	    $(XI_COMPAT_TARGET) $(TARGET) $(LDLIBS) $(TEST_LDFLAGS) -o $@
 
-$(OUT)/tests/test-xft-link: tests/test-xft-link.c $(XFT_COMPAT_TARGET) $(TARGET)
+$(OUT)/tests/test-xft-link $(OUT)/tests/test-xft-bounds: $(OUT)/tests/%: tests/%.c $(XFT_COMPAT_TARGET) $(TARGET)
 	@mkdir -p $(dir $@)
 	@echo "  CC      $<"
 	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) $< \

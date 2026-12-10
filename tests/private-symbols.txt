@@ -19,7 +19,12 @@ applyShapeMaskOverDrawnRect
 captureShapeMaskBaseline
 clearRendererClip
 compatFontOpenFamilyFallback
+compatFontFallbackSize
 compatFontOpenFamilyFallbackForChar
+compatFontOpenFamilyFallbackForCharPath
+compatFontOpenFamilyFallbackPath
+compatFontClampMetric
+compatFontMaxAdvance
 freeXidResource
 getGcClipIterationCount
 getWindowRenderer

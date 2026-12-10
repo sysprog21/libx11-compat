@@ -555,6 +555,11 @@ static int clampFontSize(int size)
     return size;
 }
 
+int compatFontFallbackSize(int size)
+{
+    return clampFontSize(size);
+}
+
 static Bool coreFontsUseHiDpiScale(void)
 {
     /* Scale core fonts only for apps whose geometry is promoted; a uniform
@@ -1300,6 +1305,18 @@ static Bool fontCanRenderText(TTF_Font *font)
     return renderable;
 }
 
+static TTF_Font *recordOpenedPath(TTF_Font *font, const char *path,
+                                 char **openedPath)
+{
+    if (!openedPath)
+        return font;
+    *openedPath = strdup(path);
+    if (*openedPath)
+        return font;
+    TTF_CloseFont(font);
+    return NULL;
+}
+
 static TTF_Font *openRenderableProbeFont(const char *const *paths,
                                          size_t count,
                                          int size,
@@ -1312,16 +1329,8 @@ static TTF_Font *openRenderableProbeFont(const char *const *paths,
         TTF_Font *font = TTF_OpenFont(paths[i], size);
         if (!font)
             continue;
-        if (fontCanRenderText(font)) {
-            if (openedPath) {
-                *openedPath = strdup(paths[i]);
-                if (!*openedPath) {
-                    TTF_CloseFont(font);
-                    return NULL;
-                }
-            }
-            return font;
-        }
+        if (fontCanRenderText(font))
+            return recordOpenedPath(font, paths[i], openedPath);
         TTF_CloseFont(font);
     }
     return NULL;
@@ -1338,7 +1347,8 @@ static TTF_Font *openRenderableProbeFontForChar(const char *const *paths,
                                                 size_t count,
                                                 int size,
                                                 const char *skipPath,
-                                                Uint32 codepoint)
+                                                Uint32 codepoint,
+                                                char **openedPath)
 {
     for (size_t i = 0; i < count; i++) {
         if (skipPath && !strcmp(paths[i], skipPath))
@@ -1347,7 +1357,7 @@ static TTF_Font *openRenderableProbeFontForChar(const char *const *paths,
         if (!font)
             continue;
         if (fontCanRenderText(font) && fontProvidesCodepoint(font, codepoint))
-            return font;
+            return recordOpenedPath(font, paths[i], openedPath);
         TTF_CloseFont(font);
     }
     return NULL;
@@ -1384,16 +1394,8 @@ static TTF_Font *openRenderableFallbackFont(const char *name,
         font = TTF_OpenFont(entry->filePath, size);
         if (!font)
             continue;
-        if (fontCanRenderText(font)) {
-            if (openedPath) {
-                *openedPath = strdup(entry->filePath);
-                if (!*openedPath) {
-                    TTF_CloseFont(font);
-                    return NULL;
-                }
-            }
-            return font;
-        }
+        if (fontCanRenderText(font))
+            return recordOpenedPath(font, entry->filePath, openedPath);
         TTF_CloseFont(font);
     }
     return NULL;
@@ -1402,7 +1404,8 @@ static TTF_Font *openRenderableFallbackFont(const char *name,
 static TTF_Font *openRenderableFallbackFontForChar(const char *name,
                                                    int size,
                                                    const char *skipPath,
-                                                   Uint32 codepoint)
+                                                   Uint32 codepoint,
+                                                   char **openedPath)
 {
     /* Same classified probe chain as openRenderableFallbackFont, but each probe
      * also requires the glyph for codepoint so a fallback face that lacks it is
@@ -1415,7 +1418,7 @@ static TTF_Font *openRenderableFallbackFontForChar(const char *name,
         size_t count;
         const char *const *paths = fallbackProbePaths(chain[s], &count);
         font = openRenderableProbeFontForChar(paths, count, size, skipPath,
-                                              codepoint);
+                                              codepoint, openedPath);
         if (font)
             return font;
     }
@@ -1431,7 +1434,7 @@ static TTF_Font *openRenderableFallbackFontForChar(const char *name,
         if (!font)
             continue;
         if (fontCanRenderText(font) && fontProvidesCodepoint(font, codepoint))
-            return font;
+            return recordOpenedPath(font, entry->filePath, openedPath);
         TTF_CloseFont(font);
     }
     return NULL;
@@ -1442,19 +1445,39 @@ static TTF_Font *openRenderableFallbackFontForChar(const char *name,
  * routes through this so anti-aliased text rendered by client code lands on the
  * same TTF file the core font path would have picked.
  */
-TTF_Font *compatFontOpenFamilyFallback(const char *familyHint, int size)
+TTF_Font *compatFontOpenFamilyFallbackPath(const char *familyHint,
+                                           int size,
+                                           char **path)
 {
     const char *name = familyHint ? familyHint : "sans";
-    return openRenderableFallbackFont(name, clampFontSize(size), NULL, NULL);
+    if (path)
+        *path = NULL;
+    return openRenderableFallbackFont(name, clampFontSize(size), NULL, path);
+}
+
+TTF_Font *compatFontOpenFamilyFallback(const char *familyHint, int size)
+{
+    return compatFontOpenFamilyFallbackPath(familyHint, size, NULL);
+}
+
+TTF_Font *compatFontOpenFamilyFallbackForCharPath(const char *familyHint,
+                                                  int size,
+                                                  Uint32 codepoint,
+                                                  char **path)
+{
+    const char *name = familyHint ? familyHint : "sans";
+    if (path)
+        *path = NULL;
+    return openRenderableFallbackFontForChar(name, clampFontSize(size), NULL,
+                                             codepoint, path);
 }
 
 TTF_Font *compatFontOpenFamilyFallbackForChar(const char *familyHint,
                                               int size,
                                               Uint32 codepoint)
 {
-    const char *name = familyHint ? familyHint : "sans";
-    return openRenderableFallbackFontForChar(name, clampFontSize(size), NULL,
-                                             codepoint);
+    return compatFontOpenFamilyFallbackForCharPath(familyHint, size, codepoint,
+                                                   NULL);
 }
 
 static FontCacheEntry *findFontCacheEntryByName(const char *name)
@@ -2111,23 +2134,33 @@ int x11compat_wasm_fixed_font_property_selftest(void)
 }
 #endif
 
+short compatFontClampMetric(long value)
+{
+    if (value > SHRT_MAX)
+        return SHRT_MAX;
+    if (value < SHRT_MIN)
+        return SHRT_MIN;
+    return (short) value;
+}
+
 static Bool fillXCharStruct(TTF_Font *font,
                             unsigned int character,
                             XCharStruct *charStruct)
 {
     int minX, maxX, minY, maxY, advance;
-    if (TTF_GlyphMetrics(font, (Uint16) character, &minX, &maxX, &minY, &maxY,
+    if (character > 0xffff ||
+        TTF_GlyphMetrics(font, (Uint16) character, &minX, &maxX, &minY, &maxY,
                          &advance) == -1) {
         LOG("Failed to determine metrics for character '%u': %s\n", character,
             TTF_GetError());
         return False;
     }
     memset(charStruct, 0, sizeof(*charStruct));
-    charStruct->lbearing = (short) minX;
-    charStruct->width = (short) advance;
-    charStruct->rbearing = (short) maxX;
-    charStruct->ascent = (short) maxY;
-    charStruct->descent = (short) -minY;
+    charStruct->lbearing = compatFontClampMetric(minX);
+    charStruct->width = compatFontClampMetric(advance);
+    charStruct->rbearing = compatFontClampMetric(maxX);
+    charStruct->ascent = compatFontClampMetric(maxY);
+    charStruct->descent = compatFontClampMetric(-(long) minY);
     return True;
 }
 
