@@ -89,6 +89,21 @@ if [ ! -s "$tmp_list" ]; then
     exit 1
 fi
 
+# The ELF loader must find Motif's vendor shell before Xt's.
+helloint=programs/hellomotifi18n/helloint
+check_helloint_order=false
+if [ "$(uname -s)" = Linux ] && ! is_skipped "$helloint"; then
+    if ! command -v readelf >/dev/null 2>&1; then
+        echo "readelf is required to check helloint's ELF dependencies" >&2
+        exit 1
+    fi
+    if ! grep -Fxq "$abs_build_dir/demos/$helloint" "$tmp_list"; then
+        echo "FAIL $helloint is missing from the demo build (set MOTIF_DEMO_SKIP for intentional omissions)" >&2
+        exit 1
+    fi
+    check_helloint_order=true
+fi
+
 count=0
 failed=0
 skipped=0
@@ -107,6 +122,25 @@ while IFS= read -r exe; do
     real_exe="$work_dir/.libs/$(basename "$exe")"
     if [ -x "$real_exe" ]; then
         run_exe="$real_exe"
+    fi
+    if "$check_helloint_order" && [ "$rel" = "$helloint" ]; then
+        if ! needed=$(readelf -d "$run_exe" 2>"$log"); then
+            printf 'FAIL %s (cannot read ELF dependencies, see %s)\n' "$rel" "$log" >&2
+            count=$((count + 1))
+            failed=$((failed + 1))
+            continue
+        fi
+        if ! printf '%s\n' "$needed" | awk '
+            /\(NEEDED\)/ && /\[libXm\.so/ && !xm { xm = NR }
+            /\(NEEDED\)/ && /\[libXt(-compat)?\.so/ && !xt { xt = NR }
+            END { exit !(xm && (!xt || xm < xt)) }
+        '; then
+            printf '%s\n' "$needed" >"$log"
+            printf 'FAIL %s (libXm must be direct and precede any direct libXt, see %s)\n' "$rel" "$log" >&2
+            count=$((count + 1))
+            failed=$((failed + 1))
+            continue
+        fi
     fi
     lib_path="$abs_build_dir/lib/Xm/.libs:$abs_build_dir/lib/Mrm/.libs:$abs_build_dir/clients/uil/.libs:$abs_out_dir"
     input_file=

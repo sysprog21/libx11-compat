@@ -1,0 +1,19 @@
+--- a/demos/programs/hellomotifi18n/Makefile.am
++++ b/demos/programs/hellomotifi18n/Makefile.am
+@@ -10,7 +10,7 @@
+ data_DATA             = $(helloint_SOURCES) $(EXTRA_DIST) helloint.uid
+ man_MANS              = helloint.man
+ bin_PROGRAMS          = helloint
+-helloint_DEPENDENCIES = helloint.uid C/uid/l_strings.uid \
++helloint_DEPENDENCIES = Makefile helloint.uid C/uid/l_strings.uid \
+                         en/uid/l_strings.uid \
+                         fr/uid/l_strings.uid \
+                         he/uid/l_strings.uid \
+@@ -19,5 +19,7 @@
+ AM_CPPFLAGS           = $(X_CFLAGS)
+ DEFAULT_INCLUDES      = -I. -I$(top_srcdir)/include -I$(top_srcdir)/lib \
+                         -I$(top_builddir)/include -I$(top_builddir)/lib
++# Allow the compatibility build to retain libXm for this Mrm client.
++helloint_LDFLAGS      = $(AM_LDFLAGS) $(HELLOINT_LDFLAGS)
+ helloint_LDADD        = $(top_builddir)/lib/Mrm/libMrm.la \
+                         $(top_builddir)/lib/Xm/libXm.la $(X_LIBS)
