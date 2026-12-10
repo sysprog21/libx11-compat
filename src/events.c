@@ -368,6 +368,12 @@ static Bool getEventQueueLength(int *qlen);
 static int countPutBackEvents(Display *display);
 static Bool enqueuePutBackEvent(Display *display, const XEvent *event);
 static Bool appendPutBackEvent(Display *display, const XEvent *event);
+int convertEventBehind(Display *display,
+                       SDL_Event *sdlEvent,
+                       XEvent *xEvent,
+                       Bool freeInternalEvents,
+                       const SDL_Event *behind,
+                       int behindCount);
 int convertEvent(Display *display,
                  SDL_Event *sdlEvent,
                  XEvent *xEvent,
@@ -1387,17 +1393,13 @@ static int countPutBackEvents(Display *display)
     return count;
 }
 
-/* The events a retrieval path took out of SDL's queue and has not converted
- * yet. The paths drain the whole queue into a local batch before converting, so
- * a question about "what is still queued behind this event" must read the batch
- * as well as SDL's own queue. Only the conversion loop sets it.
- */
-static const SDL_Event *drainedBatchTail;
-static int drainedBatchTailCount;
-
-/* Convert batch[index] of a drained batch, with the events behind it visible to
- * the converter. Every retrieval path converts its drained batch through here
- * so the converter sees the same queue whichever path drained it.
+/* Convert batch[index] of a drained batch, with the events behind it passed to
+ * the converter. The retrieval paths drain the whole queue into a local batch
+ * before converting, so a question about "what is still queued behind this
+ * event" must read the batch as well as SDL's own queue. The tail travels as
+ * arguments, never through shared state, so threads converting at once cannot
+ * see each other's batch. Every retrieval path converts its drained batch
+ * through here.
  */
 static int convertDrainedEvent(Display *display,
                                SDL_Event *batch,
@@ -1405,14 +1407,8 @@ static int convertDrainedEvent(Display *display,
                                int index,
                                XEvent *converted)
 {
-    const SDL_Event *savedTail = drainedBatchTail;
-    int savedCount = drainedBatchTailCount;
-    drainedBatchTail = batch + index + 1;
-    drainedBatchTailCount = count - index - 1;
-    int result = convertEvent(display, &batch[index], converted, True);
-    drainedBatchTail = savedTail;
-    drainedBatchTailCount = savedCount;
-    return result;
+    return convertEventBehind(display, &batch[index], converted, True,
+                              batch + index + 1, count - index - 1);
 }
 
 static int drainSdlEventsToPutBack(Display *display)
@@ -2887,24 +2883,66 @@ static Bool optionKeyActsAsMeta(SDL_Keymod modifiers)
     return False;
 }
 
+/* How many events of SDL's live queue the commit search looks at. The commit of
+ * a keydown is queued right behind it, so a few events are enough.
+ */
+#define QUEUED_COMMIT_PEEK 16
+
+/* What a search of an event list for the commit of a keydown found. */
+typedef enum {
+    COMMIT_FOUND, /* a text commit came before any key transition */
+    KEY_FIRST,    /* a key transition came first and owns any text behind it */
+    UNDECIDED     /* neither: the list holds no key or text event */
+} CommitSearch;
+
+/* Search events[0..count) for the first key or text event. The drained batch
+ * and SDL's live queue are both read through this one rule.
+ */
+static CommitSearch searchCommitBeforeKey(const SDL_Event *events, int count)
+{
+    for (int i = 0; i < count; i++) {
+        if (events[i].type == SDL_TEXTINPUT)
+            return COMMIT_FOUND;
+        if (events[i].type == SDL_KEYDOWN || events[i].type == SDL_KEYUP)
+            return KEY_FIRST;
+    }
+    return UNDECIDED;
+}
+
+/* Test hook: -1 detects the platform, 0 forces the Option policy off, 1 on. */
+static int optionPolicyForced = -1;
+
+void libx11CompatForceOptionPolicyForTest(int mode)
+{
+    optionPolicyForced = mode;
+}
+
+/* The Option policy (commit wins, or the Meta opt-in) is a macOS one: Cocoa is
+ * the backend that commits composed text for an Option chord. Other backends
+ * keep delivering the Alt chord as a KeyPress with Mod1Mask.
+ */
+static Bool optionPolicyApplies(void)
+{
+    if (optionPolicyForced >= 0)
+        return optionPolicyForced != 0;
+    const char *driver = SDL_GetCurrentVideoDriver();
+    return driver && !strcmp(driver, "cocoa");
+}
+
 /* True when the platform already queued the text commit of the keydown being
  * converted. Cocoa queues the SDL_TEXTINPUT inside the same keyDown: that
  * queued the keydown, so the commit is the next text event in the queue. The
  * queue is SDL's own and the batch a retrieval path already drained from it.
  */
-static Bool textCommitIsQueued(void)
+static Bool textCommitIsQueued(const SDL_Event *behind, int behindCount)
 {
-    for (int i = 0; i < drainedBatchTailCount; i++) {
-        if (drainedBatchTail[i].type == SDL_TEXTINPUT)
-            return True;
-        /* A later key transition owns any text behind it. */
-        if (drainedBatchTail[i].type == SDL_KEYDOWN ||
-            drainedBatchTail[i].type == SDL_KEYUP)
-            return False;
-    }
-    SDL_Event next;
-    return SDL_PeepEvents(&next, 1, SDL_PEEKEVENT, SDL_TEXTINPUT,
-                          SDL_TEXTINPUT) == 1;
+    CommitSearch found = searchCommitBeforeKey(behind, behindCount);
+    if (found != UNDECIDED)
+        return found == COMMIT_FOUND;
+    SDL_Event queued[QUEUED_COMMIT_PEEK];
+    int count = SDL_PeepEvents(queued, QUEUED_COMMIT_PEEK, SDL_PEEKEVENT,
+                               SDL_FIRSTEVENT, SDL_LASTEVENT);
+    return count > 0 && searchCommitBeforeKey(queued, count) == COMMIT_FOUND;
 }
 #ifdef __EMSCRIPTEN__
 static Bool wasmKeydownPending;
@@ -3209,7 +3247,9 @@ void libx11CompatInjectMouse(int kind, int x, int y, int button)
 #endif
 
 static Bool shouldSuppressIMTextKeydown(Display *display,
-                                        const SDL_Event *event)
+                                        const SDL_Event *event,
+                                        const SDL_Event *behind,
+                                        int behindCount)
 {
     SDL_Keycode keycode = XC_EVENT_KEYSYM(event);
     SDL_Keymod modifiers = XC_EVENT_KEYMOD(event);
@@ -3283,12 +3323,12 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
      * ordinary characters on the Option layer stay reachable. With no commit
      * queued the chord is delivered as before.
      */
-    if (textKey && (modifiers & KMOD_ALT) &&
+    if (optionPolicyApplies() && textKey && (modifiers & KMOD_ALT) &&
         !(modifiers & (KMOD_CTRL | KMOD_GUI)) &&
         inputMethodHasActiveTextInput()) {
         if (optionKeyActsAsMeta(modifiers))
             altChordTextPending = True;
-        else if (textCommitIsQueued())
+        else if (textCommitIsQueued(behind, behindCount))
             return True;
     }
 #ifdef __EMSCRIPTEN__
@@ -4394,6 +4434,20 @@ int convertEvent(Display *display,
                  XEvent *xEvent,
                  Bool freeInternalEvents)
 {
+    return convertEventBehind(display, sdlEvent, xEvent, freeInternalEvents,
+                              NULL, 0);
+}
+
+/* convertEvent for an event whose followers are already out of SDL's queue:
+ * behind[0..behindCount) are the drained events that come after sdlEvent.
+ */
+int convertEventBehind(Display *display,
+                       SDL_Event *sdlEvent,
+                       XEvent *xEvent,
+                       Bool freeInternalEvents,
+                       const SDL_Event *behind,
+                       int behindCount)
+{
     Bool sendEvent = False;
     Window eventWindow = None;
     int type = -1;
@@ -4406,7 +4460,7 @@ int convertEvent(Display *display,
         if (shouldSuppressDuplicateWasmKeydown(sdlEvent))
             return -1;
 #endif
-        if (shouldSuppressIMTextKeydown(display, sdlEvent))
+        if (shouldSuppressIMTextKeydown(display, sdlEvent, behind, behindCount))
             return -1;
         type = KeyPress;
         LOG("SDL_KEYDOWN for winId %d\n", sdlEvent->key.windowID);

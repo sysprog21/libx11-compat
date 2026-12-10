@@ -175,6 +175,11 @@ int libx11CompatSnapAxisToIncrement(int current, int inc, int base, int min);
 #define LIBX11_COMPAT_OPTION_META_RIGHT 2
 void libx11CompatSetOptionAsMeta(int sides);
 
+/* Test hook: the Option policy above applies on the Cocoa backend only. Tests
+ * run on the dummy driver, so they force it: 1 on, 0 off, -1 detect again.
+ */
+void libx11CompatForceOptionPolicyForTest(int mode);
+
 void libx11CompatSetEventQueueOwnerHook(int (*hook)(Display *display));
 void libx11CompatSetEventWaitCancelledHook(int (*hook)(Display *display));
 void libx11CompatBeginXcbEventAccess(void);

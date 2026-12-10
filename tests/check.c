@@ -45,6 +45,12 @@ int convertEvent(Display *display,
                  SDL_Event *sdlEvent,
                  XEvent *xEvent,
                  Bool freeInternalEvents);
+int convertEventBehind(Display *display,
+                       SDL_Event *sdlEvent,
+                       XEvent *xEvent,
+                       Bool freeInternalEvents,
+                       const SDL_Event *behind,
+                       int behindCount);
 extern Bool mouseFrozen;
 
 /* Test hook: resolve an XLFD/wildcard name to its pixel size without loading a
@@ -11331,6 +11337,7 @@ static int test_input_methods(Display *display)
          * as a second KeyPress.
          */
         SDL_Event chordText;
+        libx11CompatForceOptionPolicyForTest(1);
         libx11CompatSetOptionAsMeta(LIBX11_COMPAT_OPTION_META_LEFT |
                                     LIBX11_COMPAT_OPTION_META_RIGHT);
         XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_f);
@@ -11523,6 +11530,73 @@ static int test_input_methods(Display *display)
               "the later key was not delivered once");
         CHECK(!XCheckTypedEvent(display, KeyPress, &batched),
               "the later key produced an extra KeyPress");
+
+        /* The same rule on SDL's live queue, read by XNextEvent one event at a
+         * time: Option keyup, a plain key and its commit are queued behind the
+         * Option keydown, and that commit belongs to the plain key. A batch
+         * converted before leaves no tail behind for a lone keydown.
+         */
+        while (XCheckTypedEvent(display, KeyPress, &batched))
+            ;
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        SDL_PushEvent(&keyEvent);
+        SDL_Event optionUp = keyEvent;
+        optionUp.type = SDL_KEYUP;
+        SDL_PushEvent(&optionUp);
+        SDL_PushEvent(&laterKey);
+        set_text_input_event(&chordText, "a");
+        SDL_PushEvent(&chordText);
+        XNextEvent(display, &batched);
+        CHECK(batched.type == KeyPress && batched.xkey.keycode == SDLK_l &&
+                  (batched.xkey.state & Mod1Mask),
+              "XNextEvent lost the Option chord to the commit of a later key");
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        while (XCheckTypedEvent(display, KeyPress, &batched))
+            ;
+        SDL_PushEvent(&keyEvent);
+        XNextEvent(display, &batched);
+        CHECK(batched.type == KeyPress && batched.xkey.keycode == SDLK_l &&
+                  (batched.xkey.state & Mod1Mask),
+              "a lone Option keydown after a batch saw a stale commit");
+
+        /* A drained batch that holds neither key nor text behind the keydown
+         * (only a mouse motion) decides nothing: the commit is looked for in
+         * SDL's live queue next.
+         */
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        SDL_Event motionBehind;
+        SDL_zero(motionBehind);
+        motionBehind.type = SDL_MOUSEMOTION;
+        set_text_input_event(&chordText, "@");
+        SDL_PushEvent(&chordText);
+        CHECK(convertEventBehind(display, &keyEvent, &batched, True,
+                                 &motionBehind, 1) == -1,
+              "a batch with no key or text hid the live commit of an Option "
+              "keydown");
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        CHECK(convertEventBehind(display, &keyEvent, &batched, True,
+                                 &motionBehind, 1) == 0,
+              "an Option keydown with no commit anywhere was suppressed");
+
+        /* Off macOS the Option policy does not apply: the Alt chord is a
+         * KeyPress with Mod1Mask and the backend's text is not touched.
+         */
+        libx11CompatForceOptionPolicyForTest(-1);
+        while (XCheckTypedEvent(display, KeyPress, &batched))
+            ;
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        SDL_PushEvent(&keyEvent);
+        set_text_input_event(&chordText, "@");
+        SDL_PushEvent(&chordText);
+        XPending(display);
+        CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
+                  batched.xkey.keycode == SDLK_l &&
+                  (batched.xkey.state & Mod1Mask),
+              "off macOS the Alt chord lost its Mod1Mask KeyPress");
+        CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
+                  batched.xkey.keycode == 0,
+              "off macOS the backend text was dropped");
+        libx11CompatForceOptionPolicyForTest(-1);
         libx11CompatSetOptionAsMeta(0);
     }
     XSelectInput(display, focus, KeyPressMask);
