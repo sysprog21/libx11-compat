@@ -254,6 +254,12 @@ long XMaxRequestSize(Display *dpy)
     return 262140;
 }
 
+static void clearXcmsColor(XcmsColor *c)
+{
+    if (c)
+        memset(c, 0, sizeof(*c));
+}
+
 long XExtendedMaxRequestSize(Display *dpy)
 {
     WARN_UNIMPLEMENTED;
@@ -269,6 +275,12 @@ Status XAllocColorCells(register Display *dpy,
                         unsigned int ncolors /* CARD16 */)
 {
     WARN_UNIMPLEMENTED;
+    /* Failure: no cells allocated. Zero caller arrays for counts representable
+     * by the protocol's CARD16 fields; larger counts are invalid. */
+    if (masks && nplanes < 65536)
+        memset(masks, 0, nplanes * sizeof(*masks));
+    if (pixels && ncolors < 65536)
+        memset(pixels, 0, ncolors * sizeof(*pixels));
     return 0;
 }
 
@@ -654,6 +666,15 @@ int XGetScreenSaver(register Display *dpy,
                     int *allow_exp) /*boolean */
 {
     WARN_UNIMPLEMENTED;
+    /* No screen saver is managed: report it disabled. */
+    if (timeout)
+        *timeout = 0;
+    if (interval)
+        *interval = 0;
+    if (prefer_blanking)
+        *prefer_blanking = DontPreferBlanking;
+    if (allow_exp)
+        *allow_exp = DontAllowExposures;
     return 0;
 }
 
@@ -770,6 +791,12 @@ int XkbTranslateKeySym(Display *dpy,
                        int *extra_rtrn)
 {
     WARN_UNIMPLEMENTED;
+    /* No translation: empty result, no extra bytes consumed. *sym_rtrn is
+     * in/out and is left as the caller's value. */
+    if (extra_rtrn)
+        *extra_rtrn = 0;
+    if (buffer && nbytes > 0)
+        buffer[0] = '\0';
     return 0;
 }
 
@@ -1822,6 +1849,11 @@ int XQueryTextExtents16(register Display *dpy,
 int XQueryKeymap(register Display *dpy, char keys[32])
 {
     WARN_UNIMPLEMENTED;
+    /* Keyboard state is not tracked (X9). Zero the buffer only so callers do
+     * not read indeterminate bytes; this is NOT a report of the real key
+     * state, and the failure return tells callers not to trust it. */
+    if (keys)
+        memset(keys, 0, 32);
     return 0;
 }
 
@@ -3544,12 +3576,16 @@ char *XScreenResourceString(Screen *screen)
 char *XFetchBuffer(register Display *dpy, int *nbytes, register int buffer)
 {
     WARN_UNIMPLEMENTED;
+    if (nbytes)
+        *nbytes = 0;
     return NULL;
 }
 
 char *XFetchBytes(register Display *dpy, int *nbytes)
 {
     WARN_UNIMPLEMENTED;
+    if (nbytes)
+        *nbytes = 0;
     return NULL;
 }
 
@@ -3563,7 +3599,10 @@ Colormap *XListInstalledColormaps(register Display *dpy,
                                   int *n) /* RETURN */
 {
     WARN_UNIMPLEMENTED;
-    return 0;
+    /* No colormap installation tracking: report an empty (valid) list. */
+    if (n)
+        *n = 0;
+    return NULL;
 }
 
 
@@ -3574,19 +3613,22 @@ XTimeCoord *XGetMotionEvents(register Display *dpy,
                              int *nEvents) /* RETURN */
 {
     WARN_UNIMPLEMENTED;
+    /* No motion history is kept. */
+    if (nEvents)
+        *nEvents = 0;
     return NULL;
 }
 
 XStandardColormap *XAllocStandardColormap(void)
 {
-    WARN_UNIMPLEMENTED;
-    return NULL;
+    /* Release with XFree. */
+    return calloc(1, sizeof(XStandardColormap));
 }
 
 XIconSize *XAllocIconSize(void)
 {
-    WARN_UNIMPLEMENTED;
-    return NULL;
+    /* Release with XFree. */
+    return calloc(1, sizeof(XIconSize));
 }
 
 static int _XSyncFunction(register Display *dpy)
@@ -3651,6 +3693,7 @@ Status XcmsQueryBlack(XcmsCCC ccc,
                       XcmsColor *pColor_ret)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_ret); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3671,6 +3714,7 @@ Status XcmsTekHVCQueryMinV(XcmsCCC ccc,
                            XcmsColor *pColor_return)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_return); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3694,6 +3738,7 @@ Status XcmsQueryBlue(XcmsCCC ccc,
                      XcmsColor *pColor_ret)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_ret); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3702,6 +3747,7 @@ Status XcmsCIELabQueryMaxLC(XcmsCCC ccc,
                             XcmsColor *pColor_return)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_return); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3711,6 +3757,7 @@ Status XcmsTekHVCQueryMaxV(XcmsCCC ccc,
                            XcmsColor *pColor_return)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_return); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3719,6 +3766,7 @@ Status XcmsQueryWhite(XcmsCCC ccc,
                       XcmsColor *pColor_ret)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_ret); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3743,6 +3791,7 @@ Status XcmsCIELuvQueryMaxC(XcmsCCC ccc,
                            XcmsColor *pColor_return)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_return); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3752,6 +3801,7 @@ Status XcmsCIELuvQueryMaxL(XcmsCCC ccc,
                            XcmsColor *pColor_return)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_return); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3786,6 +3836,7 @@ Status XcmsTekHVCQueryMaxC(XcmsCCC ccc,
                            XcmsColor *pColor_return)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_return); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3795,6 +3846,7 @@ Status XcmsCIELuvQueryMinL(XcmsCCC ccc,
                            XcmsColor *pColor_return)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_return); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3818,6 +3870,7 @@ Status XcmsCIELuvQueryMaxLC(XcmsCCC ccc,
                             XcmsColor *pColor_return)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_return); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3829,6 +3882,8 @@ Status XcmsAllocNamedColor(Display *dpy,
                            XcmsColorFormat result_format)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_scrn_return);
+    clearXcmsColor(pColor_exact_return);
     return 0;
 }
 
@@ -3942,6 +3997,7 @@ Status XcmsQueryGreen(XcmsCCC ccc,
                       XcmsColor *pColor_ret)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_ret); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3963,6 +4019,8 @@ Status XcmsLookupColor(Display *dpy,
                        XcmsColorFormat result_format)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_exact_return);
+    clearXcmsColor(pColor_scrn_return);
     return 0;
 }
 
@@ -3971,6 +4029,7 @@ Status XcmsTekHVCQueryMaxVC(XcmsCCC ccc,
                             XcmsColor *pColor_return)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_return); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3986,6 +4045,7 @@ Status XcmsCIELabQueryMaxC(XcmsCCC ccc,
                            XcmsColor *pColor_return)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_return); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -3994,6 +4054,7 @@ Status XcmsQueryRed(XcmsCCC ccc,
                     XcmsColor *pColor_ret)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_ret); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -4021,6 +4082,7 @@ Status XcmsCIELabQueryMaxL(XcmsCCC ccc,
                            XcmsColor *pColor_return)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_return); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -4030,6 +4092,7 @@ Status XcmsCIELabQueryMinL(XcmsCCC ccc,
                            XcmsColor *pColor_return)
 {
     WARN_UNIMPLEMENTED;
+    clearXcmsColor(pColor_return); /* failure: leave no stale bytes */
     return 0;
 }
 
@@ -4101,8 +4164,21 @@ Status XcmsCIEXYZToCIExyY(XcmsCCC ccc,
 
 XModifierKeymap *XNewModifiermap(int keyspermodifier)
 {
-    WARN_UNIMPLEMENTED;
-    return NULL;
+    /* Matches XFreeModifiermap, which frees both blocks. */
+    if (keyspermodifier < 0 || keyspermodifier > INT_MAX / 8)
+        return NULL;
+    XModifierKeymap *map = calloc(1, sizeof(*map));
+    if (!map)
+        return NULL;
+    map->max_keypermod = keyspermodifier;
+    if (keyspermodifier > 0) {
+        map->modifiermap = calloc((size_t) 8 * keyspermodifier, sizeof(KeyCode));
+        if (!map->modifiermap) {
+            free(map);
+            return NULL;
+        }
+    }
+    return map;
 }
 
 wchar_t *XwcResetIC(XIC ic)
@@ -4114,7 +4190,7 @@ wchar_t *XwcResetIC(XIC ic)
 const char *XDefaultString(void)
 {
     WARN_UNIMPLEMENTED;
-    return NULL;
+    return ""; /* Xlib returns the empty string, never NULL */
 }
 
 char *XcmsPrefixOfFormat(XcmsColorFormat id)
@@ -4178,6 +4254,10 @@ int XwcTextExtents(XFontSet font_set,
                    XRectangle *overall_logical_extents)
 {
     WARN_UNIMPLEMENTED;
+    if (overall_ink_extents)
+        memset(overall_ink_extents, 0, sizeof(*overall_ink_extents));
+    if (overall_logical_extents)
+        memset(overall_logical_extents, 0, sizeof(*overall_logical_extents));
     return 0;
 }
 
@@ -4192,6 +4272,12 @@ Status XwcTextPerCharExtents(XFontSet font_set,
                              XRectangle *max_logical_extents)
 {
     WARN_UNIMPLEMENTED;
+    if (num_chars)
+        *num_chars = 0;
+    if (max_ink_extents)
+        memset(max_ink_extents, 0, sizeof(*max_ink_extents));
+    if (max_logical_extents)
+        memset(max_logical_extents, 0, sizeof(*max_logical_extents));
     return 0;
 }
 
