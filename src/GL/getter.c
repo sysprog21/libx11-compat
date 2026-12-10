@@ -327,6 +327,15 @@ int gl4es_commonGet(GLenum pname, GLfloat *params)
     case GL_MAX_TEXTURE_COORDS:
         *params = hardext.maxtex;
         break;
+    case GL_ACTIVE_TEXTURE:
+        *params = GL_TEXTURE0 + glstate->texture.active;
+        break;
+    case GL_CLIENT_ACTIVE_TEXTURE:
+        *params = GL_TEXTURE0 + glstate->texture.client;
+        break;
+    case GL_CURRENT_RASTER_POSITION_VALID:
+        *params = glstate->raster.rPos_valid;
+        break;
     case GL_PACK_ALIGNMENT:
         *params = glstate->texture.pack_align;
         break;
@@ -837,7 +846,97 @@ int gl4es_commonGet(GLenum pname, GLfloat *params)
     return 1;
 }
 
+#ifndef GL_CURRENT_RASTER_COLOR
+#define GL_CURRENT_RASTER_COLOR 0x0B04
+#endif
+#ifndef GL_CURRENT_RASTER_POSITION
+#define GL_CURRENT_RASTER_POSITION 0x0B07
+#endif
+#ifndef GL_CURRENT_RASTER_DISTANCE
+#define GL_CURRENT_RASTER_DISTANCE 0x0B09
+#endif
+#ifndef GL_CURRENT_RASTER_SECONDARY_COLOR
+#define GL_CURRENT_RASTER_SECONDARY_COLOR 0x845F
+#endif
+
 // glGet
+void APIENTRY_GL4ES gl4es_glGetBooleanv(GLenum pname, GLboolean *params)
+{
+    if (!params) {
+        errorShim(GL_INVALID_OPERATION);
+        return;
+    }
+    GLfloat value;
+    if (gl4es_commonGet(pname, &value)) {
+        noerrorShim();
+        *params = value != 0.0f ? GL_TRUE : GL_FALSE;
+        return;
+    }
+    int count = 0;
+    switch (pname) {
+    case GL_LIGHT_MODEL_AMBIENT:
+    case GL_FOG_COLOR:
+    case GL_CURRENT_COLOR:
+    case GL_CURRENT_SECONDARY_COLOR:
+    case GL_CURRENT_TEXTURE_COORDS:
+    case GL_COLOR_WRITEMASK:
+        count = 4;
+        break;
+    case GL_CURRENT_NORMAL:
+    case GL_POINT_DISTANCE_ATTENUATION:
+        count = 3;
+        break;
+    case GL_DEPTH_RANGE:
+    case GL_POINT_SIZE_RANGE:
+    case GL_ALIASED_POINT_SIZE_RANGE:
+        count = 2;
+        break;
+    case GL_TRANSPOSE_PROJECTION_MATRIX:
+    case GL_TRANSPOSE_MODELVIEW_MATRIX:
+    case GL_TRANSPOSE_TEXTURE_MATRIX:
+    case GL_PROJECTION_MATRIX:
+    case GL_MODELVIEW_MATRIX:
+    case GL_TEXTURE_MATRIX:
+        count = 16;
+        break;
+    case GL_CURRENT_RASTER_POSITION:
+    case GL_CURRENT_RASTER_COLOR:
+    case GL_CURRENT_RASTER_SECONDARY_COLOR:
+    case GL_CURRENT_RASTER_TEXTURE_COORDS:
+    case GL_CURRENT_RASTER_DISTANCE:
+        /* Desktop-only state gl4es does not track (rPos is viewport-relative
+         * and has no w; glGetFloatv has no answer either). GLES cannot answer
+         * it, so fail here rather than forward. */
+        errorShim(GL_INVALID_ENUM);
+        return;
+    case GL_NUM_COMPRESSED_TEXTURE_FORMATS:
+        noerrorShim();
+        *params = GL_TRUE; /* gl4es always exposes four S3TC formats. */
+        return;
+    case GL_COMPRESSED_TEXTURE_FORMATS: {
+        GLint formats;
+        gl4es_glGetIntegerv(GL_NUM_COMPRESSED_TEXTURE_FORMATS, &formats);
+        for (int i = 0; i < formats; ++i)
+            params[i] = GL_TRUE;
+        noerrorShim();
+        return;
+    }
+    default:
+        break;
+    }
+    if (count) {
+        GLfloat values[16];
+        gl4es_glGetFloatv(pname, values);
+        for (int i = 0; i < count; ++i)
+            params[i] = values[i] != 0.0f ? GL_TRUE : GL_FALSE;
+        return;
+    }
+    LOAD_GLES(glGetBooleanv);
+    errorGL();
+    gles_glGetBooleanv(pname, params);
+}
+AliasExport(void, glGetBooleanv, , (GLenum pname, GLboolean *params));
+
 void APIENTRY_GL4ES gl4es_glGetIntegerv(GLenum pname, GLint *params)
 {
     DBG(printf("glGetIntegerv(%s, %p)\n", PrintEnum(pname), params);)

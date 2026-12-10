@@ -42,7 +42,7 @@ typedef struct _glstack_t {
     GLfloat tex[4];
     GLfloat secondary[4];
 
-    // TODO: can only fill this via raster.c
+    // GL_CURRENT_BIT raster position, stored in window coordinates
     GLfloat raster_pos[3];
     GLboolean raster_valid;
     GLfloat pixel_scale_bias[4 + 4];

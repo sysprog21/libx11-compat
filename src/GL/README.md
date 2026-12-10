@@ -56,7 +56,8 @@ exact byte compare to upstream.
 
 ## Local changes
 
-Kept minimal and mechanical so re-diffing against upstream stays tractable:
+The mechanical changes below keep re-diffing against upstream tractable; the
+behavioural patches follow them and must be re-applied on a re-derive:
 
 - attributes.h: an `__APPLE__` branch that spells `AliasDecl` with the Mach-O
   `.set` assembler directive (clang/Mach-O has no `__attribute__((alias))`). This
@@ -78,9 +79,37 @@ Kept minimal and mechanical so re-diffing against upstream stays tractable:
 - stb_dxt.h (the DXT compressor used by decompress.c and texture_compressed.c) is
   fetched from a pinned nothings/stb commit into third_party/stb on first build
   rather than vendored.
+- Selected fixes from the newer `externals/gl4es` history are applied on top of
+  the pin: bitmap clipping (`31e498b0`), perspective raster positions
+  (`e9d6b1e8`), texture-unit queries (`a2207f9a`), renderbuffer unbinding
+  (`b79bd773`), anisotropy compatibility (`afd1afa5`), negative viewport and
+  scissor origins (`cf0b08b4`), and texture-combine defaults (`f5c2cf86`).
+  Raster validity is also honored for `glDrawPixels` and boolean queries, and
+  clipped or empty bitmaps retain their raster-position advance. Bitmap drawing
+  ignores pixel zoom, matching desktop GL; allocation and clipping arithmetic
+  are checked before accessing the bitmap buffer.
+- Raster-position handling is made desktop-GL-correct: `glPushAttrib` /
+  `glPopAttrib` save and restore the raster position, `glWindowPos3f` stores
+  viewport-relative coordinates, `glViewport` shifts the raster position with the
+  viewport origin, display-list bitmaps tolerate NULL and out-of-memory bitmaps,
+  and the raster position advances even when it goes negative.
+- `initialize_gl4es` has a `(void)` prototype so the call through glx.c's
+  `void (*)(void)` pointer passes UBSan's function-type check.
+- `clone_gl_pointer` adds the buffer base to a client pointer in `uintptr_t`.
+  A VBO offset of 0 is a null pointer, and `NULL + n` is undefined behaviour.
+- The library loader skips `RTLD_DEEPBIND` in `-fsanitize` builds (detected at
+  compile time, like src/wrapper/dlwrap.h), so the gl4es-based checks run under
+  ASan instead of aborting in dlopen.
+- `glGetBooleanv` answers `GL_NUM_COMPRESSED_TEXTURE_FORMATS` itself instead of
+  asking GLES, and anisotropy parameters are range-checked (NaN rejected).
+- The GLES2 raster blitter uses a private vertex buffer instead of client-side
+  arrays, preserving the application's tracked vertex state. Mipmap generation
+  is skipped for textures without a defined base image. These changes are local
+  to this integration; they do not change the wrapper-source pin.
 
-To re-derive from a newer upstream: re-copy the tree, re-apply the flatten renames
-and the attributes.h patch, drop the dead units above, then run unifdef on every
+To re-derive from a newer upstream: re-copy the tree, re-apply the flatten renames,
+the attributes.h patch and the behavioural patches listed above (`git diff` against
+the previous tree shows them), drop the dead units above, then run unifdef on every
 *.c and *.h EXCEPT attributes.h (its `.set` macros are load-bearing) with the
 build's fixed macros:
 

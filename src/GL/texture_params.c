@@ -335,7 +335,11 @@ void APIENTRY_GL4ES gl4es_glTexParameterfv(GLenum target,
         glstate->texture.bound[glstate->texture.active][itarget];
     if (!samplerParameterfv(&texture->sampler, pname, params)) {
         LOAD_GLES(glTexParameterfv);
-        GLint param = params[0];
+        /* Saturate: converting NaN or an out-of-range float to GLint is UB. */
+        GLint param = params[0] != params[0]        ? 0
+                      : params[0] >= 2147483648.0f  ? 2147483647
+                      : params[0] <= -2147483648.0f ? -2147483647 - 1
+                                                    : (GLint) params[0];
         switch (pname) {
         case GL_TEXTURE_MAX_LEVEL:
             if (texture)
@@ -357,14 +361,13 @@ void APIENTRY_GL4ES gl4es_glTexParameterfv(GLenum target,
             }
             break;  // fallback to calling actual glTexParameteri
         case GL_TEXTURE_MAX_ANISOTROPY:
-            if (!hardext.aniso) {
-                errorShim(GL_INVALID_ENUM);
-                return;
-            }
-            if (param < 0) {
+            if (!(params[0] >= 1.0f)) { /* also rejects NaN */
                 errorShim(GL_INVALID_VALUE);
                 return;
             }
+            if (!hardext.aniso)
+                return; /* Clients may set any valid value even when the
+                         * extension is not advertised; nothing to apply. */
             if (param > hardext.aniso)
                 param = hardext.aniso;
             texture->aniso = param;
@@ -646,10 +649,7 @@ void APIENTRY_GL4ES gl4es_glGetTexLevelParameterfv(GLenum target,
                             : 0;
             break;
         case GL_TEXTURE_MAX_ANISOTROPY:
-            if (!hardext.aniso)
-                errorShim(GL_INVALID_ENUM);
-            else
-                (*params) = bound->aniso;
+            (*params) = (hardext.aniso && bound->aniso) ? bound->aniso : 1.0f;
             break;
         case GL_TEXTURE_MAX_LEVEL:
             if (!bound->valid || bound->max_level == -1)
@@ -957,7 +957,7 @@ void realize_textures(int drawing)
             }
         }
         // check, if drawing, if mipmap needs some special care...
-        if (drawing) {
+        if (drawing && tex->valid && tex->width > 0 && tex->height > 0) {
             if ((globals4es.automipmap == 3) ||
                 ((globals4es.automipmap == 1) && (tex->mipmap_auto == 0)) ||
                 (tex->compressed && (tex->mipmap_auto == 0)))

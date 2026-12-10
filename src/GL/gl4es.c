@@ -50,7 +50,7 @@ int adjust_vertices(GLenum mode, int nb)
     t.size = s;                                                         \
     t.type = type;                                                      \
     t.stride = stride;                                                  \
-    t.pointer = (void *) ((char *) pointer +                            \
+    t.pointer = (void *) ((uintptr_t) pointer +                         \
                           (uintptr_t) ((glstate->vao->vertex)           \
                                            ? glstate->vao->vertex->data \
                                            : 0));                       \

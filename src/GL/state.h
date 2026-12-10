@@ -81,6 +81,7 @@ typedef struct {
 
 typedef struct {
     rasterpos_t rPos;
+    GLboolean rPos_valid;
     viewport_t viewport;
     viewport_t scissor;
     GLfloat raster_scale[4];
@@ -189,6 +190,7 @@ typedef struct {
     GLuint pixelshader_alpha;
     GLuint program;
     GLuint program_alpha;
+    GLuint vertex_buffer;
     GLfloat vert[8], tex[8];
 } glesblit_t;
 

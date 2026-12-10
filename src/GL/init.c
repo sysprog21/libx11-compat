@@ -66,7 +66,7 @@ EXPORT
 #endif
 __attribute__((constructor(101)))
 #endif
-void initialize_gl4es()
+void initialize_gl4es(void)
 {
     // only init 1 time
     if (inited++)

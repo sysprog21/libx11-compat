@@ -186,12 +186,15 @@ static void free_blit_gles2(void)
         return;
     LOAD_GLES2(glDeleteShader);
     LOAD_GLES2(glDeleteProgram);
+    LOAD_GLES(glDeleteBuffers);
     gles_glDeleteShader(glstate->blit->pixelshader);
     gles_glDeleteShader(glstate->blit->pixelshader_alpha);
     gles_glDeleteShader(glstate->blit->vertexshader);
     gles_glDeleteShader(glstate->blit->vertexshader_alpha);
     gles_glDeleteProgram(glstate->blit->program);
     gles_glDeleteProgram(glstate->blit->program_alpha);
+    if (glstate->blit->vertex_buffer && gles_glDeleteBuffers)
+        gles_glDeleteBuffers(1, &glstate->blit->vertex_buffer);
     free(glstate->blit);
     glstate->blit = NULL;
 }
