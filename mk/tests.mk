@@ -1,5 +1,6 @@
 CHECK_BINS := $(OUT)/tests/check $(OUT)/tests/symbol-coverage \
               $(OUT)/tests/test-error-text \
+              $(OUT)/tests/test-bitmap-file \
               $(OUT)/tests/test-libxt-link $(OUT)/tests/test-libxt-micro \
               $(OUT)/tests/test-libxt-resources \
               $(OUT)/tests/test-xmu-link \

@@ -3254,72 +3254,14 @@ int XReadBitmapFile(Display *display,
 {
     if (!filename || !width || !height || !pixmap)
         return BitmapOpenFailed;
-    FILE *f = fopen(filename, "r");
-    if (!f)
-        return BitmapOpenFailed;
-    unsigned int w = 0, h = 0;
-    int xh = -1, yh = -1;
-    char line[512];
-    long bitsOffset = -1;
-
-    /* Tolerate both prefixed identifiers (foo_width) and bare identifiers
-     * (width); match the trailing keyword instead of assuming an underscore is
-     * present.
-     */
-    while (fgets(line, sizeof(line), f)) {
-        unsigned int v;
-        char *p;
-        if ((p = strstr(line, "width")) && sscanf(p, "width %u", &v) == 1) {
-            w = v;
-        } else if ((p = strstr(line, "height")) &&
-                   sscanf(p, "height %u", &v) == 1) {
-            h = v;
-        } else if ((p = strstr(line, "x_hot")) &&
-                   sscanf(p, "x_hot %u", &v) == 1) {
-            xh = (int) v;
-        } else if ((p = strstr(line, "y_hot")) &&
-                   sscanf(p, "y_hot %u", &v) == 1) {
-            yh = (int) v;
-        } else if (strstr(line, "_bits[]") || strstr(line, "bits[]")) {
-            char *brace = strchr(line, '{');
-            if (brace) {
-                bitsOffset =
-                    ftell(f) - (long) strlen(line) + (long) (brace - line + 1);
-                fseek(f, bitsOffset, SEEK_SET);
-                break;
-            }
-            bitsOffset = ftell(f);
-            break;
-        }
-    }
-    if (bitsOffset < 0 || w == 0 || h == 0) {
-        fclose(f);
-        return BitmapFileInvalid;
-    }
-    if (w > UINT_MAX - 7u) {
-        fclose(f);
-        return BitmapNoMemory;
-    }
-    size_t bytesPerRow = (w + 7u) / 8u;
-    if (bytesPerRow != 0 && (size_t) h > SIZE_MAX / bytesPerRow) {
-        fclose(f);
-        return BitmapNoMemory;
-    }
-    size_t total = bytesPerRow * (size_t) h;
-    unsigned char *bits = calloc(total, 1);
-    if (!bits) {
-        fclose(f);
-        return BitmapNoMemory;
-    }
-    for (size_t i = 0; i < total; i++) {
-        int byte = 0;
-        if (!readBitmapHex(f, &byte))
-            break;
-        bits[i] = (unsigned char) byte;
-    }
-    fclose(f);
+    unsigned int w, h;
+    unsigned char *bits = NULL;
+    int xh, yh;
+    int status = XReadBitmapFileData(filename, &w, &h, &bits, &xh, &yh);
+    if (status != BitmapSuccess)
+        return status;
     Pixmap pm = XCreateBitmapFromData(display, d, (char *) bits, w, h);
-    free(bits);
+    XFree(bits);
     if (pm == None)
         return BitmapNoMemory;
     *width = w;
