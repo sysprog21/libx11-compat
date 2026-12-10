@@ -135,6 +135,17 @@ mesa-demos: $(MESA_DEMOS_BINS)
 ## the coverage for the src/GL translation layer. macOS renders gl4es -> ANGLE ->
 ## Metal (no Mesa); Linux renders gl4es -> system Mesa GLESv2 under a surfaceless
 ## EGL context (glx-snapshot.sh supplies Xvfb).
+# Post-render assertions for one demo (shell variable name in $(1)). Every demo
+# must show non-clear content; sharedtex additionally must show its two-color
+# checkerboard texture in an image-size-relative center region (no fixed pixel
+# box, so HiDPI snapshots are judged the same as 1x).
+define MESA_DEMO_ASSERT
+$(PYTHON) scripts/assert-image-content.py $(OUT)/mesa-demo-$(1).png 0.05; \
+	if [ "$(1)" = sharedtex ]; then \
+	    $(PYTHON) scripts/assert-checkerboard.py $(OUT)/mesa-demo-$(1).png; \
+	fi
+endef
+
 ifeq ($(UNAME_S),Darwin)
 check-mesa-demos:
 	$(Q)if ! test -f $(MESA_DEMOS_ANGLE); then \
@@ -145,7 +156,7 @@ check-mesa-demos:
 	set -e; for name in $(MESA_DEMOS_NAMES); do \
 	    echo "  CHECK   mesa-demo $$name"; \
 	    scripts/run-mesa-demo.sh $$name --snapshot $(OUT)/mesa-demo-$$name.png; \
-	    $(PYTHON) scripts/assert-image-content.py $(OUT)/mesa-demo-$$name.png 0.05; \
+	    $(call MESA_DEMO_ASSERT,$$name); \
 	done
 else
 check-mesa-demos:
@@ -161,7 +172,7 @@ check-mesa-demos:
 	        echo "  CHECK   mesa-demo $$name (linux/mesa)"; \
 	        LIBX11_COMPAT_EGL="$$egl" EGL_PLATFORM=surfaceless \
 	            scripts/run-mesa-demo.sh $$name --snapshot $(OUT)/mesa-demo-$$name.png; \
-	        $(PYTHON) scripts/assert-image-content.py $(OUT)/mesa-demo-$$name.png 0.05; \
+	        $(call MESA_DEMO_ASSERT,$$name); \
 	    done
 endif
 else

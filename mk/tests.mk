@@ -111,6 +111,8 @@ check-unit: $(CHECK_BINS)
 	$(Q)$(PYTHON) tests/check-host-link-audit.py $(wildcard $(OUT)/lib*-compat.so)
 	@printf "$(BLUE)RUN$(RESET) tests/test-assert-image-content.py\n"
 	$(Q)$(PYTHON) tests/test-assert-image-content.py
+	@printf "$(BLUE)RUN$(RESET) tests/test-assert-checkerboard.py\n"
+	$(Q)$(PYTHON) tests/test-assert-checkerboard.py
 ifeq ($(XCB),1)
 	@printf "$(BLUE)RUN$(RESET) tests/test-check-xcb-symbols.py\n"
 	$(Q)$(PYTHON) tests/test-check-xcb-symbols.py
