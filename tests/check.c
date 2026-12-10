@@ -45,6 +45,13 @@ int convertEvent(Display *display,
                  SDL_Event *sdlEvent,
                  XEvent *xEvent,
                  Bool freeInternalEvents);
+int convertEventBehind(Display *display,
+                       SDL_Event *sdlEvent,
+                       XEvent *xEvent,
+                       Bool freeInternalEvents,
+                       const SDL_Event *behind,
+                       int behindCount);
+int optionAsMetaSidesFromEnv(void);
 extern Bool mouseFrozen;
 
 /* Test hook: resolve an XLFD/wildcard name to its pixel size without loading a
@@ -108,6 +115,13 @@ static void set_text_input_event(SDL_Event *event, const char *text)
     SDL_zero(*event);
     event->type = SDL_TEXTINPUT;
     XC_SET_TEXT_EVENT(*event, text);
+}
+
+static Bool anyKeyPressPredicate(Display *display, XEvent *event, XPointer arg)
+{
+    (void) display;
+    (void) arg;
+    return event->type == KeyPress;
 }
 
 static XIC reentrantIC;
@@ -11318,6 +11332,317 @@ static int test_input_methods(Display *display)
         XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_KP_ENTER);
         CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
               "keypad Enter under IC focus was suppressed");
+
+        /* Option as Meta (the opt-in): Option-f on macOS is one KeyPress with
+         * Mod1Mask, and the composed commit for the same press must not arrive
+         * as a second KeyPress.
+         */
+        SDL_Event chordText;
+        libx11CompatForceOptionPolicyForTest(1);
+        libx11CompatSetOptionAsMeta(LIBX11_COMPAT_OPTION_META_LEFT |
+                                    LIBX11_COMPAT_OPTION_META_RIGHT);
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_f);
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_ALT);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0 &&
+                  ignored.type == KeyPress && ignored.xkey.keycode == SDLK_f &&
+                  (ignored.xkey.state & Mod1Mask),
+              "Alt chord SDL_KEYDOWN was not delivered with Mod1Mask");
+        set_text_input_event(&chordText, "\xc6\x92");
+        CHECK(convertEvent(display, &chordText, &ignored, True) == -1,
+              "Alt chord commit was delivered as a second KeyPress");
+        /* The window is one commit wide: the next commit is real text. */
+        set_text_input_event(&chordText, "\xc6\x92");
+        CHECK(convertEvent(display, &chordText, &ignored, True) == 0 &&
+                  ignored.type == KeyPress && ignored.xkey.keycode == 0,
+              "text commit after an Alt chord was dropped");
+
+        /* A stale chord flag must not eat commits after a later key. */
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_ALT);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
+              "second Alt chord SDL_KEYDOWN was not delivered");
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_a);
+        XC_EVENT_SET_KEYMOD(&keyEvent, 0);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
+              "plain key after an Alt chord was not delivered");
+        set_text_input_event(&chordText, "\xc3\xa5");
+        CHECK(convertEvent(display, &chordText, &ignored, True) == 0 &&
+                  ignored.xkey.keycode == 0,
+              "commit after chord and plain key was dropped");
+
+        /* A key up ends the chord's window too: the next commit is text. */
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_f);
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_ALT);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
+              "Alt chord SDL_KEYDOWN before a key up was not delivered");
+        keyEvent.type = SDL_KEYUP;
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0 &&
+                  ignored.type == KeyRelease,
+              "Alt chord SDL_KEYUP was not delivered");
+        keyEvent.type = SDL_KEYDOWN;
+        set_text_input_event(&chordText, "\xc6\x92");
+        CHECK(convertEvent(display, &chordText, &ignored, True) == 0 &&
+                  ignored.xkey.keycode == 0,
+              "commit after an Alt chord key up was dropped");
+
+        /* Ctrl and Cmd chords never arm the drop. */
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_f);
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_ALT | KMOD_CTRL);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
+              "Ctrl+Alt chord SDL_KEYDOWN was not delivered");
+        set_text_input_event(&chordText, "\xc6\x92");
+        CHECK(convertEvent(display, &chordText, &ignored, True) == 0,
+              "Ctrl+Alt chord armed the commit drop");
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_ALT | KMOD_GUI);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
+              "Cmd+Alt chord SDL_KEYDOWN was not delivered");
+        set_text_input_event(&chordText, "\xc6\x92");
+        CHECK(convertEvent(display, &chordText, &ignored, True) == 0,
+              "Cmd+Alt chord armed the commit drop");
+
+        /* A Return that finalizes a composition ends the chord's window before
+         * the preedit shortcut returns: the commit it produces is text, not the
+         * chord's duplicate.
+         */
+        SDL_Event composing;
+        SDL_zero(composing);
+        composing.type = SDL_TEXTEDITING;
+        XC_SET_EDITING_EVENT(composing, "ni");
+        CHECK(convertEvent(display, &composing, &ignored, True) == -1,
+              "preedit for the Return under preedit case was committed");
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_f);
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_ALT);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
+              "Alt chord SDL_KEYDOWN under preedit was not delivered");
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_RETURN);
+        XC_EVENT_SET_KEYMOD(&keyEvent, 0);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == -1,
+              "Return under preedit was delivered as a KeyPress");
+        set_text_input_event(&chordText, "ni");
+        CHECK(convertEvent(display, &chordText, &ignored, True) == 0 &&
+                  ignored.xkey.keycode == 0,
+              "Return under preedit left the chord drop armed");
+
+        /* Option composes by default: the commit is the one event, with no
+         * Mod1Mask, so a layout that types "@" on Option-l stays usable. The
+         * platform queues the commit with the keydown; the test queues it the
+         * same way.
+         */
+        libx11CompatSetOptionAsMeta(0);
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_l);
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_LALT);
+        set_text_input_event(&chordText, "@");
+        SDL_PushEvent(&chordText);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == -1,
+              "Option-l with a queued commit was delivered as a KeyPress");
+        SDL_FlushEvent(SDL_TEXTINPUT);
+        CHECK(convertEvent(display, &chordText, &ignored, True) == 0 &&
+                  ignored.type == KeyPress && ignored.xkey.keycode == 0 &&
+                  !(ignored.xkey.state & Mod1Mask),
+              "the commit of Option-l was not delivered without Mod1Mask");
+        /* With no commit queued the chord is delivered as it always was. */
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0 &&
+                  ignored.xkey.keycode == SDLK_l &&
+                  (ignored.xkey.state & Mod1Mask),
+              "Option-l with no commit queued was not delivered");
+
+        /* Option as Meta on the left only: the left key is Meta-l and drops
+         * the commit, the right key keeps composing.
+         */
+        libx11CompatSetOptionAsMeta(LIBX11_COMPAT_OPTION_META_LEFT);
+        set_text_input_event(&chordText, "@");
+        SDL_PushEvent(&chordText);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0 &&
+                  ignored.xkey.keycode == SDLK_l &&
+                  (ignored.xkey.state & Mod1Mask),
+              "left Option as Meta did not deliver Meta-l");
+        SDL_FlushEvent(SDL_TEXTINPUT);
+        CHECK(convertEvent(display, &chordText, &ignored, True) == -1,
+              "left Option as Meta delivered the commit as well");
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_RALT);
+        set_text_input_event(&chordText, "@");
+        SDL_PushEvent(&chordText);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == -1,
+              "right Option kept Meta when only the left one was asked");
+        SDL_FlushEvent(SDL_TEXTINPUT);
+        CHECK(convertEvent(display, &chordText, &ignored, True) == 0 &&
+                  ignored.xkey.keycode == 0,
+              "the commit of the right Option was not delivered");
+
+        /* The retrieval paths drain SDL's queue into their own batch before
+         * converting, so the commit of the keydown is no longer in SDL's queue
+         * when the keydown is converted. Each path must still deliver the
+         * Option keypress as the one commit.
+         */
+        libx11CompatSetOptionAsMeta(0);
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_l);
+        XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_LALT);
+        XEvent batched;
+        for (int path = 0; path < 3; path++) {
+            while (XCheckTypedEvent(display, KeyPress, &batched))
+                ;
+            SDL_PushEvent(&keyEvent);
+            set_text_input_event(&chordText, "@");
+            SDL_PushEvent(&chordText);
+            if (path == 0)
+                CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
+                          batched.xkey.keycode == 0 &&
+                          !(batched.xkey.state & Mod1Mask),
+                      "XCheckTypedEvent delivered the Option keydown "
+                      "before its commit");
+            else if (path == 1) {
+                XPending(display);
+                CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
+                          batched.xkey.keycode == 0 &&
+                          !(batched.xkey.state & Mod1Mask),
+                      "XPending delivered the Option keydown before its "
+                      "commit");
+            } else
+                CHECK(XCheckIfEvent(display, &batched, anyKeyPressPredicate,
+                                    NULL) &&
+                          batched.xkey.keycode == 0 &&
+                          !(batched.xkey.state & Mod1Mask),
+                      "XCheckIfEvent delivered the Option keydown before its "
+                      "commit");
+            CHECK(!XCheckTypedEvent(display, KeyPress, &batched),
+                  "the Option commit was delivered twice");
+        }
+
+        /* The text behind a later key belongs to that key, not to the Option
+         * keydown ahead of it: the chord has no commit of its own and stays a
+         * chord, and the later key is delivered once (its text is the
+         * duplicate of its own raw keydown).
+         */
+        while (XCheckTypedEvent(display, KeyPress, &batched))
+            ;
+        SDL_PushEvent(&keyEvent);
+        SDL_Event laterKey = keyEvent;
+        XC_EVENT_SET_KEYSYM(&laterKey, SDLK_a);
+        XC_EVENT_SET_KEYMOD(&laterKey, 0);
+        SDL_PushEvent(&laterKey);
+        set_text_input_event(&chordText, "a");
+        SDL_PushEvent(&chordText);
+        XPending(display);
+        CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
+                  batched.xkey.keycode == SDLK_l &&
+                  (batched.xkey.state & Mod1Mask),
+              "Option keydown lost its chord to the text of a later key");
+        CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
+                  batched.xkey.keycode == SDLK_a,
+              "the later key was not delivered once");
+        CHECK(!XCheckTypedEvent(display, KeyPress, &batched),
+              "the later key produced an extra KeyPress");
+
+        /* The same rule on SDL's live queue, read by XNextEvent one event at a
+         * time: Option keyup, a plain key and its commit are queued behind the
+         * Option keydown, and that commit belongs to the plain key. A batch
+         * converted before leaves no tail behind for a lone keydown.
+         */
+        while (XCheckTypedEvent(display, KeyPress, &batched))
+            ;
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        SDL_PushEvent(&keyEvent);
+        SDL_Event optionUp = keyEvent;
+        optionUp.type = SDL_KEYUP;
+        SDL_PushEvent(&optionUp);
+        SDL_PushEvent(&laterKey);
+        set_text_input_event(&chordText, "a");
+        SDL_PushEvent(&chordText);
+        XNextEvent(display, &batched);
+        CHECK(batched.type == KeyPress && batched.xkey.keycode == SDLK_l &&
+                  (batched.xkey.state & Mod1Mask),
+              "XNextEvent lost the Option chord to the commit of a later key");
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        while (XCheckTypedEvent(display, KeyPress, &batched))
+            ;
+        SDL_PushEvent(&keyEvent);
+        XNextEvent(display, &batched);
+        CHECK(batched.type == KeyPress && batched.xkey.keycode == SDLK_l &&
+                  (batched.xkey.state & Mod1Mask),
+              "a lone Option keydown after a batch saw a stale commit");
+
+        /* A drained batch that holds neither key nor text behind the keydown
+         * (only a mouse motion) decides nothing: the commit is looked for in
+         * SDL's live queue next.
+         */
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        SDL_Event motionBehind;
+        SDL_zero(motionBehind);
+        motionBehind.type = SDL_MOUSEMOTION;
+        set_text_input_event(&chordText, "@");
+        SDL_PushEvent(&chordText);
+        CHECK(convertEventBehind(display, &keyEvent, &batched, True,
+                                 &motionBehind, 1) == -1,
+              "a batch with no key or text hid the live commit of an Option "
+              "keydown");
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        CHECK(convertEventBehind(display, &keyEvent, &batched, True,
+                                 &motionBehind, 1) == 0,
+              "an Option keydown with no commit anywhere was suppressed");
+
+        /* The live queue is searched whole: unrelated events between the
+         * keydown and its commit do not hide the commit.
+         */
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        for (int i = 0; i < 20; i++)
+            SDL_PushEvent(&motionBehind);
+        set_text_input_event(&chordText, "@");
+        SDL_PushEvent(&chordText);
+        CHECK(convertEvent(display, &keyEvent, &batched, True) == -1,
+              "20 queued events hid the commit of an Option keydown");
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+
+        /* A non-empty composition behind a composing Option key is a dead-key
+         * chord: the platform owns the press, no Mod1Mask KeyPress. An empty
+         * one only clears marked text and is skipped.
+         */
+        SDL_Event editing;
+        SDL_zero(editing);
+        editing.type = SDL_TEXTEDITING;
+        XC_SET_EDITING_EVENT(editing, "\xc2\xb4");
+        SDL_PushEvent(&editing);
+        CHECK(convertEvent(display, &keyEvent, &batched, True) == -1,
+              "a dead-key composition behind Option left a Meta KeyPress");
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        XC_SET_EDITING_EVENT(editing, "");
+        SDL_PushEvent(&editing);
+        CHECK(convertEvent(display, &keyEvent, &batched, True) == 0 &&
+                  (batched.xkey.state & Mod1Mask),
+              "an empty composition swallowed the Option chord");
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+
+        /* The environment variable is read in any letter case. */
+        setenv("LIBX11_COMPAT_OPTION_AS_META", "Both", 1);
+        CHECK(optionAsMetaSidesFromEnv() == (LIBX11_COMPAT_OPTION_META_LEFT |
+                                             LIBX11_COMPAT_OPTION_META_RIGHT),
+              "LIBX11_COMPAT_OPTION_AS_META=Both was not read as both");
+        setenv("LIBX11_COMPAT_OPTION_AS_META", "LEFT", 1);
+        CHECK(optionAsMetaSidesFromEnv() == LIBX11_COMPAT_OPTION_META_LEFT,
+              "LIBX11_COMPAT_OPTION_AS_META=LEFT was not read as left");
+        setenv("LIBX11_COMPAT_OPTION_AS_META", "lft", 1);
+        CHECK(optionAsMetaSidesFromEnv() == 0,
+              "a typo in LIBX11_COMPAT_OPTION_AS_META was not none");
+        unsetenv("LIBX11_COMPAT_OPTION_AS_META");
+
+        /* Off macOS the Option policy does not apply: the Alt chord is a
+         * KeyPress with Mod1Mask and the backend's text is not touched.
+         */
+        libx11CompatForceOptionPolicyForTest(0);
+        while (XCheckTypedEvent(display, KeyPress, &batched))
+            ;
+        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+        SDL_PushEvent(&keyEvent);
+        set_text_input_event(&chordText, "@");
+        SDL_PushEvent(&chordText);
+        XPending(display);
+        CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
+                  batched.xkey.keycode == SDLK_l &&
+                  (batched.xkey.state & Mod1Mask),
+              "off macOS the Alt chord lost its Mod1Mask KeyPress");
+        CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
+                  batched.xkey.keycode == 0,
+              "off macOS the backend text was dropped");
+        libx11CompatForceOptionPolicyForTest(-1);
+        libx11CompatSetOptionAsMeta(0);
     }
     XSelectInput(display, focus, KeyPressMask);
     {

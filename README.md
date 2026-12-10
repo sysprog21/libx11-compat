@@ -278,6 +278,16 @@ GLX is supported through an in-process translation onto EGL; see [GLX and OpenGL
 
 See [`docs/COVERAGE.md`](docs/COVERAGE.md) for the per-subsystem status table, surface notes (window manager hints, raster ops, mouse wheel mapping), and compatibility limits.
 
+### The Option key
+
+On macOS the Option key composes text by default, as XQuartz's `Mode_switch` does: Option-L on a German layout delivers `@`, Option-5 and Option-6 deliver `[` and `]`, with no `Mod1Mask`.
+A client that wants Alt accelerators (Alt-F for a File menu) can turn Option into Meta, `Mod1Mask`, for one side or both.
+The client calls `libx11CompatSetOptionAsMeta(LIBX11_COMPAT_OPTION_META_LEFT | LIBX11_COMPAT_OPTION_META_RIGHT)` through a weak reference, or the user sets `LIBX11_COMPAT_OPTION_AS_META` to `none` (the default), `left`, `right` or `both`; the call wins over the variable.
+With left Option as Meta, the right Option key keeps composing.
+A Meta chord delivers one KeyPress, with `Mod1Mask`, and drops the character the platform also commits for it.
+Dead keys on a Meta side still compose: the Cocoa input method has consumed the key, so Meta-e is followed by an accented e when the user types e next.
+Keeping Meta chords away from the input method needs a backend hook and is a follow-up under #41.
+
 ### GLX and OpenGL
 
 GLX 1.3 is implemented in process as a thin translation onto EGL, resolved at runtime to a provider: ANGLE (GLES on Metal) on macOS, or surfaceless Mesa on Linux (also the macOS fallback). With no provider present every `glX*` entry point returns a safe null/false and `XQueryExtension` keeps reporting GLX absent, so a non-GLX client is unaffected. `GLX=0` compiles the layer out entirely.

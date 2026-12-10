@@ -152,6 +152,34 @@ Bool libx11CompatWarpTargetGlobal(Window window,
  */
 int libx11CompatSnapAxisToIncrement(int current, int inc, int base, int min);
 
+/* Which Option keys act as Meta (Alt, Mod1Mask) instead of composing text.
+ *
+ * By default an Option key composes, as XQuartz's Mode_switch does: the
+ * client gets the composed character with no Mod1Mask, so layouts that type
+ * "@", "[", "{" or "|" on the Option layer stay usable. A client that wants
+ * Alt accelerators (an editor with Alt-F for its File menu) asks for the
+ * sides it needs; the other side keeps composing. The sides are a mask of
+ * LIBX11_COMPAT_OPTION_META_LEFT and LIBX11_COMPAT_OPTION_META_RIGHT, 0 for
+ * none. The call overrides the environment variable
+ * LIBX11_COMPAT_OPTION_AS_META (none, left, right or both), which gives the
+ * same choice to a client that does not call. Like the live-resize hook, the
+ * function is meant to be called through a weak reference, so a build against
+ * a real libX11 leaves it absent.
+ *
+ * Limit: on a Meta side the shim only drops the commit, the Cocoa input method
+ * still consumes the key. A dead key still composes there: Meta-e is followed
+ * by an accented e when the user types e next. Keeping Meta chords away from
+ * the input method needs a backend hook, a follow-up under #41.
+ */
+#define LIBX11_COMPAT_OPTION_META_LEFT 1
+#define LIBX11_COMPAT_OPTION_META_RIGHT 2
+void libx11CompatSetOptionAsMeta(int sides);
+
+/* Test hook: the Option policy above applies on the Cocoa backend only. Tests
+ * run on the dummy driver, so they force it: 1 on, 0 off, -1 detect again.
+ */
+void libx11CompatForceOptionPolicyForTest(int mode);
+
 /* Event-queue hooks for a sibling shim that shares this Display. The owner hook
  * reports whether Xlib may still consume events; the cancel hook lets a pending
  * wait be interrupted. The access counter marks the window in which the shim is

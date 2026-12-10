@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <X11/Xlib.h>
 #include <X11/XKBlib.h>
@@ -368,6 +369,12 @@ static Bool getEventQueueLength(int *qlen);
 static int countPutBackEvents(Display *display);
 static Bool enqueuePutBackEvent(Display *display, const XEvent *event);
 static Bool appendPutBackEvent(Display *display, const XEvent *event);
+int convertEventBehind(Display *display,
+                       SDL_Event *sdlEvent,
+                       XEvent *xEvent,
+                       Bool freeInternalEvents,
+                       const SDL_Event *behind,
+                       int behindCount);
 int convertEvent(Display *display,
                  SDL_Event *sdlEvent,
                  XEvent *xEvent,
@@ -1387,6 +1394,24 @@ static int countPutBackEvents(Display *display)
     return count;
 }
 
+/* Convert batch[index] of a drained batch, with the events behind it passed to
+ * the converter. The retrieval paths drain the whole queue into a local batch
+ * before converting, so a question about "what is still queued behind this
+ * event" must read the batch as well as SDL's own queue. The tail travels as
+ * arguments, never through shared state, so threads converting at once cannot
+ * see each other's batch. Every retrieval path converts its drained batch
+ * through here.
+ */
+static int convertDrainedEvent(Display *display,
+                               SDL_Event *batch,
+                               int count,
+                               int index,
+                               XEvent *converted)
+{
+    return convertEventBehind(display, &batch[index], converted, True,
+                              batch + index + 1, count - index - 1);
+}
+
 static int drainSdlEventsToPutBack(Display *display)
 {
     /* Serialize this compound drain-convert-refill-and-wake-accounting against
@@ -1444,7 +1469,7 @@ static int drainSdlEventsToPutBack(Display *display)
         READ_EVENT_IN_PIPE(display);
     for (int i = 0; i < qlen; i++) {
         XEvent converted;
-        if (convertEvent(display, &events[i], &converted, True) == 0)
+        if (convertDrainedEvent(display, events, qlen, i, &converted) == 0)
 
             /* convertEvent already ran its terminal timelineTapXEvent for these
              * events; mark them so popPutBackEvent does not tap a second time
@@ -2205,7 +2230,7 @@ void discardQueuedEventsForWindow(Display *display, Window window)
         READ_EVENT_IN_PIPE(display);
     for (int i = 0; i < qlen; i++) {
         XEvent converted;
-        if (convertEvent(display, &events[i], &converted, True) != 0)
+        if (convertDrainedEvent(display, events, qlen, i, &converted) != 0)
             continue;
         if (converted.xany.window == window) {
             /* Discarded with the window: release any IM commit it carried so
@@ -2797,6 +2822,160 @@ static long motionMaskForButtonState(unsigned int buttonState)
 static char pendingAsciiRing[4];
 static unsigned pendingAsciiHead, pendingAsciiTail;
 static char committedAscii;
+
+/* An Alt chord on a text key (Option-f on macOS) reaches the shim as a keydown
+ * with KMOD_ALT, and the platform also commits the composed character as
+ * SDL_TEXTINPUT for the same press. Which of the two the client gets depends
+ * on the side of the Option key:
+ *
+ *  - An Option key that composes (the default, as XQuartz's Mode_switch): the
+ *    commit wins. Many layouts type ordinary characters on the Option layer
+ *    (German Option-L is "@", Option-5 and Option-6 are "[" and "]"), so the
+ *    keydown is dropped and the client gets the composed text with no Mod1Mask.
+ *  - An Option key set as Meta (libx11CompatSetOptionAsMeta or the variable
+ *    LIBX11_COMPAT_OPTION_AS_META): the chord wins. The keydown carries
+ *    Mod1Mask and the commit for the same press is dropped, which this flag
+ *    does. It is set when the chord is delivered, consumed by the next
+ *    SDL_TEXTINPUT, and cleared by the next key transition so a stale flag
+ *    never eats later typing.
+ */
+static Bool altChordTextPending;
+
+/* The sides of the Option key that act as Meta, a LIBX11_COMPAT_OPTION_META_*
+ * mask. OPTION_META_UNSET until a client call or the environment decides.
+ */
+#define OPTION_META_UNSET (-1)
+static int optionAsMetaSides = OPTION_META_UNSET;
+
+/* LIBX11_COMPAT_OPTION_AS_META is none (the default), left, right or both, in
+ * any letter case. An unknown value is none, so a typo never takes the Option
+ * layer away.
+ */
+int optionAsMetaSidesFromEnv(void)
+{
+    const char *value = getenv("LIBX11_COMPAT_OPTION_AS_META");
+    if (!value)
+        return 0;
+    if (!strcasecmp(value, "left"))
+        return LIBX11_COMPAT_OPTION_META_LEFT;
+    if (!strcasecmp(value, "right"))
+        return LIBX11_COMPAT_OPTION_META_RIGHT;
+    if (!strcasecmp(value, "both"))
+        return LIBX11_COMPAT_OPTION_META_LEFT | LIBX11_COMPAT_OPTION_META_RIGHT;
+    return 0;
+}
+
+void libx11CompatSetOptionAsMeta(int sides)
+{
+    optionAsMetaSides = sides & (LIBX11_COMPAT_OPTION_META_LEFT |
+                                 LIBX11_COMPAT_OPTION_META_RIGHT);
+}
+
+/* True when an Alt key held in modifiers is one the client asked to be Meta. */
+static Bool optionKeyActsAsMeta(SDL_Keymod modifiers)
+{
+    if (optionAsMetaSides == OPTION_META_UNSET)
+        optionAsMetaSides = optionAsMetaSidesFromEnv();
+    if ((modifiers & KMOD_LALT) &&
+        (optionAsMetaSides & LIBX11_COMPAT_OPTION_META_LEFT))
+        return True;
+    if ((modifiers & KMOD_RALT) &&
+        (optionAsMetaSides & LIBX11_COMPAT_OPTION_META_RIGHT))
+        return True;
+    return False;
+}
+
+/* What a search of an event list for the commit of a keydown found. */
+typedef enum {
+    COMMIT_FOUND, /* the platform owns the press: a text commit or a non-empty
+                     composition came before any key transition */
+    KEY_FIRST,    /* a key transition came first and owns any text behind it */
+    UNDECIDED     /* neither: the list holds no key or text event */
+} CommitSearch;
+
+/* True for a composition event that carries text. An empty one only clears
+ * marked text, so it must not swallow a real chord.
+ */
+static Bool isNonEmptyEditingEvent(const SDL_Event *event)
+{
+    if (event->type == SDL_TEXTEDITING)
+        return XC_EDITING_EVENT_TEXT(event)[0] != '\0';
+#if !defined(LIBX11_COMPAT_SDL3) && SDL_VERSION_ATLEAST(2, 0, 22)
+    if (event->type == SDL_TEXTEDITING_EXT)
+        return event->editExt.text && event->editExt.text[0] != '\0';
+#endif
+    return False;
+}
+
+/* Search events[0..count) for the first key, text or composition event. A
+ * dead-key chord on a composing Option key queues a composition, not a commit,
+ * and the platform owns that press as well. The drained batch and SDL's live
+ * queue are both read through this one rule.
+ */
+static CommitSearch searchCommitBeforeKey(const SDL_Event *events, int count)
+{
+    for (int i = 0; i < count; i++) {
+        if (events[i].type == SDL_TEXTINPUT ||
+            isNonEmptyEditingEvent(&events[i]))
+            return COMMIT_FOUND;
+        if (events[i].type == SDL_KEYDOWN || events[i].type == SDL_KEYUP)
+            return KEY_FIRST;
+    }
+    return UNDECIDED;
+}
+
+/* Search all of SDL's live queue, not a prefix: any number of unrelated events
+ * (motion, window) may sit between a keydown and its commit.
+ */
+static CommitSearch searchLiveQueueForCommit(void)
+{
+    int count =
+        SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT);
+    if (count <= 0)
+        return UNDECIDED;
+    SDL_Event *queued = calloc((size_t) count, sizeof(SDL_Event));
+    if (!queued)
+        return UNDECIDED;
+    int got = SDL_PeepEvents(queued, count, SDL_PEEKEVENT, SDL_FIRSTEVENT,
+                             SDL_LASTEVENT);
+    CommitSearch found =
+        got > 0 ? searchCommitBeforeKey(queued, got) : UNDECIDED;
+    free(queued);
+    return found;
+}
+
+/* Test hook: -1 detects the platform, 0 forces the Option policy off, 1 on. */
+static int optionPolicyForced = -1;
+
+void libx11CompatForceOptionPolicyForTest(int mode)
+{
+    optionPolicyForced = mode;
+}
+
+/* The Option policy (commit wins, or the Meta opt-in) is a macOS one: Cocoa is
+ * the backend that commits composed text for an Option chord. Other backends
+ * keep delivering the Alt chord as a KeyPress with Mod1Mask.
+ */
+static Bool optionPolicyApplies(void)
+{
+    if (optionPolicyForced >= 0)
+        return optionPolicyForced != 0;
+    const char *driver = SDL_GetCurrentVideoDriver();
+    return driver && !strcmp(driver, "cocoa");
+}
+
+/* True when the platform already queued the text commit of the keydown being
+ * converted. Cocoa queues the SDL_TEXTINPUT inside the same keyDown: that
+ * queued the keydown, so the commit is the next text event in the queue. The
+ * queue is SDL's own and the batch a retrieval path already drained from it.
+ */
+static Bool textCommitIsQueued(const SDL_Event *behind, int behindCount)
+{
+    CommitSearch found = searchCommitBeforeKey(behind, behindCount);
+    if (found != UNDECIDED)
+        return found == COMMIT_FOUND;
+    return searchLiveQueueForCommit() == COMMIT_FOUND;
+}
 #ifdef __EMSCRIPTEN__
 static Bool wasmKeydownPending;
 static Uint32 wasmKeydownWindow;
@@ -2820,6 +2999,7 @@ static void clearAsciiDedupRings(void)
 {
     clearPendingAsciiRing();
     clearCommittedAsciiRing();
+    altChordTextPending = False;
 #ifdef __EMSCRIPTEN__
     /* A composition transition (SDL_TEXTEDITING) or an injected commit resets
      * the ascii dedup rings; retire the wasm text-input token with them.
@@ -3099,10 +3279,18 @@ void libx11CompatInjectMouse(int kind, int x, int y, int button)
 #endif
 
 static Bool shouldSuppressIMTextKeydown(Display *display,
-                                        const SDL_Event *event)
+                                        const SDL_Event *event,
+                                        const SDL_Event *behind,
+                                        int behindCount)
 {
     SDL_Keycode keycode = XC_EVENT_KEYSYM(event);
     SDL_Keymod modifiers = XC_EVENT_KEYMOD(event);
+
+    /* Every key transition ends the previous chord's window for a commit, also
+     * the Return that finalizes a composition: the commit it produces is the
+     * next SDL_TEXTINPUT and must not be taken for the chord's duplicate.
+     */
+    altChordTextPending = False;
     if (inputMethodHasActivePreedit() &&
         (keycode == SDLK_RETURN || keycode == SDLK_KP_ENTER))
         return True;
@@ -3158,6 +3346,22 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
     case SDLK_KP_DECIMAL:
         textKey = True;
         break;
+    }
+    /* Alt without Ctrl or Cmd on a text key that the platform also commits as
+     * text. An Option key set as Meta keeps the chord: the KeyPress carries
+     * Mod1Mask and the commit for the same press is the duplicate. Any other
+     * Option key composes: when its commit is already queued the commit is the
+     * one event the client gets, with no Mod1Mask, so layouts that type
+     * ordinary characters on the Option layer stay reachable. With no commit
+     * queued the chord is delivered as before.
+     */
+    if (optionPolicyApplies() && textKey && (modifiers & KMOD_ALT) &&
+        !(modifiers & (KMOD_CTRL | KMOD_GUI)) &&
+        inputMethodHasActiveTextInput()) {
+        if (optionKeyActsAsMeta(modifiers))
+            altChordTextPending = True;
+        else if (textCommitIsQueued(behind, behindCount))
+            return True;
     }
 #ifdef __EMSCRIPTEN__
     Bool wasmComposing =
@@ -3613,6 +3817,10 @@ static Bool convertTextInputEvent(Display *display,
             shouldSuppressDuplicateWasmTextInput(incomingText[0]))
             return False;
 #endif
+        if (altChordTextPending) {
+            altChordTextPending = False;
+            return False;
+        }
         if (!incomingText[1] && popMatchingPendingAsciiChar(incomingText[0]))
             return False;
         clearPendingAsciiRing();
@@ -4258,6 +4466,20 @@ int convertEvent(Display *display,
                  XEvent *xEvent,
                  Bool freeInternalEvents)
 {
+    return convertEventBehind(display, sdlEvent, xEvent, freeInternalEvents,
+                              NULL, 0);
+}
+
+/* convertEvent for an event whose followers are already out of SDL's queue:
+ * behind[0..behindCount) are the drained events that come after sdlEvent.
+ */
+int convertEventBehind(Display *display,
+                       SDL_Event *sdlEvent,
+                       XEvent *xEvent,
+                       Bool freeInternalEvents,
+                       const SDL_Event *behind,
+                       int behindCount)
+{
     Bool sendEvent = False;
     Window eventWindow = None;
     int type = -1;
@@ -4270,7 +4492,7 @@ int convertEvent(Display *display,
         if (shouldSuppressDuplicateWasmKeydown(sdlEvent))
             return -1;
 #endif
-        if (shouldSuppressIMTextKeydown(display, sdlEvent))
+        if (shouldSuppressIMTextKeydown(display, sdlEvent, behind, behindCount))
             return -1;
         type = KeyPress;
         LOG("SDL_KEYDOWN for winId %d\n", sdlEvent->key.windowID);
@@ -4279,6 +4501,7 @@ int convertEvent(Display *display,
 #ifdef __EMSCRIPTEN__
             clearDuplicateWasmKeydown(sdlEvent);
 #endif
+            altChordTextPending = False;
             LOG("SDL_KEYUP for winId %d\n", sdlEvent->key.windowID);
             type = KeyRelease;
         }
@@ -5995,7 +6218,8 @@ static Bool checkTypedEvent(Display *display,
         Bool foundMatch = False;
         for (int i = 0; i < qlen; i++) {
             XEvent convertedEvent;
-            if (convertEvent(display, &tmp[i], &convertedEvent, True) != 0)
+            if (convertDrainedEvent(display, tmp, qlen, i, &convertedEvent) !=
+                0)
                 continue;
             if (!foundMatch && predicate(w, type, mask, &convertedEvent)) {
                 memcpy(event, &convertedEvent, sizeof(XEvent));
@@ -6062,7 +6286,8 @@ static Bool checkIfEvent(Display *display,
         Bool foundMatch = False;
         for (int i = 0; i < qlen; i++) {
             XEvent convertedEvent;
-            if (convertEvent(display, &tmp[i], &convertedEvent, True) != 0)
+            if (convertDrainedEvent(display, tmp, qlen, i, &convertedEvent) !=
+                0)
                 continue;
             if (!foundMatch && predicate(display, &convertedEvent, arg)) {
                 memcpy(event, &convertedEvent, sizeof(XEvent));
