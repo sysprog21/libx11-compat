@@ -11041,6 +11041,60 @@ static int test_im_keys_before_host_text_input(Display *display)
     return 1;
 }
 
+/* Keys the host had already taken in before its text input started carry no
+ * commit, yet the layer sees them after the start, with text input running.
+ * Commits come in the order of their keys, so the commit of a later key means
+ * those earlier keys will never get theirs: it must still be paired with its
+ * own key, however many such keys came first, or the first letter typed after
+ * the start comes out twice.
+ */
+static int test_im_commit_after_keys_without_commit(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None, "im-no-commit: window creation failed");
+    XSelectInput(display, win, KeyPressMask | FocusChangeMask);
+    CHECK(XMapWindow(display, win), "im-no-commit: map failed");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-no-commit: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "im-no-commit: XCreateIC failed");
+    XSetICFocus(ic);
+    CHECK(host_text_input_running(),
+          "im-no-commit: host text input did not start on a shown window");
+
+    static const SDL_Keycode early[] = {SDLK_a, SDLK_b, SDLK_c};
+    XEvent out;
+    for (size_t i = 0; i < ARRAY_LENGTH(early); i++)
+        CHECK(convert_plain_keydown(display, win, early[i], &out) == 0 &&
+                  out.type == KeyPress &&
+                  out.xkey.keycode == (unsigned int) early[i],
+              "im-no-commit: a key without a commit was not delivered");
+
+    CHECK(convert_plain_keydown(display, win, SDLK_d, &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_d,
+          "im-no-commit: the key with a commit was not delivered");
+    SDL_Event commit;
+    set_text_input_event(&commit, "d");
+    CHECK(convertEvent(display, &commit, &out, True) == -1,
+          "im-no-commit: the commit after keys without one was delivered "
+          "a second time");
+
+    CHECK(convert_plain_keydown(display, win, SDLK_e, &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_e,
+          "im-no-commit: the next key was not delivered");
+    set_text_input_event(&commit, "e");
+    CHECK(convertEvent(display, &commit, &out, True) == -1,
+          "im-no-commit: the next key's commit was delivered a second time");
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    return 1;
+}
+
 static int test_input_methods(Display *display)
 {
     XIM im = XOpenIM(display, NULL, NULL, NULL);
@@ -15419,6 +15473,8 @@ int main(void)
     run_test("event_serials_advance", test_event_serials_advance);
     run_test("im_keys_before_host_text_input",
              test_im_keys_before_host_text_input);
+    run_test("im_commit_after_keys_without_commit",
+             test_im_commit_after_keys_without_commit);
     run_test("input_methods", test_input_methods);
     run_test("defaults", test_defaults);
     run_test("shape_mask", test_shape_mask);

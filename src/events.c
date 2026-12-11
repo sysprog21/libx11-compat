@@ -2819,7 +2819,11 @@ static long motionMaskForButtonState(unsigned int buttonState)
     return mask;
 }
 
-static char pendingAsciiRing[4];
+/* Printable keydowns delivered raw whose commit is still to come. One slot
+ * stays empty to tell a full ring from an empty one.
+ */
+#define PENDING_ASCII_SLOTS 4
+static char pendingAsciiRing[PENDING_ASCII_SLOTS];
 static unsigned pendingAsciiHead, pendingAsciiTail;
 static char committedAscii;
 
@@ -3011,22 +3015,33 @@ static void clearAsciiDedupRings(void)
 #endif
 }
 
+/* A key the host took in before its text input started gets no commit, so
+ * its slot is never matched. When the ring is full, the oldest slot is the one
+ * least likely to still be waiting: drop it, so the newest key is the one kept.
+ */
 static void pushPendingAsciiChar(char c)
 {
-    unsigned next = (pendingAsciiTail + 1) % 4;
-    if (next != pendingAsciiHead) {
-        pendingAsciiRing[pendingAsciiTail] = c;
-        pendingAsciiTail = next;
-    }
+    unsigned next = (pendingAsciiTail + 1) % PENDING_ASCII_SLOTS;
+    if (next == pendingAsciiHead)
+        pendingAsciiHead = (pendingAsciiHead + 1) % PENDING_ASCII_SLOTS;
+    pendingAsciiRing[pendingAsciiTail] = c;
+    pendingAsciiTail = next;
 }
 
+/* Commits come in the order of their keys, so a commit that matches a later
+ * slot means the keys ahead of it will never get theirs: pair the commit with
+ * its own key and drop those.
+ */
 static Bool popMatchingPendingAsciiChar(char c)
 {
-    if (pendingAsciiHead == pendingAsciiTail || !c)
+    if (!c)
         return False;
-    if (pendingAsciiRing[pendingAsciiHead] != c)
+    unsigned slot = pendingAsciiHead;
+    while (slot != pendingAsciiTail && pendingAsciiRing[slot] != c)
+        slot = (slot + 1) % PENDING_ASCII_SLOTS;
+    if (slot == pendingAsciiTail)
         return False;
-    pendingAsciiHead = (pendingAsciiHead + 1) % 4;
+    pendingAsciiHead = (slot + 1) % PENDING_ASCII_SLOTS;
     return True;
 }
 
