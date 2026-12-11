@@ -2911,17 +2911,36 @@ static Bool isNonEmptyEditingEvent(const SDL_Event *event)
     return False;
 }
 
+/* Room for the text of a commit read ahead of its key. SDL2 events carry at
+ * most 31 bytes; a longer SDL3 commit is cut, which is enough to tell it from
+ * the single character of the key.
+ */
+#define COMMIT_TEXT_SIZE 32
+
 /* Search events[0..count) for the first key, text or composition event. A
  * dead-key chord on a composing Option key queues a composition, not a commit,
  * and the platform owns that press as well. The drained batch and SDL's live
  * queue are both read through this one rule.
+ *
+ * When text is not NULL it receives the commit found, or an empty string for a
+ * composition, which has no text to hand over yet.
  */
-static CommitSearch searchCommitBeforeKey(const SDL_Event *events, int count)
+static CommitSearch searchCommitBeforeKey(const SDL_Event *events,
+                                          int count,
+                                          char *text,
+                                          size_t textSize)
 {
     for (int i = 0; i < count; i++) {
-        if (events[i].type == SDL_TEXTINPUT ||
-            isNonEmptyEditingEvent(&events[i]))
+        if (events[i].type == SDL_TEXTINPUT) {
+            if (text)
+                snprintf(text, textSize, "%s", XC_TEXT_EVENT_TEXT(&events[i]));
             return COMMIT_FOUND;
+        }
+        if (isNonEmptyEditingEvent(&events[i])) {
+            if (text)
+                text[0] = '\0';
+            return COMMIT_FOUND;
+        }
         if (events[i].type == SDL_KEYDOWN || events[i].type == SDL_KEYUP)
             return KEY_FIRST;
     }
@@ -2929,9 +2948,10 @@ static CommitSearch searchCommitBeforeKey(const SDL_Event *events, int count)
 }
 
 /* Search all of SDL's live queue, not a prefix: any number of unrelated events
- * (motion, window) may sit between a keydown and its commit.
+ * (motion, window) may sit between a keydown and its commit. text and textSize
+ * are those of searchCommitBeforeKey.
  */
-static CommitSearch searchLiveQueueForCommit(void)
+static CommitSearch searchLiveQueueForCommit(char *text, size_t textSize)
 {
     int count =
         SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT);
@@ -2943,7 +2963,8 @@ static CommitSearch searchLiveQueueForCommit(void)
     int got = SDL_PeepEvents(queued, count, SDL_PEEKEVENT, SDL_FIRSTEVENT,
                              SDL_LASTEVENT);
     CommitSearch found =
-        got > 0 ? searchCommitBeforeKey(queued, got) : UNDECIDED;
+        got > 0 ? searchCommitBeforeKey(queued, got, text, textSize)
+                : UNDECIDED;
     free(queued);
     return found;
 }
@@ -2968,17 +2989,51 @@ static Bool optionPolicyApplies(void)
     return driver && !strcmp(driver, "cocoa");
 }
 
-/* True when the platform already queued the text commit of the keydown being
- * converted. Cocoa queues the SDL_TEXTINPUT inside the same keyDown: that
+/* Look for the commit of the keydown being converted, with its text when text
+ * is not NULL. Cocoa queues the SDL_TEXTINPUT inside the same keyDown: that
  * queued the keydown, so the commit is the next text event in the queue. The
  * queue is SDL's own and the batch a retrieval path already drained from it.
  */
+static CommitSearch findQueuedCommit(const SDL_Event *behind,
+                                     int behindCount,
+                                     char *text,
+                                     size_t textSize)
+{
+    CommitSearch found =
+        searchCommitBeforeKey(behind, behindCount, text, textSize);
+    if (found != UNDECIDED)
+        return found;
+    return searchLiveQueueForCommit(text, textSize);
+}
+
+/* True when the platform already queued the text commit of the keydown being
+ * converted.
+ */
 static Bool textCommitIsQueued(const SDL_Event *behind, int behindCount)
 {
-    CommitSearch found = searchCommitBeforeKey(behind, behindCount);
-    if (found != UNDECIDED)
-        return found == COMMIT_FOUND;
-    return searchLiveQueueForCommit() == COMMIT_FOUND;
+    return findQueuedCommit(behind, behindCount, NULL, 0) == COMMIT_FOUND;
+}
+
+/* True when the commit queued for the printable key being converted is not
+ * that key's own character. On a non-Latin layout SDL3 reports the Latin
+ * letter on the key's cap as the keycode (a Ctrl shortcut keeps its letter)
+ * but commits the layout's text, so the key reaches here as a Latin ascii
+ * while the user typed a Russian letter. The press is the commit: deliver it
+ * alone, or the client gets the Latin letter and the Russian one for every key
+ * typed. A commit equal to the key's character is its duplicate, which the
+ * pending ring pairs after the key is delivered raw.
+ */
+static Bool queuedCommitReplacesKey(const SDL_Event *behind,
+                                    int behindCount,
+                                    char ascii)
+{
+    char text[COMMIT_TEXT_SIZE];
+    if (findQueuedCommit(behind, behindCount, text, sizeof(text)) !=
+        COMMIT_FOUND)
+        return False;
+    if (!text[0])
+        return False;
+    return text[0] != ascii || text[1] != '\0';
 }
 #ifdef __EMSCRIPTEN__
 static Bool wasmKeydownPending;
@@ -3400,6 +3455,8 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
     if (keycode < XK_space || keycode > XK_asciitilde)
         return True;
     char ascii = asciiTextForKeydown(display, event);
+    if (ascii && queuedCommitReplacesKey(behind, behindCount, ascii))
+        return True;
     if (ascii)
         pushPendingAsciiChar(ascii);
     return ascii == '\0';

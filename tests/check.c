@@ -10957,11 +10957,15 @@ static int test_event_serials_advance(Display *display)
     return 1;
 }
 
-/* Feed one printable keydown for @window through the converter. */
-static int convert_plain_keydown(Display *display,
-                                 Window window,
-                                 SDL_Keycode keycode,
-                                 XEvent *out)
+/* Feed one printable keydown for @window through the converter, with the
+ * events already drained behind it (none when behindCount is 0).
+ */
+static int convert_plain_keydown_behind(Display *display,
+                                        Window window,
+                                        SDL_Keycode keycode,
+                                        const SDL_Event *behind,
+                                        int behindCount,
+                                        XEvent *out)
 {
     SDL_Event keyEvent;
     SDL_zero(keyEvent);
@@ -10970,7 +10974,17 @@ static int convert_plain_keydown(Display *display,
         SDL_GetWindowID(GET_WINDOW_STRUCT(window)->sdlWindow);
     XC_EVENT_SET_KEYSYM(&keyEvent, keycode);
     XC_EVENT_SET_KEYMOD(&keyEvent, 0);
-    return convertEvent(display, &keyEvent, out, True);
+    return convertEventBehind(display, &keyEvent, out, True, behind,
+                              behindCount);
+}
+
+/* Feed one printable keydown for @window through the converter. */
+static int convert_plain_keydown(Display *display,
+                                 Window window,
+                                 SDL_Keycode keycode,
+                                 XEvent *out)
+{
+    return convert_plain_keydown_behind(display, window, keycode, NULL, 0, out);
 }
 
 /* Whether the host would send a commit for a printable key now: SDL2 runs
@@ -11088,6 +11102,71 @@ static int test_im_commit_after_keys_without_commit(Display *display)
     set_text_input_event(&commit, "e");
     CHECK(convertEvent(display, &commit, &out, True) == -1,
           "im-no-commit: the next key's commit was delivered a second time");
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    return 1;
+}
+
+/* On a non-Latin layout SDL3 reports the Latin letter on the key's cap as the
+ * keycode (its keycode options default to Latin letters, so shortcuts keep
+ * working) while the host commits the layout's own text. The key is one press:
+ * the client must get the commit alone. Delivering the Latin KeyPress too typed
+ * every Russian letter after a Latin one ("gпhр"). A key whose commit is its
+ * own character still reaches the client as the raw KeyPress, once.
+ */
+static int test_im_non_latin_key_once(Display *display)
+{
+    static const char cyrillicEr[] = "\xd1\x80"; /* U+0440, on the h key */
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None, "im-non-latin: window creation failed");
+    XSelectInput(display, win, KeyPressMask | FocusChangeMask);
+    CHECK(XMapWindow(display, win), "im-non-latin: map failed");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-non-latin: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "im-non-latin: XCreateIC failed");
+    XSetICFocus(ic);
+    CHECK(host_text_input_running(),
+          "im-non-latin: host text input did not start on a shown window");
+
+    /* The commit already drained behind the keydown. */
+    SDL_Event commit;
+    XEvent out;
+    set_text_input_event(&commit, cyrillicEr);
+    CHECK(convert_plain_keydown_behind(display, win, SDLK_h, &commit, 1,
+                                       &out) == -1,
+          "im-non-latin: the Latin KeyPress was delivered besides the commit");
+    CHECK(convertEvent(display, &commit, &out, True) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == 0,
+          "im-non-latin: the layout's commit was not delivered");
+
+    /* The commit still in SDL's live queue. */
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+    set_text_input_event(&commit, cyrillicEr);
+    SDL_PushEvent(&commit);
+    CHECK(convert_plain_keydown(display, win, SDLK_h, &out) == -1,
+          "im-non-latin: a queued commit did not replace the Latin KeyPress");
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+    set_text_input_event(&commit, cyrillicEr);
+    CHECK(convertEvent(display, &commit, &out, True) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == 0,
+          "im-non-latin: the queued layout commit was not delivered");
+
+    /* A Latin layout: the commit is the key's own character, so the raw
+     * KeyPress stays the one event and the commit is its duplicate.
+     */
+    set_text_input_event(&commit, "k");
+    CHECK(convert_plain_keydown_behind(display, win, SDLK_k, &commit, 1,
+                                       &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_k,
+          "im-non-latin: a Latin key with its own commit was not delivered");
+    CHECK(convertEvent(display, &commit, &out, True) == -1,
+          "im-non-latin: a Latin key's commit was delivered a second time");
 
     XDestroyIC(ic);
     XCloseIM(im);
@@ -15475,6 +15554,7 @@ int main(void)
              test_im_keys_before_host_text_input);
     run_test("im_commit_after_keys_without_commit",
              test_im_commit_after_keys_without_commit);
+    run_test("im_non_latin_key_once", test_im_non_latin_key_once);
     run_test("input_methods", test_input_methods);
     run_test("defaults", test_defaults);
     run_test("shape_mask", test_shape_mask);
