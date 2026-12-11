@@ -282,6 +282,7 @@ SDL_WRAP(SDL_Surface *, SDL_GetWindowSurface, (SDL_Window * window), (window))
 SDL_WRAP(const char *, SDL_GetWindowTitle, (SDL_Window * window), (window))
 SDL_WRAP(SDL_bool, SDL_HasClipboardText, (void), ())
 SDL_WRAP(int, SDL_Init, (Uint32 flags), (flags))
+SDL_WRAP(SDL_bool, SDL_IsTextInputActive, (void), ())
 SDL_WRAP(SDL_bool,
          SDL_IntersectRect,
          (const SDL_Rect *A, const SDL_Rect *B, SDL_Rect *result),

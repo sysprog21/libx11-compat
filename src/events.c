@@ -3379,7 +3379,7 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
             return True;
     }
 
-    if (!inputMethodHasActiveTextInput() ||
+    if (!inputMethodHostSendsCommits() ||
         (modifiers & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) || !textKey)
         return False;
     if (keycode < XK_space || keycode > XK_asciitilde)

@@ -10957,6 +10957,90 @@ static int test_event_serials_advance(Display *display)
     return 1;
 }
 
+/* Feed one printable keydown for @window through the converter. */
+static int convert_plain_keydown(Display *display,
+                                 Window window,
+                                 SDL_Keycode keycode,
+                                 XEvent *out)
+{
+    SDL_Event keyEvent;
+    SDL_zero(keyEvent);
+    keyEvent.type = SDL_KEYDOWN;
+    keyEvent.key.windowID =
+        SDL_GetWindowID(GET_WINDOW_STRUCT(window)->sdlWindow);
+    XC_EVENT_SET_KEYSYM(&keyEvent, keycode);
+    XC_EVENT_SET_KEYMOD(&keyEvent, 0);
+    return convertEvent(display, &keyEvent, out, True);
+}
+
+/* Whether the host would send a commit for a printable key now: SDL2 runs
+ * text input for the whole application, SDL3 only on the focused window.
+ */
+static Bool host_text_input_running(void)
+{
+#ifdef LIBX11_COMPAT_SDL3
+    SDL_Window *focused = SDL_GetKeyboardFocus();
+    return focused && SDL_TextInputActive(focused);
+#else
+    return SDL_IsTextInputActive();
+#endif
+}
+
+/* A client that makes its input context at start-up, before its window is
+ * shown, has the context focused while no window holds the host's keyboard
+ * focus, so the host cannot start text input yet and sends no commit for the
+ * keys typed then. Those keys must not wait for a commit that never comes:
+ * once the window is shown and the client focuses the context again (on its
+ * FocusIn), the next key's commit was paired with the stale wait and typed a
+ * second time, so the first letter after switching to the window came out
+ * doubled.
+ */
+static int test_im_keys_before_host_text_input(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None, "im-before-host: window creation failed");
+    XSelectInput(display, win, KeyPressMask | FocusChangeMask);
+    CHECK(SDL_GetKeyboardFocus() == NULL,
+          "im-before-host: a window already holds the host keyboard focus");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-before-host: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "im-before-host: XCreateIC failed");
+
+    XEvent out;
+    CHECK(convert_plain_keydown(display, win, SDLK_a, &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_a,
+          "im-before-host: a key typed before text input was not delivered");
+
+    /* A host whose text input already runs (SDL2's is application-wide)
+     * sends this key's commit; SDL3 with no focused window sends none.
+     */
+    SDL_Event commit;
+    if (host_text_input_running()) {
+        set_text_input_event(&commit, "a");
+        CHECK(convertEvent(display, &commit, &out, True) == -1,
+              "im-before-host: a running host's commit was delivered twice");
+    }
+
+    CHECK(XMapWindow(display, win), "im-before-host: map failed");
+    XSetICFocus(ic);
+    CHECK(convert_plain_keydown(display, win, SDLK_b, &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_b,
+          "im-before-host: the first key with text input was not delivered");
+    set_text_input_event(&commit, "b");
+    CHECK(convertEvent(display, &commit, &out, True) == -1,
+          "im-before-host: the first key's commit was delivered a second "
+          "time");
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    return 1;
+}
+
 static int test_input_methods(Display *display)
 {
     XIM im = XOpenIM(display, NULL, NULL, NULL);
@@ -15333,6 +15417,8 @@ int main(void)
     run_test("preedit_preserves_client_content",
              test_preedit_preserves_client_content);
     run_test("event_serials_advance", test_event_serials_advance);
+    run_test("im_keys_before_host_text_input",
+             test_im_keys_before_host_text_input);
     run_test("input_methods", test_input_methods);
     run_test("defaults", test_defaults);
     run_test("shape_mask", test_shape_mask);
