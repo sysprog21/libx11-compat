@@ -227,6 +227,16 @@ Bool inputMethodHasActiveTextInput(void)
     return focusedInputConnection && focusedTextInputActive;
 }
 
+/* True when the host will follow a printable keydown with its commit. An IC
+ * focused before any window holds the host's keyboard focus (a client that
+ * makes its context at start-up) has text input wanted but not running: the
+ * host sends no commit, so a keydown typed then must not wait for one.
+ */
+Bool inputMethodHostSendsCommits(void)
+{
+    return inputMethodHasActiveTextInput() && SDL_IsTextInputActive();
+}
+
 Bool inputMethodHasActivePreedit(void)
 {
     return focusedInputConnection &&

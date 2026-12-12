@@ -655,6 +655,15 @@ static inline void xc_StartTextInput(void)
         SDL_StartTextInput(w);
 }
 
+/* With no focused window the start above is skipped, so ask the focused
+ * window itself whether text input is running.
+ */
+static inline bool xc_IsTextInputActive(void)
+{
+    SDL_Window *w = SDL_GetKeyboardFocus();
+    return w && SDL_TextInputActive(w);
+}
+
 static inline void xc_SetTextInputRect(const SDL_Rect *rect)
 {
     SDL_Window *w = SDL_GetKeyboardFocus();
@@ -745,6 +754,8 @@ static inline int xc_GetDesktopDisplayMode(int displayIndex,
 #define SDL_PollEvent xc_PollEvent
 #define SDL_StopTextInput() xc_StopTextInput()
 #define SDL_StartTextInput() xc_StartTextInput()
+#undef SDL_IsTextInputActive
+#define SDL_IsTextInputActive() xc_IsTextInputActive()
 #define SDL_SetTextInputRect(rect) xc_SetTextInputRect(rect)
 #define SDL_SetWindowModalFor xc_SetWindowModalFor
 #define SDL_GetCurrentDisplayMode xc_GetCurrentDisplayMode

@@ -254,10 +254,12 @@ static Uint16 fakeHeldMods = 0;
  * printable keys so synthetic typing reaches widgets the same way real typing
  * does.
  *
- * Only when an IC owns focus: that is the only case where the keydown is
- * suppressed, so it is the only case that needs the commit. With no focused IC
- * the raw keydown is delivered and looked up directly, so a text event would
- * just be dropped. Deliver to winId, the same target the keydown used.
+ * Only when the host would send a commit (an IC owns focus and the host's text
+ * input is running): that is the only case where the keydown is suppressed or
+ * waits for its commit, so it is the only case that needs one. Otherwise the
+ * raw keydown is delivered and looked up directly, and a faked commit would
+ * type the character twice. Deliver to winId, the same target the keydown
+ * used.
  *
  * keycode is this layer's X keycode (the SDL keysym low byte), so it doubles as
  * the character for the printable ranges. SDL2 copies the text into the event
@@ -269,7 +271,7 @@ static void pushFakeTextForKey(Display *display,
                                Uint32 winId,
                                unsigned int keycode)
 {
-    if (!inputMethodHasActiveTextInput())
+    if (!inputMethodHostSendsCommits())
         return;
     if (fakeHeldMods & (KMOD_CTRL | KMOD_ALT | KMOD_GUI))
         return;

@@ -12552,6 +12552,223 @@ static int test_event_serials_advance(Display *display)
     return 1;
 }
 
+/* Feed one printable keydown for @window through the converter, with the
+ * events already drained behind it (none when behindCount is 0).
+ */
+static int convert_plain_keydown_behind(Display *display,
+                                        Window window,
+                                        SDL_Keycode keycode,
+                                        const SDL_Event *behind,
+                                        int behindCount,
+                                        XEvent *out)
+{
+    SDL_Event keyEvent;
+    SDL_zero(keyEvent);
+    keyEvent.type = SDL_KEYDOWN;
+    keyEvent.key.windowID =
+        SDL_GetWindowID(GET_WINDOW_STRUCT(window)->sdlWindow);
+    XC_EVENT_SET_KEYSYM(&keyEvent, keycode);
+    XC_EVENT_SET_KEYMOD(&keyEvent, 0);
+    return convertEventBehind(display, &keyEvent, out, True, behind,
+                              behindCount);
+}
+
+/* Feed one printable keydown for @window through the converter. */
+static int convert_plain_keydown(Display *display,
+                                 Window window,
+                                 SDL_Keycode keycode,
+                                 XEvent *out)
+{
+    return convert_plain_keydown_behind(display, window, keycode, NULL, 0, out);
+}
+
+/* Whether the host would send a commit for a printable key now: SDL2 runs
+ * text input for the whole application, SDL3 only on the focused window.
+ */
+static Bool host_text_input_running(void)
+{
+#ifdef LIBX11_COMPAT_SDL3
+    SDL_Window *focused = SDL_GetKeyboardFocus();
+    return focused && SDL_TextInputActive(focused);
+#else
+    return SDL_IsTextInputActive();
+#endif
+}
+
+/* A client that makes its input context at start-up, before its window is
+ * shown, has the context focused while no window holds the host's keyboard
+ * focus, so the host cannot start text input yet and sends no commit for the
+ * keys typed then. Those keys must not wait for a commit that never comes:
+ * once the window is shown and the client focuses the context again (on its
+ * FocusIn), the next key's commit was paired with the stale wait and typed a
+ * second time, so the first letter after switching to the window came out
+ * doubled.
+ */
+static int test_im_keys_before_host_text_input(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None, "im-before-host: window creation failed");
+    XSelectInput(display, win, KeyPressMask | FocusChangeMask);
+    CHECK(SDL_GetKeyboardFocus() == NULL,
+          "im-before-host: a window already holds the host keyboard focus");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-before-host: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "im-before-host: XCreateIC failed");
+
+    XEvent out;
+    CHECK(convert_plain_keydown(display, win, SDLK_a, &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_a,
+          "im-before-host: a key typed before text input was not delivered");
+
+    /* A host whose text input already runs (SDL2's is application-wide)
+     * sends this key's commit; SDL3 with no focused window sends none.
+     */
+    SDL_Event commit;
+    if (host_text_input_running()) {
+        set_text_input_event(&commit, "a");
+        CHECK(convertEvent(display, &commit, &out, True) == -1,
+              "im-before-host: a running host's commit was delivered twice");
+    }
+
+    CHECK(XMapWindow(display, win), "im-before-host: map failed");
+    XSetICFocus(ic);
+    CHECK(convert_plain_keydown(display, win, SDLK_b, &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_b,
+          "im-before-host: the first key with text input was not delivered");
+    set_text_input_event(&commit, "b");
+    CHECK(convertEvent(display, &commit, &out, True) == -1,
+          "im-before-host: the first key's commit was delivered a second "
+          "time");
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    return 1;
+}
+
+/* Keys the host had already taken in before its text input started carry no
+ * commit, yet the layer sees them after the start, with text input running.
+ * Commits come in the order of their keys, so the commit of a later key means
+ * those earlier keys will never get theirs: it must still be paired with its
+ * own key, however many such keys came first, or the first letter typed after
+ * the start comes out twice.
+ */
+static int test_im_commit_after_keys_without_commit(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None, "im-no-commit: window creation failed");
+    XSelectInput(display, win, KeyPressMask | FocusChangeMask);
+    CHECK(XMapWindow(display, win), "im-no-commit: map failed");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-no-commit: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "im-no-commit: XCreateIC failed");
+    XSetICFocus(ic);
+    CHECK(host_text_input_running(),
+          "im-no-commit: host text input did not start on a shown window");
+
+    static const SDL_Keycode early[] = {SDLK_a, SDLK_b, SDLK_c};
+    XEvent out;
+    for (size_t i = 0; i < ARRAY_LENGTH(early); i++)
+        CHECK(convert_plain_keydown(display, win, early[i], &out) == 0 &&
+                  out.type == KeyPress &&
+                  out.xkey.keycode == (unsigned int) early[i],
+              "im-no-commit: a key without a commit was not delivered");
+
+    CHECK(convert_plain_keydown(display, win, SDLK_d, &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_d,
+          "im-no-commit: the key with a commit was not delivered");
+    SDL_Event commit;
+    set_text_input_event(&commit, "d");
+    CHECK(convertEvent(display, &commit, &out, True) == -1,
+          "im-no-commit: the commit after keys without one was delivered "
+          "a second time");
+
+    CHECK(convert_plain_keydown(display, win, SDLK_e, &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_e,
+          "im-no-commit: the next key was not delivered");
+    set_text_input_event(&commit, "e");
+    CHECK(convertEvent(display, &commit, &out, True) == -1,
+          "im-no-commit: the next key's commit was delivered a second time");
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    return 1;
+}
+
+/* On a non-Latin layout SDL3 reports the Latin letter on the key's cap as the
+ * keycode (its keycode options default to Latin letters, so shortcuts keep
+ * working) while the host commits the layout's own text. The key is one press:
+ * the client must get the commit alone. Delivering the Latin KeyPress too typed
+ * every Russian letter after a Latin one ("gпhр"). A key whose commit is its
+ * own character still reaches the client as the raw KeyPress, once.
+ */
+static int test_im_non_latin_key_once(Display *display)
+{
+    static const char cyrillicEr[] = "\xd1\x80"; /* U+0440, on the h key */
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None, "im-non-latin: window creation failed");
+    XSelectInput(display, win, KeyPressMask | FocusChangeMask);
+    CHECK(XMapWindow(display, win), "im-non-latin: map failed");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-non-latin: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "im-non-latin: XCreateIC failed");
+    XSetICFocus(ic);
+    CHECK(host_text_input_running(),
+          "im-non-latin: host text input did not start on a shown window");
+
+    /* The commit already drained behind the keydown. */
+    SDL_Event commit;
+    XEvent out;
+    set_text_input_event(&commit, cyrillicEr);
+    CHECK(convert_plain_keydown_behind(display, win, SDLK_h, &commit, 1,
+                                       &out) == -1,
+          "im-non-latin: the Latin KeyPress was delivered besides the commit");
+    CHECK(convertEvent(display, &commit, &out, True) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == 0,
+          "im-non-latin: the layout's commit was not delivered");
+
+    /* The commit still in SDL's live queue. */
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+    set_text_input_event(&commit, cyrillicEr);
+    SDL_PushEvent(&commit);
+    CHECK(convert_plain_keydown(display, win, SDLK_h, &out) == -1,
+          "im-non-latin: a queued commit did not replace the Latin KeyPress");
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+    set_text_input_event(&commit, cyrillicEr);
+    CHECK(convertEvent(display, &commit, &out, True) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == 0,
+          "im-non-latin: the queued layout commit was not delivered");
+
+    /* A Latin layout: the commit is the key's own character, so the raw
+     * KeyPress stays the one event and the commit is its duplicate.
+     */
+    set_text_input_event(&commit, "k");
+    CHECK(convert_plain_keydown_behind(display, win, SDLK_k, &commit, 1,
+                                       &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_k,
+          "im-non-latin: a Latin key with its own commit was not delivered");
+    CHECK(convertEvent(display, &commit, &out, True) == -1,
+          "im-non-latin: a Latin key's commit was delivered a second time");
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    return 1;
+}
+
 static int test_input_methods(Display *display)
 {
     XIM im = XOpenIM(display, NULL, NULL, NULL);
@@ -16957,6 +17174,11 @@ int main(void)
     run_test("preedit_preserves_client_content",
              test_preedit_preserves_client_content);
     run_test("event_serials_advance", test_event_serials_advance);
+    run_test("im_keys_before_host_text_input",
+             test_im_keys_before_host_text_input);
+    run_test("im_commit_after_keys_without_commit",
+             test_im_commit_after_keys_without_commit);
+    run_test("im_non_latin_key_once", test_im_non_latin_key_once);
     run_test("input_methods", test_input_methods);
     run_test("defaults", test_defaults);
     run_test("shape_mask", test_shape_mask);

@@ -91,6 +91,7 @@ unsigned long inputMethodSetCurrentText(char *text);
 void inputMethodReset(void);
 Bool inputMethodHasFocusedIC(void);
 Bool inputMethodHasActiveTextInput(void);
+Bool inputMethodHostSendsCommits(void);
 Bool inputMethodHasActivePreedit(void);
 void inputMethodNoteTextInputStopped(void);
 void inputMethodUnsetFocus(XIC inputConnection);
