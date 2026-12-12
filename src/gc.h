@@ -18,6 +18,7 @@ typedef struct _GraphicContext {
     int joinStyle;
     int fillRule;
     Pixmap tile;
+    struct PixmapStruct *tilePixmap;
     int tileStipOriginX;
     int tileStipOriginY;
     int subWindowMode;

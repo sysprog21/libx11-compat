@@ -11,6 +11,7 @@
 #include "input-method.h"
 #include "timeline.h"
 #include "window-internal.h"
+#include <stdint.h>
 #include <stdlib.h>
 
 Window keyboardFocus = None;
@@ -272,7 +273,7 @@ KeySym *XGetKeyboardMapping(Display *display,
         handleError(0, display, None, 0, BadValue, 0);
         return NULL;
     }
-    if (first_keycode + count - 1 > display->max_keycode) {
+    if (count > display->max_keycode - first_keycode + 1) {
         LOG("The (first_keycode + keycode_count - 1) expression must be less "
             "than or equal to max_keycode %s: %d\n",
             __func__, first_keycode);
@@ -280,35 +281,30 @@ KeySym *XGetKeyboardMapping(Display *display,
         return NULL;
     }
 
-    KeySym *mapping = calloc((size_t) count, sizeof(KeySym));
+    /* Two levels per keycode: [unshifted, shifted]. Single block so XFree
+     * releases it whole.
+     */
+    enum { KEYSYMS_PER_KEYCODE = 2 };
+    if ((size_t) count > SIZE_MAX / KEYSYMS_PER_KEYCODE / sizeof(KeySym)) {
+        handleError(0, display, None, 0, BadAlloc, 0);
+        return NULL;
+    }
+    KeySym *mapping =
+        calloc((size_t) count * KEYSYMS_PER_KEYCODE, sizeof(KeySym));
     if (!mapping) {
         LOG("Cannot alloc mapping %s\n", __func__);
         return NULL;
     }
 
-    int firstAfterRange = first_keycode + count;
-    for (int kc = SDLK_0; kc <= (int) SDLK_9; kc++) {
-        if (first_keycode <= kc && kc < firstAfterRange)
-            mapping[kc - first_keycode] = XkbKeycodeToKeysym(display, kc, 0, 0);
-    }
-    for (int kc = SDLK_a; kc <= (int) SDLK_z; kc++) {
-        if (first_keycode <= kc && kc < firstAfterRange)
-            mapping[kc - first_keycode] = XkbKeycodeToKeysym(display, kc, 0, 0);
-    }
-
-    /* Iterate in reverse so earlier table entries win for keycodes that map to
-     * multiple keysyms.
-     */
-    for (int i = SDL_KEYCODE_TO_KEYSYM_LENGTH - 1; i >= 0; i--) {
-        KeyCode kc = keycodeForSdlKeycode(SDLKeycodeToKeySym[i].keycode);
-        if (first_keycode <= kc && kc < firstAfterRange &&
-            mapping[kc - first_keycode] == NoSymbol) {
-            mapping[kc - first_keycode] = SDLKeycodeToKeySym[i].keysym;
-        }
+    for (int i = 0; i < count; i++) {
+        KeyCode kc = (KeyCode) (first_keycode + i);
+        for (int level = 0; level < KEYSYMS_PER_KEYCODE; level++)
+            mapping[i * KEYSYMS_PER_KEYCODE + level] =
+                XkbKeycodeToKeysym(display, kc, 0, level);
     }
 
     if (keysyms_per_keycode)
-        *keysyms_per_keycode = 1;
+        *keysyms_per_keycode = KEYSYMS_PER_KEYCODE;
     return mapping;
 }
 
@@ -525,14 +521,11 @@ char *XKeysymToString(KeySym keysym)
     return NULL;
 }
 
-KeySym XkbKeycodeToKeysym(Display *display,
-                          KeyCode keycode,
-                          int group,
-                          int level)
+static KeySym shiftedKeysym(KeySym keysym);
+
+/* Level-0 (unshifted) keysym for a keycode. */
+static KeySym baseKeysymForKeycode(KeyCode keycode)
 {
-    (void) display;
-    (void) group;
-    (void) level;
     if (keycode >= SDLK_0 && keycode <= SDLK_9)
         return XK_0 + (keycode - SDLK_0);
     if (keycode >= SDLK_a && keycode <= SDLK_z)
@@ -569,6 +562,31 @@ KeySym XkbKeycodeToKeysym(Display *display,
     }
     LOG("%s: Got unimplemented keycode %c\n", __func__, keycode);
     return NoSymbol;
+}
+
+/* Level-1 keysym, or NoSymbol when the key has no distinct shifted form. Kept
+ * separate from shiftedKeysym(), which returns its input unchanged so that
+ * XkbLookupKeySym can tell whether Shift was consumed.
+ */
+static KeySym shiftedKeysymOrNone(KeySym base)
+{
+    if (base == NoSymbol)
+        return NoSymbol;
+    KeySym shifted = shiftedKeysym(base);
+    return shifted == base ? NoSymbol : shifted;
+}
+
+KeySym XkbKeycodeToKeysym(Display *display,
+                          KeyCode keycode,
+                          int group,
+                          int level)
+{
+    (void) display;
+    (void) group;
+    if (level < 0 || level > 1)
+        return NoSymbol;
+    KeySym base = baseKeysymForKeycode(keycode);
+    return level == 0 ? base : shiftedKeysymOrNone(base);
 }
 
 KeySym XKeycodeToKeysym(Display *display, KeyCode keycode, int index)

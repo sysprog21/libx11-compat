@@ -31,7 +31,7 @@ jobs:
           # The runner image pre-taps aws/tap; untap it so Homebrew's tap-trust
           # check stays quiet (we only install core formulae below).
           brew untap aws/tap 2>/dev/null || true
-          brew install sdl3 sdl3_ttf pixman pkgconf
+          brew install sdl3 sdl3_ttf pixman freetype pkgconf
 
       # Build and install the full X11 stack, including the Xt/Xmu/Xaw alias set
       # that Motif/Athena apps link. libXt needs <X11/Xpoll.h>, which the shim
@@ -47,6 +47,14 @@ jobs:
         run: |
           ls -l "$RUNNER_TEMP/prefix/lib"
           ls "$RUNNER_TEMP/prefix/include/X11" | head
+
+      - name: Check Xft face metrics
+        env:
+          SDL_VIDEODRIVER: dummy
+          LIBX11_COMPAT_REQUIRE_FREETYPE: "1"
+        run: |
+          make SDL_BACKEND=sdl3 build/tests/test-xft-bounds
+          build/tests/test-xft-bounds
 
       - name: Link a downstream against the installed shim
         run: |

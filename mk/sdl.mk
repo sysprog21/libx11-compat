@@ -100,6 +100,15 @@ endif
 
 endif # WASM vs native
 
+# FreeType headers (native only; the wasm port supplies its own through
+# SDL_PORT_FLAGS). Optional: src/font-metrics.c detects <ft2build.h> with
+# __has_include and loads libfreetype with dlopen, so no link flag is added and
+# a host without FreeType can still use the scalable face metric or SDL_ttf.
+ifneq ($(WASM),1)
+FREETYPE_CPPFLAGS := $(shell $(PKG_CONFIG) --cflags freetype2 2>/dev/null)
+SDL_CPPFLAGS += $(FREETYPE_CPPFLAGS)
+endif
+
 # Shared by every backend: a stamp recording the resolved SDL config so a
 # backend switch forces the affected objects to rebuild.
 SDL_BACKEND_STAMP := $(OUT)/.sdl-backend

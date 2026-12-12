@@ -29,7 +29,7 @@ MESA_DEMOS_NAMES := $(MESA_DEMOS_SIMPLE)
 MESA_DEMOS_BINS := $(addprefix $(MESA_DEMOS_BUILD_DIR)/,$(MESA_DEMOS_NAMES))
 MESA_DEMOS_GIT_Q := $(if $(filter 1,$(V)),,--quiet)
 
-.PHONY: mesa-demos check-mesa-demos
+.PHONY: mesa-demos check-mesa-demos check-mesa-demos-metal
 
 $(MESA_DEMOS_SRC_STAMP): mk/mesa-demos.mk
 	@echo "  GIT     $(MESA_DEMOS_URL)"
@@ -116,7 +116,7 @@ define mesa_demo_link
 endef
 
 MESA_DEMO_DEPS := $(GL4ES_LIB) $(TARGET) $(UPSTREAM_HEADERS_STAMP) $(MESA_DEMOS_EXPORTS) \
-    $(GL_HDR_FILES)
+    $(GL_HDR_FILES) $(MESA_DEMOS_ANGLE)
 
 # Single-file demos: one static pattern rule over MESA_DEMOS_SIMPLE.
 $(addprefix $(MESA_DEMOS_BUILD_DIR)/,$(MESA_DEMOS_SIMPLE)): $(MESA_DEMOS_BUILD_DIR)/%: \
@@ -135,17 +135,45 @@ mesa-demos: $(MESA_DEMOS_BINS)
 ## the coverage for the src/GL translation layer. macOS renders gl4es -> ANGLE ->
 ## Metal (no Mesa); Linux renders gl4es -> system Mesa GLESv2 under a surfaceless
 ## EGL context (glx-snapshot.sh supplies Xvfb).
+# Post-render assertions for one demo (shell variable name in $(1)). Every demo
+# must show non-clear content; sharedtex additionally must show its two-color
+# checkerboard texture in an image-size-relative center region (no fixed pixel
+# box, so HiDPI snapshots are judged the same as 1x).
+define MESA_DEMO_ASSERT
+$(PYTHON) scripts/assert-image-content.py $(OUT)/mesa-demo-$(1).png 0.05; \
+	if [ "$(1)" = sharedtex ]; then \
+	    $(PYTHON) scripts/assert-checkerboard.py $(OUT)/mesa-demo-$(1).png; \
+	fi
+endef
+
 ifeq ($(UNAME_S),Darwin)
 check-mesa-demos:
-	$(Q)if ! test -f $(MESA_DEMOS_ANGLE); then \
+	$(Q)if ! test -f "$(MESA_DEMOS_ANGLE)"; then \
 	    echo "  SKIP    mesa-demos GLX render (needs ANGLE; run make build-angle)"; \
 	    exit 0; \
 	fi; \
+	$(MAKE) --no-print-directory check-mesa-demos-metal
+
+## Required ANGLE/Metal run. The pinned ANGLE build only includes Metal.
+## sharedtex exits cleanly on Escape (keycode 27 in the shim).
+check-mesa-demos-metal:
+	$(Q)set -e; \
+	egl="$(abspath $(OUT)/angle/libEGL.dylib)"; \
+	if ! test -f "$$egl" || ! test -f "$(MESA_DEMOS_ANGLE)"; then \
+	    echo "Error: ANGLE/Metal requires make fetch-angle and make build-angle" >&2; exit 1; \
+	fi; \
+	echo "  EGL     $$egl (required ANGLE/Metal provider)"; \
 	$(MAKE) --no-print-directory mesa-demos; \
-	set -e; for name in $(MESA_DEMOS_NAMES); do \
+	for name in $(MESA_DEMOS_NAMES); do \
 	    echo "  CHECK   mesa-demo $$name"; \
-	    scripts/run-mesa-demo.sh $$name --snapshot $(OUT)/mesa-demo-$$name.png; \
-	    $(PYTHON) scripts/assert-image-content.py $(OUT)/mesa-demo-$$name.png 0.05; \
+	    set --; \
+	    if [ "$$name" = sharedtex ]; then \
+	        set -- GLX_SNAPSHOT_EXIT_KEYCODE=27 \
+	            'GLX_SNAPSHOT_RENDERER_PATTERN=.*ANGLE.*Metal'; \
+	    fi; \
+	    env LIBX11_COMPAT_EGL="$$egl" LIBX11_COMPAT_EGL_STRICT=1 "$$@" \
+	        scripts/run-mesa-demo.sh "$$name" --snapshot "$(OUT)/mesa-demo-$$name.png"; \
+	    $(call MESA_DEMO_ASSERT,$$name); \
 	done
 else
 check-mesa-demos:
@@ -161,12 +189,18 @@ check-mesa-demos:
 	        echo "  CHECK   mesa-demo $$name (linux/mesa)"; \
 	        LIBX11_COMPAT_EGL="$$egl" EGL_PLATFORM=surfaceless \
 	            scripts/run-mesa-demo.sh $$name --snapshot $(OUT)/mesa-demo-$$name.png; \
-	        $(PYTHON) scripts/assert-image-content.py $(OUT)/mesa-demo-$$name.png 0.05; \
+	        $(call MESA_DEMO_ASSERT,$$name); \
 	    done
 endif
+
 else
 mesa-demos:
 	@echo "  SKIP    mesa-demos (needs GLX=1 on Darwin+ANGLE or Linux+Mesa)"
 check-mesa-demos:
 	@echo "  SKIP    mesa-demos GLX render (needs GLX=1 on Darwin+ANGLE or Linux+Mesa)"
+endif
+
+ifneq ($(UNAME_S):$(MESA_DEMOS_GL4ES),Darwin:1)
+check-mesa-demos-metal:
+	@echo "Error: check-mesa-demos-metal requires macOS and GLX=1" >&2; exit 1
 endif

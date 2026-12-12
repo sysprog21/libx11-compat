@@ -18,9 +18,37 @@ Bool initFontStorage(void);
  * path is openable on this host.
  */
 TTF_Font *compatFontOpenFamilyFallback(const char *familyHint, int size);
+/* Pixel size actually used by the fallback font openers. */
+int compatFontFallbackSize(int size);
 TTF_Font *compatFontOpenFamilyFallbackForChar(const char *familyHint,
                                               int size,
                                               Uint32 codepoint);
+
+/* Same as the openers above, but also report the file the face was opened
+ * from through *path (malloc'd, caller frees; NULL when unavailable). Lets a
+ * caller re-open the exact selected face, which SDL_ttf cannot hand back.
+ */
+TTF_Font *compatFontOpenFamilyFallbackPath(const char *familyHint,
+                                           int size,
+                                           char **path);
+TTF_Font *compatFontOpenFamilyFallbackForCharPath(const char *familyHint,
+                                                  int size,
+                                                  Uint32 codepoint,
+                                                  char **path);
+
+/* Face-wide maximum advance in pixels of the face `font` was opened from at
+ * `size`. When `path` names that file and FreeType is usable, the value is
+ * FreeType's own face->size->metrics.max_advance for the same file and pixel
+ * size. Without FreeType, use the rounded nominal advance of a scalable
+ * OpenType face. Other fonts use the widest glyph SDL_ttf can probe.
+ * Returns 0 for a NULL font. Defined in src/font-metrics.c.
+ */
+int compatFontMaxAdvance(TTF_Font *font, const char *path, int size);
+
+/* Saturate a glyph metric into XCharStruct's short fields instead of letting
+ * the cast wrap (a 40000-pixel advance must not become negative).
+ */
+short compatFontClampMetric(long value);
 
 Bool compatFontIsClientUsable(Font fontXid);
 XFontStruct *compatFontQueryRetained(Display *display, Font fontXid);

@@ -22,10 +22,11 @@
 #endif
 #define SDL_SURFACE_DEPTH 32
 
-typedef struct {
+typedef struct PixmapStruct {
     SDL_Texture *texture;
     unsigned int width, height;
     unsigned int depth;
+    _Atomic unsigned int refs;
 
     /* Lazy readback cache. Pixmaps are texture-only, so without this a run of
      * XGetImage calls on an unchanged pixmap issues one SDL_RenderReadPixels (a
@@ -135,11 +136,28 @@ SDL_Surface *getRenderSurfaceRect(SDL_Renderer *renderer,
  */
 SDL_Surface *getPixmapSurfaceRect(Pixmap pixmap, const SDL_Rect *source);
 
+/* Paint rectangles in the GC fill style (tile, stipple or solid). Returns
+ * False when a tiled fill could not be drawn (allocation or readback failure).
+ */
+Bool fillRectsWithStyle(SDL_Renderer *renderer,
+                        GC gc,
+                        Drawable d,
+                        const SDL_Rect *rects,
+                        int count);
+Bool fillRectsWithForeground(SDL_Renderer *renderer,
+                             GC gc,
+                             Drawable d,
+                             const SDL_Rect *rects,
+                             int count,
+                             unsigned long foreground);
+
 void markPixmapReadbackDirty(Drawable drawable);
 /* Optional GLX hook; called before an X operation writes a pixmap. */
 extern void (*glxBeforePixmapWriteHook)(Drawable drawable);
 void freePixmapReadback(PixmapStruct *pixmap);
 void freePixmapStippleStamp(PixmapStruct *pixmap);
+void retainPixmap(PixmapStruct *pixmap);
+void releasePixmap(PixmapStruct *pixmap);
 void invalidateStippleStampsForRenderer(SDL_Renderer *renderer);
 
 /* Test hook: count of SDL_RenderReadPixels issued to refresh pixmap caches. */

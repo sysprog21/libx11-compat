@@ -11,6 +11,8 @@
 set -eu
 
 out=${OUT:-build}
+case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
+export OUT="$out"
 
 # No demo named: list the built ones so the caller can pick.
 if [ $# -eq 0 ]; then
@@ -38,7 +40,7 @@ demo="$out/mesa-demos/$name"
 # The demo statically links the in-tree gl4es loader (src/GL), so desktop GL runs
 # through gl4es -> ANGLE -> Metal with no Mesa. The provider is ANGLE's libEGL,
 # with libGLESv2 on the loader path.
-angle="$PWD/$out/angle"
+angle="$out/angle"
 export LIBX11_COMPAT_EGL="${LIBX11_COMPAT_EGL:-$angle/libEGL.dylib}"
 export GLX_EXTRA_LIBS="$angle"
 

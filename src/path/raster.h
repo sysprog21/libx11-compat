@@ -10,6 +10,7 @@
 #include <X11/Xlib.h>
 
 #include "path.h"
+#include "rasterize.h"
 
 /* Drawable d is the destination of the rasterized path. The raster
  * helpers forward it into setGcClipForIteration so sibling occlusion
@@ -30,5 +31,10 @@ Bool rasterStrokePathOnRenderer(SDL_Renderer *renderer,
                                 Drawable d,
                                 GC gc,
                                 const Path *path);
+Bool rasterThinPolyline(SDL_Renderer *renderer,
+                        Drawable d,
+                        GC gc,
+                        const SDL_Point *points,
+                        int count);
 
 #endif /* PATH_RASTER_H */

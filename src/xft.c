@@ -973,17 +973,21 @@ static FcBool ttfProvidesCharSet(TTF_Font *font, const FcCharSet *charset)
 
 static TTF_Font *openFallbackForCharSet(const char *family,
                                         int size,
-                                        const FcCharSet *charset)
+                                        const FcCharSet *charset,
+                                        char **path)
 {
+    *path = NULL;
     if (!charset || charset->universal || charset->length <= 0)
-        return compatFontOpenFamilyFallback(family, size);
+        return compatFontOpenFamilyFallbackPath(family, size, path);
     for (int i = 0; i < charset->length; i++) {
-        TTF_Font *font = compatFontOpenFamilyFallbackForChar(family, size,
-                                                             charset->chars[i]);
+        TTF_Font *font = compatFontOpenFamilyFallbackForCharPath(
+            family, size, charset->chars[i], path);
         if (ttfProvidesCharSet(font, charset))
             return font;
         if (font)
             TTF_CloseFont(font);
+        free(*path);
+        *path = NULL;
     }
 
     /* No single host font covers the whole requested charset (for example a
@@ -992,13 +996,20 @@ static TTF_Font *openFallbackForCharSet(const char *family,
      * draw time. Mirror that and hand back the best-effort family fallback
      * instead of NULL so XftFontOpenPattern stays non-NULL.
      */
-    return compatFontOpenFamilyFallback(family, size);
+    return compatFontOpenFamilyFallbackPath(family, size, path);
 }
 
-static TTF_Font *openFontFromPattern(FcPattern *pattern)
+/* *path receives the malloc'd file the returned face was opened from (NULL if
+ * unknown); *size the pixel size it was opened at.
+ */
+static TTF_Font *openFontFromPattern(FcPattern *pattern,
+                                     char **path,
+                                     int *sizeOut)
 {
     int size = patternSize(pattern);
     const FcCharSet *requestedCharset = patternCharSet(pattern);
+    *path = NULL;
+    *sizeOut = size;
 
     /* FC_FILE wins because the caller named an exact file. Anything else routes
      * through the shared font-family fallback chain in src/font.c so xft and
@@ -1008,13 +1019,20 @@ static TTF_Font *openFontFromPattern(FcPattern *pattern)
     const char *file = patternFile(pattern);
     if (file) {
         TTF_Font *font = TTF_OpenFont(file, size);
-        if (font && ttfProvidesCharSet(font, requestedCharset))
+        if (font && ttfProvidesCharSet(font, requestedCharset)) {
+            *path = xftStrdup(file);
+            if (!*path) {
+                TTF_CloseFont(font);
+                return NULL;
+            }
             return font;
+        }
         if (font)
             TTF_CloseFont(font);
     }
-    return openFallbackForCharSet(patternFamily(pattern), size,
-                                  requestedCharset);
+    *sizeOut = compatFontFallbackSize(size);
+    return openFallbackForCharSet(patternFamily(pattern), *sizeOut,
+                                  requestedCharset, path);
 }
 
 static FcCharSet *charSetForTtf(TTF_Font *ttf, const FcCharSet *requested)
@@ -1127,21 +1145,28 @@ XftFont *XftFontOpenPattern(Display *dpy, FcPattern *pattern)
     (void) dpy;
     if (!XftInit(NULL) || !pattern)
         return NULL;
-    TTF_Font *ttf = openFontFromPattern(pattern);
-    if (!ttf)
+    char *facePath = NULL;
+    int faceSize = 0;
+    TTF_Font *ttf = openFontFromPattern(pattern, &facePath, &faceSize);
+    if (!ttf) {
+        free(facePath);
         return NULL;
+    }
     CompatXftFont *font = calloc(1, sizeof(*font));
     if (!font) {
         TTF_CloseFont(ttf);
+        free(facePath);
         return NULL;
     }
     font->ttf = ttf;
     font->public.ascent = TTF_FontAscent(ttf);
     font->public.descent = -TTF_FontDescent(ttf);
     font->public.height = font->public.ascent + font->public.descent;
-    font->public.max_advance_width = 0;
-    TTF_GlyphMetrics(ttf, 'W', NULL, NULL, NULL, NULL,
-                     &font->public.max_advance_width);
+    /* Measure the selected face at its opened size. The fallback uses the
+     * scalable face's nominal maximum or the widest glyph SDL_ttf can probe. */
+    font->public.max_advance_width =
+        compatFontMaxAdvance(ttf, facePath, faceSize);
+    free(facePath);
     FcValue charsetValue;
     const FcCharSet *requestedCharset = NULL;
     if (FcPatternGet(pattern, FC_CHARSET, 0, &charsetValue) == FcResultMatch &&
@@ -1484,6 +1509,11 @@ static char *copyUtf8(const FcChar8 *string, int len)
 
 static int appendUtf8(char *out, int offset, uint32_t codepoint)
 {
+    /* Substitute U+FFFD for invalid scalars and glyph zero: SDL_ttf takes
+     * a C string, where a literal NUL would truncate the text. */
+    if (codepoint == 0 || (codepoint >= 0xd800 && codepoint <= 0xdfff) ||
+        codepoint > 0x10ffff)
+        codepoint = 0xfffd;
     if (codepoint <= 0x7f) {
         out[offset++] = (char) codepoint;
     } else if (codepoint <= 0x7ff) {
@@ -1510,17 +1540,28 @@ static char *utf16ToUtf8(const FcChar16 *string, int len)
     if (!out)
         return NULL;
     int offset = 0;
-    for (int i = 0; i < len; i++)
-        offset = appendUtf8(out, offset, string[i]);
+    for (int i = 0; i < len; i++) {
+        uint32_t cp = string[i];
+        /* Join a valid high+low surrogate pair; lone halves become U+FFFD in
+         * appendUtf8.
+         */
+        if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < len &&
+            string[i + 1] >= 0xdc00 && string[i + 1] <= 0xdfff) {
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (string[i + 1] - 0xdc00);
+            i++;
+        }
+        offset = appendUtf8(out, offset, cp);
+    }
     out[offset] = '\0';
     return out;
 }
 
 static char *latin1ToUtf8(const FcChar8 *string, int len)
 {
-    if (!string || len < 0 || len > INT_MAX / 2)
+    /* A Latin-1 byte encodes to at most three bytes: U+FFFD replaces NUL. */
+    if (!string || len < 0 || len > INT_MAX / 3)
         return NULL;
-    char *out = malloc((size_t) len * 2 + 1);
+    char *out = malloc((size_t) len * 3 + 1);
     if (!out)
         return NULL;
     int offset = 0;
@@ -1913,7 +1954,13 @@ XftFont *XftFontCopy(Display *dpy, XftFont *font)
     return copy;
 }
 
-/* SDL_ttf has no public glyph-index surface; XftCharIndex normally returns a
+/* Known limitation: the glyph index IS the codepoint, so it round-trips only
+ * through XftCharIndex -> XftDrawGlyphs / XftGlyphExtents. It is not a real
+ * FreeType glyph id; non-BMP codepoints (e.g. U+1F600) survive that round trip
+ * but a raw FreeType id from elsewhere is misread as a codepoint, and invalid
+ * values draw U+FFFD.
+ *
+ * SDL_ttf has no public glyph-index surface; XftCharIndex normally returns a
  * per-font integer the caller passes to XftDrawGlyphs / XftGlyphExtents.
  * Returning the codepoint as-is is a degenerate but valid mapping: our
  * implementation of XftDrawGlyphs / XftGlyphExtents accepts the same int and

@@ -1,4 +1,8 @@
 CHECK_BINS := $(OUT)/tests/check $(OUT)/tests/symbol-coverage \
+              $(OUT)/tests/test-error-text \
+              $(OUT)/tests/test-bitmap-file \
+              $(OUT)/tests/test-keyboard-mapping \
+              $(OUT)/tests/test-stub6 \
               $(OUT)/tests/test-libxt-link $(OUT)/tests/test-libxt-micro \
               $(OUT)/tests/test-libxt-resources \
               $(OUT)/tests/test-xmu-link \
@@ -7,6 +11,7 @@ CHECK_BINS := $(OUT)/tests/check $(OUT)/tests/symbol-coverage \
               $(OUT)/tests/test-xi-link \
               $(OUT)/tests/test-libxpm-link \
               $(OUT)/tests/test-xft-link \
+              $(OUT)/tests/test-xft-bounds \
               $(OUT)/tests/test-xlibint-link \
               $(OUT)/tests/test-xtest
 ifeq ($(XCB),1)
@@ -62,6 +67,104 @@ endif
 XCB_REFERENCE_BIN := $(OUT)/tests/probe-system-xcb
 XCB_REFERENCE_OUT := tests/data/xcb-reference.txt
 
+.PHONY: check-polygon-reference
+POLYGON_REFERENCE_DRIVERS ?= dummy x11
+$(OUT)/tests/probe-polygon-system: tests/probe-polygon-reference.c | $(OUT)
+	@mkdir -p $(dir $@)
+	@echo "  CC      $< (system X11)"
+	$(Q)$(CC) $(CFLAGS_EXTRA) $< $$($(PKG_CONFIG) --cflags --libs x11) -o $@
+
+## Compare phased tiled rectangles and clipped polygons with a real X server.
+## Run this target for each supported SDL backend; it requires Xvfb and Xlib.
+check-polygon-reference: $(OUT)/tests/probe-polygon-system $(OUT)/tests/probe-polygon-reference
+	@command -v xvfb-run >/dev/null || { echo "Error: xvfb-run is required" >&2; exit 1; }
+	$(Q)set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	    xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	        env -u LD_LIBRARY_PATH $(OUT)/tests/probe-polygon-system >"$$tmp/reference"; \
+	    for driver in $(POLYGON_REFERENCE_DRIVERS); do \
+	        xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	            sh -c 'exec "$$@" 2>&3' sh env SDL_VIDEODRIVER=$$driver $(TEST_RUNTIME_ENV) \
+	            $(OUT)/tests/probe-polygon-reference 3>&2 >"$$tmp/actual" || exit $$?; \
+	        diff -u "$$tmp/reference" "$$tmp/actual" || exit $$?; \
+	        echo "  OK      tiled polygons ($$driver)"; \
+	    done
+
+$(OUT)/tests/probe-tile-rops-system: tests/probe-polygon-reference.c | $(OUT)
+	@mkdir -p $(dir $@)
+	@echo "  CC      $< (system X11 tiled raster ops)"
+	$(Q)$(CC) $(CFLAGS_EXTRA) -DPROBE_TILE_ROPS $< $$($(PKG_CONFIG) --cflags --libs x11) -o $@
+
+$(OUT)/tests/probe-tile-rops-compat: tests/probe-polygon-reference.c $(TARGET)
+	@mkdir -p $(dir $@)
+	@echo "  CC      $< (compat tiled raster ops)"
+	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) -DPROBE_TILE_ROPS $< \
+	    $(TARGET) $(LDLIBS) $(TEST_LDFLAGS) -o $@
+
+.PHONY: check-tile-rops-reference
+check-tile-rops-reference: $(OUT)/tests/probe-tile-rops-system $(OUT)/tests/probe-tile-rops-compat
+	@command -v xvfb-run >/dev/null || { echo "Error: xvfb-run is required" >&2; exit 1; }
+	$(Q)set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	    xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	        env -u LD_LIBRARY_PATH $(OUT)/tests/probe-tile-rops-system >"$$tmp/reference"; \
+	    for driver in $(POLYGON_REFERENCE_DRIVERS); do \
+	        xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	            sh -c 'exec "$$@" 2>&3' sh env SDL_VIDEODRIVER=$$driver $(TEST_RUNTIME_ENV) \
+	            $(OUT)/tests/probe-tile-rops-compat >"$$tmp/actual" 3>&2; \
+	        diff -u "$$tmp/reference" "$$tmp/actual" || exit $$?; \
+	        echo "  OK      tiled raster ops ($$driver)"; \
+	    done
+
+# Keep the system-Xlib and compat binaries separate. SDL diagnostics go to
+# stderr, so they cannot contaminate a reference run's pixel stream.
+define raster_reference
+$(OUT)/tests/probe-$(1)-system: tests/$(2).c | $(OUT)
+	@mkdir -p $$(dir $$@)
+	@echo "  CC      $$< (system X11 $(1))"
+	$$(Q)$$(CC) $$(CFLAGS_EXTRA) $(3) $$< $$$$($$(PKG_CONFIG) --cflags --libs x11) -o $$@
+
+$(OUT)/tests/probe-$(1)-compat: tests/$(2).c $(TARGET)
+	@mkdir -p $$(dir $$@)
+	@echo "  CC      $$< (compat $(1))"
+	$$(Q)$$(CC) $$(CPPFLAGS) $$(FP_CFLAGS) $$(CFLAGS_EXTRA) $(3) $$< \
+	    $$(TARGET) $$(LDLIBS) $$(TEST_LDFLAGS) -o $$@
+
+.PHONY: check-$(1)-reference
+check-$(1)-reference: $(OUT)/tests/probe-$(1)-system $(OUT)/tests/probe-$(1)-compat
+	@command -v xvfb-run >/dev/null || { echo "Error: xvfb-run is required" >&2; exit 1; }
+	$$(Q)set -e; tmp=$$$$(mktemp -d); trap 'rm -rf "$$$$tmp"' EXIT; \
+	    xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	        env -u LD_LIBRARY_PATH $(OUT)/tests/probe-$(1)-system >"$$$$tmp/reference"; \
+	    for driver in $$(POLYGON_REFERENCE_DRIVERS); do \
+	        xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	            sh -c 'exec "$$$$@" 2>&3' sh env SDL_VIDEODRIVER=$$$$driver $$(TEST_RUNTIME_ENV) \
+	            $(OUT)/tests/probe-$(1)-compat >"$$$$tmp/actual" 3>&2; \
+	        if ! cmp -s "$$$$tmp/reference" "$$$$tmp/actual"; then \
+	            diff -u "$$$$tmp/reference" "$$$$tmp/actual" | head -60; exit 1; \
+	        fi; \
+	        echo "  OK      $(1) ($$$$driver)"; \
+	    done
+endef
+
+$(eval $(call raster_reference,arcs,probe-polygon-reference,-DPROBE_ARCS))
+$(eval $(call raster_reference,solid-arcs,probe-polygon-reference,-DPROBE_ARCS -DPROBE_ARC_SOLID))
+$(eval $(call raster_reference,arc-rops,probe-polygon-reference,-DPROBE_ARCS -DPROBE_ARC_ROPS))
+$(eval $(call raster_reference,arc-cardinal,probe-polygon-reference,-DPROBE_ARC_CARDINAL))
+$(eval $(call raster_reference,arc-horizontal,probe-polygon-reference,-DPROBE_ARC_HORIZONTAL))
+$(eval $(call raster_reference,arc-grid,probe-arc-grid))
+$(eval $(call raster_reference,arc-large,probe-arc-large))
+$(eval $(call raster_reference,arc-noncardinal,probe-arc-large,-DPROBE_ARC_NONCARDINAL))
+$(eval $(call raster_reference,ellipses,probe-polygon-reference,-DPROBE_ELLIPSES))
+$(eval $(call raster_reference,stroke,probe-polygon-reference,-DPROBE_STROKES))
+$(eval $(call raster_reference,wide-groups,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_GROUPS))
+$(eval $(call raster_reference,wide-rects,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_RECTS))
+$(eval $(call raster_reference,wide-tiled-rects,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_RECTS -DPROBE_WIDE_RECTS_TILED))
+$(eval $(call raster_reference,wide-variants,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_VARIANTS))
+$(eval $(call raster_reference,thin-polyline,probe-polygon-reference,-DPROBE_THIN_POLYLINES))
+$(eval $(call raster_reference,dashed-polyline,probe-polygon-reference,-DPROBE_DASHED_POLYLINES))
+$(eval $(call raster_reference,wide-patterns,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_PATTERNS))
+$(eval $(call raster_reference,wide-dashed-groups,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_PATTERNS -DPROBE_WIDE_DASHED_GROUPS))
+$(eval $(call raster_reference,wide-joins,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_JOINS))
+
 $(XCB_REFERENCE_BIN): tests/probe-system-xcb.c | $(OUT)
 	@mkdir -p $(dir $@)
 	@echo "  CC      $< (system XCB)"
@@ -107,12 +210,53 @@ check-unit: $(CHECK_BINS)
 	$(Q)$(PYTHON) tests/check-host-link-audit.py $(wildcard $(OUT)/lib*-compat.so)
 	@printf "$(BLUE)RUN$(RESET) tests/test-assert-image-content.py\n"
 	$(Q)$(PYTHON) tests/test-assert-image-content.py
+	@printf "$(BLUE)RUN$(RESET) tests/test-assert-checkerboard.py\n"
+	$(Q)$(PYTHON) tests/test-assert-checkerboard.py
 ifeq ($(XCB),1)
 	@printf "$(BLUE)RUN$(RESET) tests/test-check-xcb-symbols.py\n"
 	$(Q)$(PYTHON) tests/test-check-xcb-symbols.py
 	@printf "$(BLUE)RUN$(RESET) scripts/check-xcb-symbols.py\n"
 	$(Q)$(PYTHON) scripts/check-xcb-symbols.py $(XCB_COMPAT_TARGET) \
 	    tests/xcb-symbols.txt
+endif
+
+ifeq ($(SDL_BACKEND),sdl3)
+.PHONY: check-sdl3-x11-headless check-sdl3-x11-wm
+## Run the Xlib unit binary on SDL3's native X11 driver under bare Xvfb.
+check-sdl3-x11-headless: $(OUT)/tests/check
+	@command -v xvfb-run >/dev/null || { echo "Error: xvfb-run is required" >&2; exit 1; }
+	$(Q)xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' \
+	    env $(TEST_RUNTIME_ENV) SDL_VIDEODRIVER=x11 \
+	    LIBX11_COMPAT_TEST_X11_NO_WM=1 LIBX11_COMPAT_STATE_SNAPSHOT_TIMEOUT_SEC=2 \
+	    $(OUT)/tests/check
+
+## Run the fullscreen regression with Openbox acknowledging native requests.
+## Use SDL's software renderer so Xvfb needs no graphics acceleration.
+check-sdl3-x11-wm: $(OUT)/tests/check
+	@for tool in xvfb-run openbox xprop; do \
+	    command -v "$$tool" >/dev/null || { echo "Error: $$tool is required" >&2; exit 1; }; \
+	done
+	$(Q)xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' sh -eu -c '\
+	    config=$$(mktemp -d); \
+	    XDG_CONFIG_HOME="$$config" openbox & wm=$$!; \
+	    cleanup() { \
+	        kill "$$wm" 2>/dev/null || true; wait "$$wm" 2>/dev/null || true; \
+	        rm -rf -- "$$config"; \
+	    }; \
+	    trap cleanup EXIT; \
+	    attempts=0; \
+	    until xprop -root _NET_SUPPORTED | grep -qw _NET_WM_STATE_FULLSCREEN; do \
+	        kill -0 "$$wm" 2>/dev/null || { echo "Error: Openbox exited" >&2; exit 1; }; \
+	        attempts=$$((attempts + 1)); \
+	        if [ "$$attempts" -eq 50 ]; then \
+	            echo "Error: Openbox did not advertise fullscreen support" >&2; exit 1; \
+	        fi; \
+	        sleep 0.1; \
+	    done; \
+	    "$$@"' sh \
+	    env -u LIBX11_COMPAT_TEST_X11_NO_WM $(TEST_RUNTIME_ENV) \
+	    SDL_VIDEODRIVER=x11 SDL_RENDER_DRIVER=software \
+	    LIBX11_COMPAT_TEST_FULLSCREEN_ONLY=1 $(OUT)/tests/check
 endif
 
 ## Full local regression suite: unit tests, motif link/demos gates, the
@@ -236,7 +380,7 @@ $(OUT)/tests/test-xi-link: tests/test-xi-link.c $(XI_COMPAT_TARGET) $(TARGET)
 	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) $< \
 	    $(XI_COMPAT_TARGET) $(TARGET) $(LDLIBS) $(TEST_LDFLAGS) -o $@
 
-$(OUT)/tests/test-xft-link: tests/test-xft-link.c $(XFT_COMPAT_TARGET) $(TARGET)
+$(OUT)/tests/test-xft-link $(OUT)/tests/test-xft-bounds: $(OUT)/tests/%: tests/%.c $(XFT_COMPAT_TARGET) $(TARGET)
 	@mkdir -p $(dir $@)
 	@echo "  CC      $<"
 	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) $< \

@@ -5,6 +5,7 @@
 
 void freeSelectionStorage(Display *display);
 void resetSelectionAtomCache(void);
+void selectionOwnerDestroyed(Display *display, Window window);
 
 /* Intercept an event delivered to the hidden outbound-clipboard requestor
  * window.

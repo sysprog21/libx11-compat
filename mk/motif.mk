@@ -37,6 +37,10 @@ MOTIF_CFLAGS ?= -g -O0
 MOTIF_LIBS ?= -lm
 MOTIF_UIL_LIBS = $(MOTIF_LIBS) -lXt-compat -lX11-compat
 MOTIF_CONFIGURE_LDFLAGS := -L$(abspath $(OUT))
+ifeq ($(UNAME_S),Linux)
+  # Retain Xm in helloint's LDADD order so its vendor shell initializes Motif.
+  MOTIF_HELLOINT_LDFLAGS := -Wl,--no-as-needed
+endif
 
 ifeq ($(UNAME_S),Darwin)
   MOTIF_CONFIGURE_LDFLAGS += -Wl,-rpath,$(abspath $(OUT))
@@ -253,7 +257,7 @@ $(MOTIF_DEMOS_BUILD_STAMP): $(MOTIF_DEMOS_CONFIG_STAMP)
 	    $(call motif_log_redirect,$(abspath $(MOTIF_DEMOS_BUILD_DIR))/build.log)
 	$(call motif_glw_step,$(MOTIF_DEMOS_BUILD_DIR))
 	@echo "  MAKE    motif demos"
-	$(Q)$(motif_runtime_env) $(MOTIF_SUBMAKE) -C $(MOTIF_DEMOS_BUILD_DIR)/demos CPP="$(CC) -E" CFLAGS="$(MOTIF_CFLAGS)" LIBS="$(MOTIF_LIBS)" \
+	$(Q)$(motif_runtime_env) $(MOTIF_SUBMAKE) -C $(MOTIF_DEMOS_BUILD_DIR)/demos CPP="$(CC) -E" CFLAGS="$(MOTIF_CFLAGS)" HELLOINT_LDFLAGS="$(MOTIF_HELLOINT_LDFLAGS)" LIBS="$(MOTIF_LIBS)" \
 	    $(call motif_log_redirect,$(abspath $(MOTIF_DEMOS_BUILD_DIR))/build.log)
 	$(Q)touch $@
 

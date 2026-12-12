@@ -6,6 +6,11 @@
 #include "X11/Xutil.h"
 #include "resource-types.h"
 
+/* Request-independent description of a core error code (e.g. "BadWindow
+ * (...)"), or NULL when the code is not in the shared table.
+ */
+const char *errorCodeText(int code);
+
 int defaultErrorHandler(Display *display, XErrorEvent *event);
 void handleError(int type,
                  Display *display,

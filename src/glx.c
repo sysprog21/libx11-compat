@@ -1343,6 +1343,19 @@ static Bool glxHasExtension(const char *extensions, const char *name)
 static Bool uploadGlxPixmap(GLXDrawable drawable, EGLSurface surface);
 static Bool initializeGlxPixmap(GLXDrawable drawable, EGLSurface surface);
 
+/* Query the actual provider while its context is current. gl4es can report
+ * an unknown renderer when its optional hardware probe is disabled. */
+static void logCurrentGlRenderer(void)
+{
+    enum { Renderer = 0x1f01 }; /* GL_RENDERER */
+    const unsigned char *(*getString)(unsigned int) =
+        (const unsigned char *(*) (unsigned int) ) eglApi()->getProcAddress(
+            "glGetString");
+    const unsigned char *renderer = getString ? getString(Renderer) : NULL;
+    if (renderer)
+        fprintf(stderr, "GLX snapshot renderer: %s\n", (const char *) renderer);
+}
+
 Bool glXMakeContextCurrent(Display *dpy,
                            GLXDrawable draw,
                            GLXDrawable read,
@@ -1478,6 +1491,10 @@ Bool glXMakeContextCurrent(Display *dpy,
         releaseCurrentRef(ctx);
     else
         releaseCurrentRef(prev);
+    if (getenv("LIBX11_COMPAT_GL_RENDERER_LOG")) {
+        static pthread_once_t rendererOnce = PTHREAD_ONCE_INIT;
+        pthread_once(&rendererOnce, logCurrentGlRenderer);
+    }
     return True;
 }
 

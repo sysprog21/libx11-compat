@@ -28,6 +28,14 @@ typedef struct {
 Bool pathRasterizeEdges(const PathEdgeList *edges,
                         int fillRule,
                         PathSpanList *out);
+/* Restrict scanlines to y0..y1 and span columns to x0..x1, inclusive. */
+Bool pathRasterizeEdgesClipped(const PathEdgeList *edges,
+                               int fillRule,
+                               int x0,
+                               int y0,
+                               int x1,
+                               int y1,
+                               PathSpanList *out);
 void pathFreeSpans(PathSpanList *spans);
 
 #endif /* PATH_RASTERIZE_H */

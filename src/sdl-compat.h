@@ -888,6 +888,28 @@ static inline int xc_BlitScaledMode(SDL_Surface *src,
 
 #endif /* LIBX11_COMPAT_SDL3 */
 
+/* SDL2 returns zero on success; SDL3 returns true. */
+static inline int xc_ConvertPixels(int width,
+                                   int height,
+                                   Uint32 srcFormat,
+                                   const void *src,
+                                   int srcPitch,
+                                   Uint32 dstFormat,
+                                   void *dst,
+                                   int dstPitch)
+{
+#ifdef LIBX11_COMPAT_SDL3
+    return SDL_ConvertPixels(width, height, (SDL_PixelFormat) srcFormat, src,
+                             srcPitch, (SDL_PixelFormat) dstFormat, dst,
+                             dstPitch)
+               ? 0
+               : -1;
+#else
+    return SDL_ConvertPixels(width, height, srcFormat, src, srcPitch, dstFormat,
+                             dst, dstPitch);
+#endif
+}
+
 #if defined(__linux__)
 
 /* Native X11 window id of an SDL window, or 0 when it is not an X11 window (the

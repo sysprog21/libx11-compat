@@ -67,3 +67,47 @@ Capability probes are intentionally quiet so that downstream code does not need 
 Deeper unsupported calls log through `WARN_UNIMPLEMENTED`, which makes missing behavior actionable without log spam.
 Debug builds always emit the hit; release builds stay a no-op by default but log on demand when the `LIBX11_COMPAT_WARN_UNIMPLEMENTED` environment variable is set to a non-empty, non-`0` value.
 This opt-in path surfaces unimplemented-call coverage against a real app without a debug rebuild.
+
+## Historical compatibility audit
+
+The task IDs below refer to the local backlog.
+
+Keyboard: COMPAT2, X9, STUB4 (after X4; COMPAT2 reuses its helpers).
+Input methods / wide-char text: X7, COMPAT1 (owns the shared _XIM struct), LW4.
+Colour: COMPAT3, STUB5. Extensions and stubs: LW1, STUB1-STUB3, IMG1. Toolkit: TK1+TK2, TK6, TK9.
+Events: E1.
+
+Studied externals/libw11 (LGPL 2.1 Win32 X11 emulation, X11R6-era, an in-process
+serverless compat layer like this one). It is shallower and older than this tree:
+most entry points are _xtrace stubs returning 0, and its few real bodies are
+worse (XStringListToTextProperty drops the NUL separators and concatenates every
+string; XAllocColorCells fabricates i*10 pixels; XLookupString is keycode&0xFF;
+XGetErrorText/XFetchName/XQueryKeymap are empty stubs). The comparison
+highlighted W4, X4, X9 and AC1, which were open at the time.
+
+The one durable signal is coverage. libw11's exports.def lists 20 public Xlib
+symbols this tree lacks entirely (not just from tests/api-symbols.txt, but from
+the whole source). Dropping the obsolete (XGetZoomHints/XSetZoomHints), the
+serverless (XSetAuthorization), and extension-author internals
+(XAddToExtensionList / XEHeadOfExtensionList / XFindOnExtensionList /
+XFreeExtensionList) leaves the reachable gaps recorded in that backlog.
+Each remaining symbol is one a real Xt/Motif/Xaw workload can plausibly hit.
+Confirm a caller or a replay missing-call gate before working on deferred items.
+
+Caveat the export diff over-counts: some "missing" public symbols are macro-provided
+by the headers, not real gaps. XAddPixel (originally LW2) is the example -- it is a
+Xutil.h macro dispatching through image->f.add_pixel, which is already wired to a real
+impl, so it works in every compiling client without any export. Treat an absent
+export symbol as a gap only after confirming the header does not already macro-provide
+it. Likewise part of LW4's family (XGetOMValues/XOMOfOC/XSetOCValues/XGetOCValues)
+already exists as stubs.
+
+Toolkit layering: Xft and fontconfig are reimplemented in-tree (src/xft.c, src/font.c) over
+SDL_ttf. Xt 1.3.1, Xaw, Xpm, Xmu, Motif build from upstream source against
+libX11-compat with small patch sets. Xt's event loop already blocks via
+poll(Display->fd) (the event pipe). Xaw is covered transitively (Xt + Xpm + Xmu);
+its widgets are exercised by Xfig, so Xaw-specific risk rides on TK5 (Xpm shape).
+
+Derived from the WARN_UNIMPLEMENTED list in src/missing.c (about 112 stubs). Many are
+by-design no-ops in a serverless, in-process-WM model; their warnings pollute any
+replay missing-call gate.

@@ -13,6 +13,7 @@ set -eu
 
 demo=${1:?usage: run-glx-window.sh <binary>}
 out=${OUT:-build}
+case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
 extra=${GLX_EXTRA_LIBS:-}
 
 [ -x "$demo" ] || {
@@ -20,7 +21,7 @@ extra=${GLX_EXTRA_LIBS:-}
     exit 1
 }
 
-libpath="$PWD/$out${extra:+:$extra}"
+libpath="$out${extra:+:$extra}"
 case "$(uname -s)" in
     Darwin)
         export DYLD_LIBRARY_PATH="$libpath${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
