@@ -17,8 +17,10 @@ int main(void)
         unlink(path);
         return 1;
     }
-    fputs("#define image_width 16\n#define image_height 2\n"
-          "static unsigned char image_bits[] = { 0x01, 0x02, 0x03 };\n", file);
+    fputs(
+        "#define image_width 16\n#define image_height 2\n"
+        "static unsigned char image_bits[] = { 0x01, 0x02, 0x03 };\n",
+        file);
     if (fclose(file) != 0) {
         unlink(path);
         return 1;
@@ -47,8 +49,10 @@ int main(void)
         unlink(path);
         return 1;
     }
-    fputs("#define image_width 16\n#define image_height 2\n"
-          "static unsigned char image_bits[] = { 0x01, 0x02, 0x03, 0x04 };\n", file);
+    fputs(
+        "#define image_width 16\n#define image_height 2\n"
+        "static unsigned char image_bits[] = { 0x01, 0x02, 0x03, 0x04 };\n",
+        file);
     if (fclose(file) != 0) {
         XCloseDisplay(display);
         unlink(path);

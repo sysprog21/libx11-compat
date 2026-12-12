@@ -32,9 +32,9 @@ Bool rasterStrokePathOnRenderer(SDL_Renderer *renderer,
                                 GC gc,
                                 const Path *path);
 Bool rasterThinPolyline(SDL_Renderer *renderer,
-                             Drawable d,
-                             GC gc,
-                             const SDL_Point *points,
-                             int count);
+                        Drawable d,
+                        GC gc,
+                        const SDL_Point *points,
+                        int count);
 
 #endif /* PATH_RASTER_H */

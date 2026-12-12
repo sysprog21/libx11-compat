@@ -31,15 +31,16 @@ int main(void)
     const int firstStart = 17;
 #else
     const int sweeps[] = {-270, -180, 45, 270, 360};
-    const int sizes[] = {1, 2, 255, 256, 1023, 32767, 32768, 65533, 65534,
-                         65535};
+    const int sizes[] = {1,     2,     255,   256,   1023,
+                         32767, 32768, 65533, 65534, 65535};
     const int firstStart = 0;
 #endif
     const int sizeCount = (int) (sizeof(sizes) / sizeof(sizes[0]));
     for (int wi = 0; wi < sizeCount; wi++)
         for (int hi = 0; hi < sizeCount; hi++)
             for (int start = firstStart; start < 360; start += 120)
-                for (int e = 0; e < (int) (sizeof(sweeps) / sizeof(sweeps[0])); e++)
+                for (int e = 0; e < (int) (sizeof(sweeps) / sizeof(sweeps[0]));
+                     e++)
                     for (int mode = 0; mode < 2; mode++)
                         for (int style = 0; style < 2; style++)
                             for (int edge = 0; edge < 4; edge++)
@@ -51,8 +52,10 @@ int main(void)
                                     XSetForeground(d, gc, 0x203040);
                                     XFillRectangle(d, p, gc, 0, 0, 12, 12);
                                     XSetForeground(d, gc, 0xabcdef);
-                                    XSetFillStyle(d, gc, style ? FillTiled : FillSolid);
-                                    XSetArcMode(d, gc, mode ? ArcChord : ArcPieSlice);
+                                    XSetFillStyle(
+                                        d, gc, style ? FillTiled : FillSolid);
+                                    XSetArcMode(d, gc,
+                                                mode ? ArcChord : ArcPieSlice);
                                     if (rop) {
                                         XSetFunction(d, gc, GXxor);
                                         XSetPlaneMask(d, gc, 0x00ff00);
@@ -60,14 +63,17 @@ int main(void)
                                     /* Exercise Xlib's signed and unsigned
                                      * wire conversions on each backend. */
                                     int extra = rop ? 65536 : 0;
-                                    XFillArc(d, p, gc, extra + (
-                                             edge >= 2 ? 32767 :
-                                                 (w > 24 ? -(w / 2) : 2)),
-                                             (edge & 1 ? 2 :
-                                                 (h > 24 ? -(h / 2) : 2)) - extra,
-                                             w + extra, h + extra,
-                                             start * 64 - extra,
-                                             sweeps[e] * 64 + extra);
+                                    XFillArc(
+                                        d, p, gc,
+                                        extra + (edge >= 2
+                                                     ? 32767
+                                                     : (w > 24 ? -(w / 2) : 2)),
+                                        (edge & 1 ? 2
+                                                  : (h > 24 ? -(h / 2) : 2)) -
+                                            extra,
+                                        w + extra, h + extra,
+                                        start * 64 - extra,
+                                        sweeps[e] * 64 + extra);
                                     XImage *im = XGetImage(d, p, 0, 0, 12, 12,
                                                            AllPlanes, ZPixmap);
                                     if (!im)
@@ -75,12 +81,14 @@ int main(void)
                                     uint64_t hash = 1469598103934665603ULL;
                                     for (int y = 0; y < 12; y++)
                                         for (int x = 0; x < 12; x++) {
-                                            hash ^= XGetPixel(im, x, y) & 0xffffff;
+                                            hash ^=
+                                                XGetPixel(im, x, y) & 0xffffff;
                                             hash *= 1099511628211ULL;
                                         }
                                     XDestroyImage(im);
-                                    printf("%d %d %d %d %d %d %d %d %016llx\n", w, h,
-                                           start, sweeps[e], mode, style, edge, rop,
+                                    printf("%d %d %d %d %d %d %d %d %016llx\n",
+                                           w, h, start, sweeps[e], mode, style,
+                                           edge, rop,
                                            (unsigned long long) hash);
                                 }
     XFreeGC(d, gc);

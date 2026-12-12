@@ -7,12 +7,12 @@
 #include <limits.h>
 #include <stdio.h>
 
-#define CHECK(c, m)                                    \
-    do {                                               \
-        if (!(c)) {                                    \
+#define CHECK(c, m)                                             \
+    do {                                                        \
+        if (!(c)) {                                             \
             fprintf(stderr, "FAIL line %d: %s\n", __LINE__, m); \
-            return 1;                                  \
-        }                                              \
+            return 1;                                           \
+        }                                                       \
     } while (0)
 
 int main(void)
@@ -69,16 +69,20 @@ int main(void)
     ev.keycode = a;
     ev.state = 0;
     CHECK(XLookupString(&ev, buf, sizeof buf, &ks, NULL) == 1 &&
-              buf[0] == 'a' && ks == XK_a, "lookup a");
+              buf[0] == 'a' && ks == XK_a,
+          "lookup a");
     ev.state = ShiftMask;
     CHECK(XLookupString(&ev, buf, sizeof buf, &ks, NULL) == 1 &&
-              buf[0] == 'A' && ks == XK_A, "lookup A");
+              buf[0] == 'A' && ks == XK_A,
+          "lookup A");
     ev.keycode = one;
     CHECK(XLookupString(&ev, buf, sizeof buf, &ks, NULL) == 1 &&
-              buf[0] == '!' && ks == XK_exclam, "lookup shifted digit");
+              buf[0] == '!' && ks == XK_exclam,
+          "lookup shifted digit");
     ev.keycode = ret;
     CHECK(XLookupString(&ev, buf, sizeof buf, &ks, NULL) == 1 &&
-              buf[0] == '\r' && ks == XK_Return, "lookup shifted Return");
+              buf[0] == '\r' && ks == XK_Return,
+          "lookup shifted Return");
     XCloseDisplay(d);
     puts("test-keyboard-mapping: ok");
     return 0;

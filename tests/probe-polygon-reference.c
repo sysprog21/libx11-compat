@@ -114,7 +114,8 @@ int main(void)
     const int caseCount = 128;
 #elif defined(PROBE_ARC_ROPS)
     const int caseCount = 1024;
-#elif defined(PROBE_ARCS) || defined(PROBE_ARC_CARDINAL) || defined(PROBE_ARC_HORIZONTAL)
+#elif defined(PROBE_ARCS) || defined(PROBE_ARC_CARDINAL) || \
+    defined(PROBE_ARC_HORIZONTAL)
     const int caseCount = 1000;
 #else
     const int caseCount = 160;
@@ -196,13 +197,14 @@ int main(void)
         XSetLineAttributes(d, g, 0, k % 4 ? LineOnOffDash : LineDoubleDash,
                            k % 2 ? CapButt : CapNotLast, JoinMiter);
 #else
-        XSetLineAttributes(d, g, 0, LineSolid,
-                           k % 2 ? CapButt : CapNotLast, JoinMiter);
+        XSetLineAttributes(d, g, 0, LineSolid, k % 2 ? CapButt : CapNotLast,
+                           JoinMiter);
 #endif
         XDrawLines(d, p, g, poly, 5, CoordModeOrigin);
 #elif defined(PROBE_STROKES)
 #ifdef PROBE_WIDE_PATTERNS
-        const int fills[] = {FillSolid, FillTiled, FillStippled, FillOpaqueStippled};
+        const int fills[] = {FillSolid, FillTiled, FillStippled,
+                             FillOpaqueStippled};
         const char dashes[] = {3, 4, 2};
         XSetForeground(d, g, 0xabcdef);
         XSetBackground(d, g, 0x345678);
@@ -210,8 +212,8 @@ int main(void)
         XSetFunction(d, g, (k / 4) % 2 ? GXxor : GXcopy);
         XSetPlaneMask(d, g, (k / 8) % 2 ? 0x00ff00 : 0x00ffffff);
         XSetDashes(d, g, k % 13, dashes, sizeof(dashes));
-        XSetLineAttributes(d, g, 2 + (k / 16) % 4, (k / 64) % 3,
-                           CapButt, JoinMiter);
+        XSetLineAttributes(d, g, 2 + (k / 16) % 4, (k / 64) % 3, CapButt,
+                           JoinMiter);
 #ifdef PROBE_WIDE_DASHED_GROUPS
         if (k >= 216) {
             static const XPoint axes[][3] = {
@@ -224,8 +226,8 @@ int main(void)
             for (int i = 0; i < 3; ++i)
                 q[i] = axes[axis][i];
             XSetDashes(d, g, (k - 216) / 4, dashes, sizeof(dashes));
-            XSetLineAttributes(d, g, 2 + axis, k < 224 ? LineOnOffDash
-                                                       : LineDoubleDash,
+            XSetLineAttributes(d, g, 2 + axis,
+                               k < 224 ? LineOnOffDash : LineDoubleDash,
                                CapButt, JoinMiter);
         }
         XDrawLines(d, p, g, q, 3, CoordModeOrigin);
@@ -240,8 +242,7 @@ int main(void)
         }
         XSetFunction(d, g, (k / 12) % 2 ? GXxor : GXcopy);
         XSetPlaneMask(d, g, (k / 24) % 2 ? 0x00ff00 : 0x00ffffff);
-        XSetLineAttributes(d, g, 1 + (k / 48) % 6, LineSolid,
-                           CapButt, k % 3);
+        XSetLineAttributes(d, g, 1 + (k / 48) % 6, LineSolid, CapButt, k % 3);
         XDrawLines(d, p, g, points, (k / 3) % 2 ? 4 : 3, CoordModeOrigin);
 #elif defined(PROBE_WIDE_RECTS)
         if (k == 0) {
@@ -253,8 +254,8 @@ int main(void)
         XSetForeground(d, g, 0xabcdef);
 #endif
         XSetFunction(d, g, GXxor);
-        XSetLineAttributes(d, g, k < 160 ? 5 : 1 + k % 9,
-                           LineSolid, CapButt, JoinMiter);
+        XSetLineAttributes(d, g, k < 160 ? 5 : 1 + k % 9, LineSolid, CapButt,
+                           JoinMiter);
         XDrawRectangle(d, p, g, q[0].x, q[0].y, (k * 7) % 24,
                        k == 0 ? 0 : (k * 11 + 3) % 24);
 #elif defined(PROBE_WIDE_GROUPS)
@@ -293,17 +294,20 @@ int main(void)
             }
 #ifdef PROBE_WIDE_VARIANTS
             XSetLineAttributes(d, g, 1 + (k / 3) % 9, LineSolid,
-                               k % 3 == 0 ? CapRound :
-                               k % 3 == 1 ? CapButt : CapProjecting, JoinMiter);
+                               k % 3 == 0   ? CapRound
+                               : k % 3 == 1 ? CapButt
+                                            : CapProjecting,
+                               JoinMiter);
 #else
-            XSetLineAttributes(d, g, k % 3 == 0 ? 0 : 5, LineSolid,
-                               CapButt, JoinMiter);
+            XSetLineAttributes(d, g, k % 3 == 0 ? 0 : 5, LineSolid, CapButt,
+                               JoinMiter);
 #endif
             XDrawLine(d, p, g, q[0].x, q[0].y, q[1].x, q[1].y);
         }
 #endif
 #else
-#if defined(PROBE_ARCS) || defined(PROBE_ELLIPSES) || defined(PROBE_ARC_CARDINAL) || defined(PROBE_ARC_HORIZONTAL)
+#if defined(PROBE_ARCS) || defined(PROBE_ELLIPSES) || \
+    defined(PROBE_ARC_CARDINAL) || defined(PROBE_ARC_HORIZONTAL)
         XSetArcMode(d, g,
 #ifdef PROBE_ARC_ROPS
                     (k / 128) % 2 ? ArcChord : ArcPieSlice);
@@ -318,8 +322,8 @@ int main(void)
                  ((k / 4) % 7 + 1) * 45 * 64);
 #elif defined(PROBE_ARC_HORIZONTAL)
                  1 + (k * 11) % 30, (k % 360) * 64,
-                 (((180 - 2 * (k % 360) + 720) % 360) -
-                  (k % 2 ? 360 : 0)) * 64);
+                 (((180 - 2 * (k % 360) + 720) % 360) - (k % 2 ? 360 : 0)) *
+                     64);
 #else
                  1 + (k * 11) % 30, ((k * 47) % 720 - 360) * 64,
 #ifdef PROBE_ELLIPSES

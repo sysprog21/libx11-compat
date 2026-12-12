@@ -57,7 +57,7 @@ static void tiledCoverInit(TiledCover *cover, SDL_Renderer *renderer)
     cover->lastRow = INT_MIN;
     SDL_Rect vp = {0, 0, 0, 0};
     SDL_RenderGetViewport(renderer, &vp);
-    cover->bounds = (SDL_Rect){0, 0, vp.w, vp.h};
+    cover->bounds = (SDL_Rect) {0, 0, vp.w, vp.h};
 }
 
 static void tiledCoverFree(TiledCover *cover)
@@ -67,7 +67,10 @@ static void tiledCoverFree(TiledCover *cover)
     cover->count = cover->capacity = 0;
 }
 
-static void tiledCoverAddRun(TiledCover *cover, int64_t x1, int64_t y, int64_t x2)
+static void tiledCoverAddRun(TiledCover *cover,
+                             int64_t x1,
+                             int64_t y,
+                             int64_t x2)
 {
     if (cover->failed)
         return;
@@ -107,7 +110,7 @@ static void tiledCoverAddRun(TiledCover *cover, int64_t x1, int64_t y, int64_t x
         cover->capacity = newCap;
     }
     cover->runs[cover->count++] =
-        (SDL_Rect){(int) x1, (int) y, (int) (x2 - x1 + 1), 1};
+        (SDL_Rect) {(int) x1, (int) y, (int) (x2 - x1 + 1), 1};
 }
 
 static void tiledCoverAddSpans(TiledCover *cover, const PathSpanList *spans)
@@ -245,16 +248,16 @@ static Bool tiledCoverFlush(TiledCover *cover,
             cover->runs[stacked++] = cur;
     }
     return background
-        ? fillRectsWithForeground(renderer, gc, d, cover->runs, (int) stacked,
-                                   GET_GC(gc)->background)
-        : fillRectsWithStyle(renderer, gc, d, cover->runs, (int) stacked);
+               ? fillRectsWithForeground(renderer, gc, d, cover->runs,
+                                         (int) stacked, GET_GC(gc)->background)
+               : fillRectsWithStyle(renderer, gc, d, cover->runs,
+                                    (int) stacked);
 }
 
 static Bool integerProtocolPoint(PathPoint p)
 {
-    return p.x >= INT16_MIN && p.x <= INT16_MAX &&
-           p.y >= INT16_MIN && p.y <= INT16_MAX &&
-           p.x == trunc(p.x) && p.y == trunc(p.y);
+    return p.x >= INT16_MIN && p.x <= INT16_MAX && p.y >= INT16_MIN &&
+           p.y <= INT16_MAX && p.x == trunc(p.x) && p.y == trunc(p.y);
 }
 
 static Bool integerStrokePoints(const PathPoint *points, size_t count)
@@ -289,9 +292,14 @@ static void coverRecordRows(TiledCover *cover, int top, int bottom)
 
 /* Match the directed integer edge intersections used by X's wide segment.
  * Round an edge's constant once, then advance it by the integer slope. */
-static void coverButtSegment(TiledCover *cover, PathPoint a, PathPoint b,
-                             int width, double from, double to,
-                             int64_t firstConstant, int64_t lastConstant)
+static void coverButtSegment(TiledCover *cover,
+                             PathPoint a,
+                             PathPoint b,
+                             int width,
+                             double from,
+                             double to,
+                             int64_t firstConstant,
+                             int64_t lastConstant)
 {
     int64_t originalDx = (int64_t) (b.x - a.x);
     int64_t originalDy = (int64_t) (b.y - a.y);
@@ -316,8 +324,7 @@ static void coverButtSegment(TiledCover *cover, PathPoint a, PathPoint b,
         /* Axis-aligned segment lengths and dash offsets are integers. Recover
          * those offsets without letting fraction arithmetic move a tie. */
         int64_t left = dx ? ax + llround(from * dx) : ax - width / 2;
-        int64_t right = dx ? ax + llround(to * dx) - 1
-                           : left + width - 1;
+        int64_t right = dx ? ax + llround(to * dx) - 1 : left + width - 1;
         int64_t top = dy ? ay + llround(from * dy) : ay - width / 2;
         int64_t bottom = dy ? ay + llround(to * dy) : top + width;
         coverRecordRows(cover, (int) top, (int) bottom - 1);
@@ -379,7 +386,10 @@ typedef struct {
     int top, bottom;
 } JoinEdge;
 
-static JoinEdge bevelEdge(PathPoint a, PathPoint b, double dx, double dy,
+static JoinEdge bevelEdge(PathPoint a,
+                          PathPoint b,
+                          double dx,
+                          double dy,
                           Bool throughCenter)
 {
     if (dy < 0) {
@@ -387,16 +397,19 @@ static JoinEdge bevelEdge(PathPoint a, PathPoint b, double dx, double dy,
         dy = -dy;
     }
     int64_t ix = (int64_t) dx, iy = (int64_t) dy;
-    double constant = throughCenter ? 0.0 :
-        ((a.x + b.x) * iy - (a.y + b.y) * ix) / 2.0;
-    return (JoinEdge){ix, iy, (int64_t) ceil(constant),
-                      (int) ceil(fmin(a.y, b.y)), (int) ceil(fmax(a.y, b.y))};
+    double constant =
+        throughCenter ? 0.0 : ((a.x + b.x) * iy - (a.y + b.y) * ix) / 2.0;
+    return (JoinEdge) {ix, iy, (int64_t) ceil(constant),
+                       (int) ceil(fmin(a.y, b.y)), (int) ceil(fmax(a.y, b.y))};
 }
 
 /* Bevel edges meet the exact segment edges. Use their directed slopes so
  * the join does not lose a pixel when the bevel crosses an integer column. */
-static void coverBevelJoin(TiledCover *cover, PathPoint a, PathPoint b,
-                           PathPoint c, int width)
+static void coverBevelJoin(TiledCover *cover,
+                           PathPoint a,
+                           PathPoint b,
+                           PathPoint c,
+                           int width)
 {
     double ux = b.x - a.x, uy = b.y - a.y;
     double vx = c.x - b.x, vy = c.y - b.y;
@@ -410,9 +423,9 @@ static void coverBevelJoin(TiledCover *cover, PathPoint a, PathPoint b,
     double dx = end.x - start.x, dy = end.y - start.y;
     double scale = fmax(fabs(dx), fabs(dy)) / 65536.0;
     JoinEdge edges[] = {
-        bevelEdge((PathPoint){0, 0}, start, -uy, ux, True),
+        bevelEdge((PathPoint) {0, 0}, start, -uy, ux, True),
         bevelEdge(start, end, dx / scale, dy / scale, False),
-        bevelEdge(end, (PathPoint){0, 0}, -vy, vx, True),
+        bevelEdge(end, (PathPoint) {0, 0}, -vy, vx, True),
     };
     int cx = (int) b.x, cy = (int) b.y;
     int top = (int) ceil(fmin(0.0, fmin(start.y, end.y)));
@@ -444,10 +457,10 @@ static void coverBevelJoin(TiledCover *cover, PathPoint a, PathPoint b,
 static Bool rasterIsPlainCopy(const GraphicContext *gContext);
 
 Bool rasterThinPolyline(SDL_Renderer *renderer,
-                             Drawable d,
-                             GC gc,
-                             const SDL_Point *points,
-                             int count)
+                        Drawable d,
+                        GC gc,
+                        const SDL_Point *points,
+                        int count)
 {
     if (!renderer || !gc || !points || count < 2)
         return False;
@@ -487,12 +500,12 @@ Bool rasterThinPolyline(SDL_Renderer *renderer,
         }
         /* A thin solid copy visits each pixel at most once per segment. Send
          * those spans directly to the renderer without sorting them. */
-        Bool plain = gContext->fillStyle == FillSolid &&
-                     rasterIsPlainCopy(gContext);
-        Bool ok = plain
-            ? (!cover.failed && fillRectsWithStyle(renderer, gc, d, cover.runs,
-                                                    (int) cover.count))
-            : tiledCoverFlush(&cover, renderer, d, gc, False);
+        Bool plain =
+            gContext->fillStyle == FillSolid && rasterIsPlainCopy(gContext);
+        Bool ok = plain ? (!cover.failed &&
+                           fillRectsWithStyle(renderer, gc, d, cover.runs,
+                                              (int) cover.count))
+                        : tiledCoverFlush(&cover, renderer, d, gc, False);
         tiledCoverFree(&cover);
         if (!ok)
             return False;
@@ -678,19 +691,22 @@ static Bool rasterStrokeSolidPath(SDL_Renderer *renderer,
     }
 
     const GraphicContext *ctx = GET_GC(gc);
-    Bool continuous = ctx->lineStyle == LineSolid ||
+    Bool continuous =
+        ctx->lineStyle == LineSolid ||
         (ctx->lineStyle == LineDoubleDash &&
          (ctx->fillStyle == FillTiled || ctx->fillStyle == FillOpaqueStippled));
     Bool integerStroke = lineWidth > 0 && lineWidth <= UINT16_MAX &&
-        (capStyle == CapButt || capStyle == CapNotLast || capStyle == CapRound) &&
-        continuous && integerStrokePoints(points, pointCount);
+                         (capStyle == CapButt || capStyle == CapNotLast ||
+                          capStyle == CapRound) &&
+                         continuous && integerStrokePoints(points, pointCount);
     if (integerStroke) {
         TiledCover local;
         if (!cover)
             tiledCoverInit(&local, renderer);
         TiledCover *runs = cover ? cover : &local;
         for (size_t i = 1; i < pointCount; i++)
-            coverButtSegment(runs, points[i - 1], points[i], lineWidth, 0, 1, 0, 0);
+            coverButtSegment(runs, points[i - 1], points[i], lineWidth, 0, 1, 0,
+                             0);
         size_t last = pointCount - 1;
         Bool closed = pointCount > 2 && points[0].x == points[last].x &&
                       points[0].y == points[last].y;
@@ -707,10 +723,10 @@ static Bool rasterStrokeSolidPath(SDL_Renderer *renderer,
         } else if (joinStyle == JoinBevel) {
             for (size_t i = 1; i < last; i++)
                 coverBevelJoin(runs, points[i - 1], points[i], points[i + 1],
-                                lineWidth);
+                               lineWidth);
             if (closed)
                 coverBevelJoin(runs, points[last - 1], points[0], points[1],
-                                lineWidth);
+                               lineWidth);
         } else if (pointCount > 2) {
             Path joins;
             ok = pathInit(&joins);
@@ -719,9 +735,9 @@ static Bool rasterStrokeSolidPath(SDL_Renderer *renderer,
                                           points[i + 1], lineWidth / 2.0,
                                           joinStyle);
             if (ok && closed)
-                ok = pathAppendStrokeJoin(&joins, points[last - 1], points[0],
-                                          points[1], lineWidth / 2.0,
-                                          joinStyle);
+                ok =
+                    pathAppendStrokeJoin(&joins, points[last - 1], points[0],
+                                         points[1], lineWidth / 2.0, joinStyle);
             if (ok)
                 ok = rasterFillPathInternal(renderer, d, gc, &joins,
                                             WindingRule, color, False, runs);
@@ -806,7 +822,8 @@ typedef struct {
     int firstRow, lastRow;
 } DashPaint;
 
-static Bool assignDashSpans(TiledCover *piece, DashPaint *paint,
+static Bool assignDashSpans(TiledCover *piece,
+                            DashPaint *paint,
                             DashPaint *previous)
 {
     if (piece->failed)
@@ -827,12 +844,13 @@ static Bool assignDashSpans(TiledCover *piece, DashPaint *paint,
     enum { INLINE_BOXES = 64 };
     pixman_box32_t inlineBoxes[INLINE_BOXES];
     pixman_box32_t *boxes = piece->count <= INLINE_BOXES
-        ? inlineBoxes : malloc(piece->count * sizeof(*boxes));
+                                ? inlineBoxes
+                                : malloc(piece->count * sizeof(*boxes));
     if (!boxes)
         return False;
     for (size_t i = 0; i < piece->count; ++i) {
         const SDL_Rect *r = &piece->runs[i];
-        boxes[i] = (pixman_box32_t){r->x, r->y, r->x + r->w, r->y + r->h};
+        boxes[i] = (pixman_box32_t) {r->x, r->y, r->x + r->w, r->y + r->h};
     }
     pixman_region32_t span;
     Bool ok = pixman_region32_init_rects(&span, boxes, (int) piece->count);
@@ -887,8 +905,8 @@ static Bool rasterStrokeInternal(SDL_Renderer *renderer,
     /* X uses continuous coverage for a wide double dash with a two-color
      * pattern: the tile or opaque stipple already supplies both colors. */
     Bool patternDouble = cover && gContext->lineStyle == LineDoubleDash &&
-        (gContext->fillStyle == FillTiled ||
-         gContext->fillStyle == FillOpaqueStippled);
+                         (gContext->fillStyle == FillTiled ||
+                          gContext->fillStyle == FillOpaqueStippled);
     if (patternDouble)
         dashed = False;
     if (!dashed || gContext->numDashes == 0) {
@@ -914,9 +932,10 @@ static Bool rasterStrokeInternal(SDL_Renderer *renderer,
     }
 
     Bool directedDashes = cover && gContext->lineWidth > 0 &&
-        gContext->lineWidth <= UINT16_MAX && gContext->capStyle == CapButt &&
-        (gContext->lineStyle != LineDoubleDash || offCover) &&
-        integerStrokePoints(points, pointCount);
+                          gContext->lineWidth <= UINT16_MAX &&
+                          gContext->capStyle == CapButt &&
+                          (gContext->lineStyle != LineDoubleDash || offCover) &&
+                          integerStrokePoints(points, pointCount);
     Bool closed = points[0].x == points[pointCount - 1].x &&
                   points[0].y == points[pointCount - 1].y;
     directedDashes = directedDashes && !closed &&
@@ -1003,7 +1022,8 @@ static Bool rasterStrokeInternal(SDL_Renderer *renderer,
         Bool startOn = dashOn;
         Bool endOn = startOn;
         double pos = 0.0;
-        double normalScale = directedDashes ? (gContext->lineWidth / 2.0) / len : 0.0;
+        double normalScale =
+            directedDashes ? (gContext->lineWidth / 2.0) / len : 0.0;
         double edgeX = normalScale * dy, edgeY = -normalScale * dx;
         int sign = dx < 0 ? -1 : 1;
         int64_t startConstant = 0;
@@ -1017,8 +1037,8 @@ static Bool rasterStrokeInternal(SDL_Renderer *renderer,
             if (directedDashes) {
                 edgeX += (run * dx) / len;
                 edgeY += (run * dy) / len;
-                double constant = lastRun ? dx * dx + dy * dy
-                                          : edgeX * dx + edgeY * dy;
+                double constant =
+                    lastRun ? dx * dx + dy * dy : edgeX * dx + edgeY * dy;
                 endConstant = sign * (int64_t) ceil(sign * constant);
             }
             PathPoint p0 = {a.x + dx * t0, a.y + dy * t0};
@@ -1027,11 +1047,13 @@ static Bool rasterStrokeInternal(SDL_Renderer *renderer,
             Bool *open = dashOn ? &onOpen : &offOpen;
             if (dashOn || dashedLineStyle == LineDoubleDash) {
                 if (directedDashes) {
-                    TiledCover *runs = ordered ? &piece : (dashOn ? cover : offCover);
+                    TiledCover *runs =
+                        ordered ? &piece : (dashOn ? cover : offCover);
                     coverButtSegment(runs, a, b, gContext->lineWidth, t0, t1,
                                      startConstant, endConstant);
                     if (ordered)
-                        ok = assignDashSpans(&piece, &paints[dashOn], &paints[!dashOn]);
+                        ok = assignDashSpans(&piece, &paints[dashOn],
+                                             &paints[!dashOn]);
                 } else {
                     ok = (*open ? True : pathMoveTo(target, p0.x, p0.y)) &&
                          pathLineTo(target, p1.x, p1.y);
@@ -1065,20 +1087,21 @@ static Bool rasterStrokeInternal(SDL_Renderer *renderer,
             TiledCover *runs = ordered ? &piece : (startOn ? cover : offCover);
             ok = pathInit(&join) &&
                  pathAppendStrokeJoin(&join, points[i - 1], a, b,
-                                      gContext->lineWidth / 2.0, gContext->joinStyle) &&
+                                      gContext->lineWidth / 2.0,
+                                      gContext->joinStyle) &&
                  rasterFillPathInternal(renderer, d, gc, &join, WindingRule,
                                         gContext->foreground, False, runs);
             pathFree(&join);
             if (ok && ordered)
-                ok = assignDashSpans(&piece, &paints[startOn], &paints[!startOn]);
+                ok = assignDashSpans(&piece, &paints[startOn],
+                                     &paints[!startOn]);
         }
         previousOn = endOn;
     }
     if (ok && !directedDashes)
-        ok = rasterStrokeSolidPath(renderer, d, gc, &onPath,
-                                   gContext->foreground, gContext->lineWidth,
-                                   gContext->capStyle, gContext->joinStyle,
-                                   cover, False);
+        ok = rasterStrokeSolidPath(
+            renderer, d, gc, &onPath, gContext->foreground, gContext->lineWidth,
+            gContext->capStyle, gContext->joinStyle, cover, False);
     if (ok && !directedDashes && dashedLineStyle == LineDoubleDash)
         ok = rasterStrokeSolidPath(renderer, d, gc, &offPath,
                                    gContext->background, gContext->lineWidth,

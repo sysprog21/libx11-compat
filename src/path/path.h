@@ -63,8 +63,12 @@ Bool pathStrokePolyline(Path *out,
                         double width,
                         int capStyle,
                         int joinStyle);
-Bool pathAppendStrokeJoin(Path *out, PathPoint a, PathPoint b, PathPoint c,
-                          double halfWidth, int joinStyle);
+Bool pathAppendStrokeJoin(Path *out,
+                          PathPoint a,
+                          PathPoint b,
+                          PathPoint c,
+                          double halfWidth,
+                          int joinStyle);
 Bool pathPointIsBreak(PathPoint point);
 
 #endif /* PATH_PATH_H */

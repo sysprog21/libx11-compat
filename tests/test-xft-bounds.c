@@ -55,7 +55,9 @@ static int reference_max_advance(const char *path, int size)
 {
     /* Keep these runtime locations in sync with src/font-metrics.c. */
     static const char *const names[] = {
-        "libfreetype.so.6", "libfreetype.6.dylib", "libfreetype.dylib",
+        "libfreetype.so.6",
+        "libfreetype.6.dylib",
+        "libfreetype.dylib",
         "libfreetype.so",
 #ifdef __APPLE__
         "/opt/homebrew/lib/libfreetype.6.dylib",
@@ -68,17 +70,17 @@ static int reference_max_advance(const char *path, int size)
         h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
     if (!h)
         return -1;
-    FT_Error (*init)(FT_Library *) = (FT_Error(*)(FT_Library *))
-        dlsym(h, "FT_Init_FreeType");
+    FT_Error (*init)(FT_Library *) =
+        (FT_Error (*)(FT_Library *)) dlsym(h, "FT_Init_FreeType");
     FT_Error (*newf)(FT_Library, const char *, FT_Long, FT_Face *) =
-        (FT_Error(*)(FT_Library, const char *, FT_Long, FT_Face *))
-            dlsym(h, "FT_New_Face");
-    FT_Error (*setp)(FT_Face, FT_UInt, FT_UInt) =
-        (FT_Error(*)(FT_Face, FT_UInt, FT_UInt)) dlsym(h, "FT_Set_Pixel_Sizes");
+        (FT_Error (*)(FT_Library, const char *, FT_Long, FT_Face *)) dlsym(
+            h, "FT_New_Face");
+    FT_Error (*setp)(FT_Face, FT_UInt, FT_UInt) = (FT_Error (*)(
+        FT_Face, FT_UInt, FT_UInt)) dlsym(h, "FT_Set_Pixel_Sizes");
     FT_Error (*donef)(FT_Face) =
-        (FT_Error(*)(FT_Face)) dlsym(h, "FT_Done_Face");
+        (FT_Error (*)(FT_Face)) dlsym(h, "FT_Done_Face");
     FT_Error (*donelib)(FT_Library) =
-        (FT_Error(*)(FT_Library)) dlsym(h, "FT_Done_FreeType");
+        (FT_Error (*)(FT_Library)) dlsym(h, "FT_Done_FreeType");
     int out = -1;
     FT_Library lib = NULL;
     FT_Face face = NULL;
@@ -93,7 +95,10 @@ static int reference_max_advance(const char *path, int size)
     return out;
 }
 
-static int check_width(Display *d, const char *path, int size, int ref,
+static int check_width(Display *d,
+                       const char *path,
+                       int size,
+                       int ref,
                        int force_fallback)
 {
     FcPattern *pattern = FcPatternCreate();
@@ -114,8 +119,8 @@ static int check_width(Display *d, const char *path, int size, int ref,
     XftFontClose(d, font);
     if (advance == ref)
         return 0;
-    fprintf(stderr, "FAIL %s at %d px: %s advance %d, expected %d\n",
-            path, size, force_fallback ? "fallback" : "FreeType", advance, ref);
+    fprintf(stderr, "FAIL %s at %d px: %s advance %d, expected %d\n", path,
+            size, force_fallback ? "fallback" : "FreeType", advance, ref);
     return 1;
 }
 
@@ -126,9 +131,9 @@ static int test_apple_signature(Display *d, const char *path)
     FILE *input = fopen(path, "rb");
     CHECK(input != NULL);
     unsigned char buf[8192];
-    int is_truetype = fread(buf, 1, 4, input) == 4 &&
-                      (memcmp(buf, "\0\1\0\0", 4) == 0 ||
-                       memcmp(buf, "true", 4) == 0);
+    int is_truetype =
+        fread(buf, 1, 4, input) == 4 &&
+        (memcmp(buf, "\0\1\0\0", 4) == 0 || memcmp(buf, "true", 4) == 0);
     if (!is_truetype) {
         fclose(input);
         puts("  no standalone TrueType source for Apple signature check");
@@ -200,8 +205,8 @@ static int test_exactness(Display *d, const char *name)
         int size = sizes[i];
         int ref = reference_max_advance(picked, size);
         if (ref <= 0) {
-            printf("  FreeType reference unavailable for %s at %d px\n",
-                   picked, size);
+            printf("  FreeType reference unavailable for %s at %d px\n", picked,
+                   size);
             return require_freetype;
         }
 
@@ -324,9 +329,8 @@ int main(void)
         fprintf(stderr, "XOpenDisplay failed\n");
         return 1;
     }
-    int rc =
-        test_clamp() || test_fallback_size(d) || test_font(d, "Sans-12") ||
-        test_font(d, "Monospace-12");
+    int rc = test_clamp() || test_fallback_size(d) || test_font(d, "Sans-12") ||
+             test_font(d, "Monospace-12");
     XCloseDisplay(d);
     if (!rc)
         puts("test-xft-bounds: OK");

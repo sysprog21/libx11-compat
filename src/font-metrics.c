@@ -73,7 +73,9 @@ static void xcFtClose(void *handle)
 static void *xcFtOpen(XcFt *ft)
 {
     static const char *const names[] = {
-        "libfreetype.so.6", "libfreetype.6.dylib", "libfreetype.dylib",
+        "libfreetype.so.6",
+        "libfreetype.6.dylib",
+        "libfreetype.dylib",
         "libfreetype.so",
 #ifdef __APPLE__
         "/opt/homebrew/lib/libfreetype.6.dylib",
@@ -154,7 +156,10 @@ static uint32_t sfntU32(const unsigned char *p)
     return ((uint32_t) sfntU16(p) << 16) | sfntU16(p + 2);
 }
 
-static int readFontBytes(FILE *file, long length, uint64_t offset, void *bytes,
+static int readFontBytes(FILE *file,
+                         long length,
+                         uint64_t offset,
+                         void *bytes,
                          size_t count)
 {
     return offset <= (uint64_t) length && count <= (uint64_t) length - offset &&
@@ -172,8 +177,7 @@ static int sfntAdvance(FILE *file, long length, int size)
     if (!readFontBytes(file, length, 0, header, 12))
         return 0;
     if (memcmp(header, "ttcf", 4) == 0) {
-        if (!sfntU32(header + 8) ||
-            !readFontBytes(file, length, 12, header, 4))
+        if (!sfntU32(header + 8) || !readFontBytes(file, length, 12, header, 4))
             return 0;
         directory = sfntU32(header);
         if (!readFontBytes(file, length, directory, header, 12))
@@ -188,7 +192,8 @@ static int sfntAdvance(FILE *file, long length, int size)
         return 0;
     unsigned int units = 0, advance = 0;
     int outlines = 0;
-    for (unsigned int i = 0; i < tables && !(units && advance && outlines); ++i) {
+    for (unsigned int i = 0; i < tables && !(units && advance && outlines);
+         ++i) {
         unsigned char data[20];
         if (!readFontBytes(file, length, directory + 12 + 16u * i, header, 16))
             return 0;
@@ -211,7 +216,8 @@ static int sfntAdvance(FILE *file, long length, int size)
         return 0;
 
     /* Match FreeType's scalable size metrics: form a 16.16 scale from the
-     * requested 26.6 width, round the scaled advance to 26.6, then to pixels. */
+     * requested 26.6 width, round the scaled advance to 26.6, then to pixels.
+     */
     uint64_t scale = ((uint64_t) size * 64 * 65536 + units / 2) / units;
     uint64_t scaled = (advance * scale + 32768) / 65536;
     uint64_t pixels = (scaled + 32) / 64;

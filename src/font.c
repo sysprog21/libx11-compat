@@ -1305,8 +1305,9 @@ static Bool fontCanRenderText(TTF_Font *font)
     return renderable;
 }
 
-static TTF_Font *recordOpenedPath(TTF_Font *font, const char *path,
-                                 char **openedPath)
+static TTF_Font *recordOpenedPath(TTF_Font *font,
+                                  const char *path,
+                                  char **openedPath)
 {
     if (!openedPath)
         return font;

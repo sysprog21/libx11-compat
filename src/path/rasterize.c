@@ -98,8 +98,13 @@ static Bool emitEvenOddSpans(PathSpanList *out,
     return True;
 }
 
-static Bool rasterizeEdges(const PathEdgeList *edges, int fillRule,
-                           int x0, int y0, int x1, int y1, double sampleOffset,
+static Bool rasterizeEdges(const PathEdgeList *edges,
+                           int fillRule,
+                           int x0,
+                           int y0,
+                           int x1,
+                           int y1,
+                           double sampleOffset,
                            PathSpanList *out)
 {
     if (!edges || !out)
@@ -146,8 +151,10 @@ static Bool rasterizeEdges(const PathEdgeList *edges, int fillRule,
             continue;
         qsort(crossings, crossingCount, sizeof(Crossing), compareCrossing);
         ok = fillRule == WindingRule
-                 ? emitWindingSpans(out, crossings, crossingCount, (int) y, x0, x1)
-                 : emitEvenOddSpans(out, crossings, crossingCount, (int) y, x0, x1);
+                 ? emitWindingSpans(out, crossings, crossingCount, (int) y, x0,
+                                    x1)
+                 : emitEvenOddSpans(out, crossings, crossingCount, (int) y, x0,
+                                    x1);
     }
 
     free(crossings);
@@ -156,7 +163,8 @@ static Bool rasterizeEdges(const PathEdgeList *edges, int fillRule,
     return ok;
 }
 
-Bool pathRasterizeEdges(const PathEdgeList *edges, int fillRule,
+Bool pathRasterizeEdges(const PathEdgeList *edges,
+                        int fillRule,
                         PathSpanList *out)
 {
     /* Region callers continue to sample pixel centers. */
@@ -164,8 +172,12 @@ Bool pathRasterizeEdges(const PathEdgeList *edges, int fillRule,
                           INT_MAX / 2, INT_MAX / 2, 0.5, out);
 }
 
-Bool pathRasterizeEdgesClipped(const PathEdgeList *edges, int fillRule,
-                               int x0, int y0, int x1, int y1,
+Bool pathRasterizeEdgesClipped(const PathEdgeList *edges,
+                               int fillRule,
+                               int x0,
+                               int y0,
+                               int x1,
+                               int y1,
                                PathSpanList *out)
 {
     return rasterizeEdges(edges, fillRule, x0, y0, x1, y1, 0.0, out);

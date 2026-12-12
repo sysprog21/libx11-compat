@@ -1349,8 +1349,8 @@ static void logCurrentGlRenderer(void)
 {
     enum { Renderer = 0x1f01 }; /* GL_RENDERER */
     const unsigned char *(*getString)(unsigned int) =
-        (const unsigned char *(*) (unsigned int))
-            eglApi()->getProcAddress("glGetString");
+        (const unsigned char *(*) (unsigned int) ) eglApi()->getProcAddress(
+            "glGetString");
     const unsigned char *renderer = getString ? getString(Renderer) : NULL;
     if (renderer)
         fprintf(stderr, "GLX snapshot renderer: %s\n", (const char *) renderer);

@@ -2521,7 +2521,8 @@ static int test_eccentric_arc_coverage(Display *display)
     int depth = DefaultDepth(display, DefaultScreen(display));
     Pixmap dest = XCreatePixmap(display, root, SIDE, SIDE, depth);
     Pixmap tile = XCreatePixmap(display, root, TILE_W, TILE_H, depth);
-    CHECK(dest != None && tile != None, "eccentric arc pixmap allocation failed");
+    CHECK(dest != None && tile != None,
+          "eccentric arc pixmap allocation failed");
     GC gc = XCreateGC(display, dest, 0, NULL);
     GC tileGc = XCreateGC(display, tile, 0, NULL);
     CHECK(gc && tileGc, "eccentric arc GC allocation failed");
@@ -2547,8 +2548,8 @@ static int test_eccentric_arc_coverage(Display *display)
                            width, height, 35 * 64, 215 * 64),
                   "eccentric arc fill failed");
 
-            XImage *image = XGetImage(display, dest, 0, 0, SIDE, SIDE,
-                                      AllPlanes, ZPixmap);
+            XImage *image =
+                XGetImage(display, dest, 0, 0, SIDE, SIDE, AllPlanes, ZPixmap);
             CHECK(image != NULL, "eccentric arc readback failed");
             for (int y = 0; y < SIDE; ++y)
                 for (int x = 0; x < SIDE; ++x) {
@@ -2560,7 +2561,8 @@ static int test_eccentric_arc_coverage(Display *display)
                      * columns are near 180 and 0 degrees respectively.
                      * The wide arc samples the 90 and 270 degree sides.
                      * The chord contains the entire crop in both cases.
-                     * Skip the pie boundary where pixel quantization matters. */
+                     * Skip the pie boundary where pixel quantization matters.
+                     */
                     if (!clipped && !chord && axis >= CENTER - 1 &&
                         axis <= CENTER + 1)
                         continue;
@@ -2696,10 +2698,9 @@ static int test_fill_tiled(Display *display)
     /* Xvfb reference coverage for a sloped polygon. Pixel-center sampling
      * moves both edges; X uses integer scanlines for this primitive. */
     static const int polygonXvfbSpans[20][2] = {
-        {0, -1}, {0, -1}, {0, -1}, {12, 16}, {12, 21},
-        {12, 21}, {12, 21}, {12, 21}, {12, 21}, {12, 20},
-        {12, 20}, {12, 20}, {12, 20}, {12, 19}, {11, 19},
-        {14, 19}, {17, 19}, {0, -1}, {0, -1}, {0, -1},
+        {0, -1},  {0, -1},  {0, -1},  {12, 16}, {12, 21}, {12, 21}, {12, 21},
+        {12, 21}, {12, 21}, {12, 20}, {12, 20}, {12, 20}, {12, 20}, {12, 19},
+        {11, 19}, {14, 19}, {17, 19}, {0, -1},  {0, -1},  {0, -1},
     };
     clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
     XSetFillStyle(display, gc, FillTiled);
@@ -2709,8 +2710,8 @@ static int test_fill_tiled(Display *display)
     CHECK(img != NULL, "sloped polygon readback failed");
     for (int y = 0; y < 20; ++y)
         for (int x = 0; x < 24; ++x) {
-            Bool inside = x >= polygonXvfbSpans[y][0] &&
-                          x <= polygonXvfbSpans[y][1];
+            Bool inside =
+                x >= polygonXvfbSpans[y][0] && x <= polygonXvfbSpans[y][1];
             unsigned long want =
                 inside ? tile_expect(tilePx, x, y, -5, 4) : bgPixel;
             CHECK(XGetPixel(img, x, y) == want,
@@ -2977,7 +2978,8 @@ static int test_fill_tiled(Display *display)
     for (int y = 0; y < TILE_H; y++)
         for (int x = 0; x < TILE_W; x++)
             CHECK(XGetPixel(img, x, y) == tile_expect(tilePx, x, y, 0, 0),
-                  "GC copy lost a tile after its pixmap and source GC were freed");
+                  "GC copy lost a tile after its pixmap and source GC were "
+                  "freed");
     XDestroyImage(img);
     XFreeGC(display, refGc);
     XFreePixmap(display, bitmap);
@@ -3132,8 +3134,8 @@ static int test_fill_tiled_limits(Display *display)
             XSetTSOrigin(display, gc, 1, 2);
             XSetArcMode(display, gc, ArcPieSlice);
             XFillArc(display, dest, gc, 20 + k * offset, 20 - k * offset,
-                     120u + k * 65536u, 100u + k * 65536u,
-                     30 * 64 + k * offset, 250 * 64 - k * offset);
+                     120u + k * 65536u, 100u + k * 65536u, 30 * 64 + k * offset,
+                     250 * 64 - k * offset);
             shots[k] = XCreatePixmap(display, root, BIG_DEST, BIG_DEST,
                                      (unsigned) depth);
             XCopyArea(display, dest, shots[k], gc, 0, 0, BIG_DEST, BIG_DEST, 0,
@@ -3151,7 +3153,8 @@ static int test_fill_tiled_limits(Display *display)
                 CHECK(XGetPixel(a, x, y) == XGetPixel(b, x, y),
                       "arc argument differs after wire truncation");
             }
-        CHECK(painted > 2000, "arc argument truncation fixture painted too little");
+        CHECK(painted > 2000,
+              "arc argument truncation fixture painted too little");
         XDestroyImage(a);
         XDestroyImage(b);
         XFreePixmap(display, shots[0]);
@@ -3162,7 +3165,8 @@ static int test_fill_tiled_limits(Display *display)
     XSetFillStyle(display, gc, FillTiled);
     XFillArc(display, dest, gc, 20, 20, 60, 60, INT_MAX, INT_MIN);
     XFillArc(display, dest, gc, 20, 20, 65536u, 60, 0, 360 * 64);
-    img = XGetImage(display, dest, 0, 0, BIG_DEST, BIG_DEST, AllPlanes, ZPixmap);
+    img =
+        XGetImage(display, dest, 0, 0, BIG_DEST, BIG_DEST, AllPlanes, ZPixmap);
     CHECK(img != NULL, "empty arc readback failed");
     for (int y = 0; y < BIG_DEST; y++)
         for (int x = 0; x < BIG_DEST; x++)
@@ -3417,9 +3421,10 @@ static int stroke_case(Display *display,
         for (int y = 0; y < W; y++)
             for (int x = 0; x < W; x++)
                 if ((XGetPixel(r, x, y) != bg) != (covered[y][x] != 0)) {
-                    fprintf(stderr,
-                            "stroke case %s: tiled coverage != solid at %d,%d\n",
-                            name, x, y);
+                    fprintf(
+                        stderr,
+                        "stroke case %s: tiled coverage != solid at %d,%d\n",
+                        name, x, y);
                     XDestroyImage(r);
                     return -1;
                 }
@@ -3427,8 +3432,9 @@ static int stroke_case(Display *display,
     }
 
     if (draw == draw_thin_closed_polyline ||
-        draw == draw_thin_crossing_segments || draw == draw_wide_round_segments ||
-        draw == draw_thin_arcs || draw == draw_wide_arcs)
+        draw == draw_thin_crossing_segments ||
+        draw == draw_wide_round_segments || draw == draw_thin_arcs ||
+        draw == draw_wide_arcs)
         return count;
 
     XRectangle clip = {20, 18, 50, 40};
@@ -3445,8 +3451,8 @@ static int stroke_case(Display *display,
         img = XGetImage(display, dest, 0, 0, W, W, AllPlanes, ZPixmap);
         if (!img)
             return -1;
-        XImage *b = XGetImage(display, dest, W - 1, W - 1, 1, 1, AllPlanes,
-                              ZPixmap);
+        XImage *b =
+            XGetImage(display, dest, W - 1, W - 1, 1, 1, AllPlanes, ZPixmap);
         unsigned long basePx = b ? XGetPixel(b, 0, 0) : 0;
         if (b)
             XDestroyImage(b);
@@ -3524,7 +3530,8 @@ static int test_fill_tiled_strokes(Display *display)
 
     /* Xvfb reference: independent segments apply GXxor twice at a crossing. */
     clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
-    XImage *crossBase = XGetImage(display, dest, 0, 0, 1, 1, AllPlanes, ZPixmap);
+    XImage *crossBase =
+        XGetImage(display, dest, 0, 0, 1, 1, AllPlanes, ZPixmap);
     CHECK(crossBase != NULL, "segment background readback");
     unsigned long crossBg = XGetPixel(crossBase, 0, 0);
     XDestroyImage(crossBase);
@@ -3538,8 +3545,7 @@ static int test_fill_tiled_strokes(Display *display)
     XImage *cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST,
                               AllPlanes, ZPixmap);
     CHECK(cross != NULL, "crossing segment readback");
-    CHECK((XGetPixel(cross, 40, 40) & 0xFFFFFFul) ==
-              (crossBg & 0xFFFFFFul),
+    CHECK((XGetPixel(cross, 40, 40) & 0xFFFFFFul) == (crossBg & 0xFFFFFFul),
           "intersecting segments did not apply XOR twice");
     CHECK((XGetPixel(cross, 30, 40) & 0xFFFFFFul) ==
               ((crossBg ^ tile_expect(tilePx, 30, 40, -3, 5)) & 0xFFFFFFul),
@@ -3558,8 +3564,7 @@ static int test_fill_tiled_strokes(Display *display)
     cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
                       ZPixmap);
     CHECK(cross != NULL, "crossing polyline readback");
-    CHECK((XGetPixel(cross, 40, 40) & 0xFFFFFFul) ==
-              (crossBg & 0xFFFFFFul),
+    CHECK((XGetPixel(cross, 40, 40) & 0xFFFFFFul) == (crossBg & 0xFFFFFFul),
           "nonadjacent polyline crossing did not apply XOR twice");
     CHECK((XGetPixel(cross, 80, 40) & 0xFFFFFFul) ==
               ((crossBg ^ tile_expect(tilePx, 80, 40, -3, 5)) & 0xFFFFFFul),
@@ -3811,9 +3816,9 @@ static int test_fill_tiled_strokes(Display *display)
     CHECK(arcs != NULL, "duplicate arcs readback");
     for (int y = 0; y < STROKE_DEST; ++y)
         for (int x = 0; x < STROKE_DEST; ++x)
-            CHECK((XGetPixel(arcs, x, y) & 0xFFFFFFul) ==
-                      (crossBg & 0xFFFFFFul),
-                  "duplicate arcs did not apply XOR twice");
+            CHECK(
+                (XGetPixel(arcs, x, y) & 0xFFFFFFul) == (crossBg & 0xFFFFFFul),
+                "duplicate arcs did not apply XOR twice");
     XDestroyImage(arcs);
 
     /* Exact thin geometry: a horizontal and a 45 degree line paint exactly
@@ -8211,7 +8216,9 @@ static int test_ewmh_wm_state_initial_property(Display *display)
     if (driver && strcmp(driver, "x11") == 0 && noWm &&
         strcmp(noWm, "1") == 0) {
         checkNativeFullscreen = False;
-        puts("skip ewmh-initial native fullscreen (Xvfb without a window manager)");
+        puts(
+            "skip ewmh-initial native fullscreen (Xvfb without a window "
+            "manager)");
     }
 #endif
     if (checkNativeFullscreen)
@@ -8222,9 +8229,9 @@ static int test_ewmh_wm_state_initial_property(Display *display)
     int actualFormat = 0;
     unsigned long count = 0, remaining = 0;
     unsigned char *state = NULL;
-    CHECK(XGetWindowProperty(display, window, netWmState, 0, 1, False,
-                             XA_ATOM, &actualType, &actualFormat, &count,
-                             &remaining, &state) == Success,
+    CHECK(XGetWindowProperty(display, window, netWmState, 0, 1, False, XA_ATOM,
+                             &actualType, &actualFormat, &count, &remaining,
+                             &state) == Success,
           "ewmh-initial: could not read the mapped window state");
     Bool storedFullscreen = actualType == XA_ATOM && actualFormat == 32 &&
                             count == 1 && state &&
@@ -8236,16 +8243,17 @@ static int test_ewmh_wm_state_initial_property(Display *display)
                           PropModeReplace, NULL, 0),
           "ewmh-initial: empty _NET_WM_STATE rewrite failed");
     state = NULL;
-    CHECK(XGetWindowProperty(display, window, netWmState, 0, 1, False,
-                             XA_ATOM, &actualType, &actualFormat, &count,
-                             &remaining, &state) == Success,
+    CHECK(XGetWindowProperty(display, window, netWmState, 0, 1, False, XA_ATOM,
+                             &actualType, &actualFormat, &count, &remaining,
+                             &state) == Success,
           "ewmh-initial: could not read the cleared window state");
     XFree(state);
     CHECK(count == 0 && remaining == 0,
           "ewmh-initial: empty rewrite left state atoms");
     if (checkNativeFullscreen)
         CHECK(wait_window_flag(sdlWindow, SDL_WINDOW_FULLSCREEN, False),
-              "ewmh-initial: direct _NET_WM_STATE rewrite did not clear SDL state");
+              "ewmh-initial: direct _NET_WM_STATE rewrite did not clear SDL "
+              "state");
 
     XDestroyWindow(display, window);
     return 1;
@@ -9471,8 +9479,9 @@ static int test_windows(Display *display)
 #ifdef LIBX11_COMPAT_SDL3
     decorationFree |= SDL_WINDOW_POPUP_MENU;
 #endif
-    CHECK((SDL_GetWindowFlags(overrideSdl) & decorationFree) != 0,
-          "override-redirect top-level was neither an SDL popup nor borderless");
+    CHECK(
+        (SDL_GetWindowFlags(overrideSdl) & decorationFree) != 0,
+        "override-redirect top-level was neither an SDL popup nor borderless");
 
     Window partialTop =
         XCreateSimpleWindow(display, root, 20, 20, 64, 48, 0, 0, 0);
@@ -11461,11 +11470,12 @@ static int test_selection(Display *display)
      * owner is a descendant destroyed as part of a window tree. */
     Atom primary = XInternAtom(display, "PRIMARY", False);
     Atom secondary = XInternAtom(display, "SECONDARY", False);
-    Atom survivingSelection = XInternAtom(display, "TEST_SURVIVING_SELECTION", False);
+    Atom survivingSelection =
+        XInternAtom(display, "TEST_SURVIVING_SELECTION", False);
     Window selectionParent =
         XCreateSimpleWindow(display, root, 0, 0, 8, 8, 0, 0, 0);
-    Window selectionChild = XCreateSimpleWindow(display, selectionParent, 0, 0,
-                                                4, 4, 0, 0, 0);
+    Window selectionChild =
+        XCreateSimpleWindow(display, selectionParent, 0, 0, 4, 4, 0, 0, 0);
     XSetSelectionOwner(display, primary, selectionChild, CurrentTime);
     XSetSelectionOwner(display, secondary, selectionChild, CurrentTime);
     XSetSelectionOwner(display, survivingSelection, window, CurrentTime);
@@ -11483,9 +11493,11 @@ static int test_selection(Display *display)
     CHECK(XCheckTypedEvent(display, SelectionNotify, &ev) &&
               ev.xselection.property == None &&
               ev.xselection.requestor == window &&
-              ev.xselection.selection == primary && ev.xselection.target == utf8,
+              ev.xselection.selection == primary &&
+              ev.xselection.target == utf8,
           "destroyed owner did not result in a refusing SelectionNotify");
-    Window replacement = XCreateSimpleWindow(display, root, 0, 0, 4, 4, 0, 0, 0);
+    Window replacement =
+        XCreateSimpleWindow(display, root, 0, 0, 4, 4, 0, 0, 0);
     XSetSelectionOwner(display, primary, replacement, CurrentTime);
     CHECK(XGetSelectionOwner(display, primary) == replacement &&
               !XCheckTypedEvent(display, SelectionClear, &ev),

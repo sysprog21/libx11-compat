@@ -242,7 +242,8 @@ static const struct errorMessage {
     const char *format;
     const char *text;
 } errorMessages[] = {
-    {BadRequest, NULL, "BadRequest (invalid request code or no such operation)"},
+    {BadRequest, NULL,
+     "BadRequest (invalid request code or no such operation)"},
     {BadValue,
      "Parameter mismatch: An int parameter was out of range for "
      "request %d!\n",

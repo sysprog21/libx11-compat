@@ -901,10 +901,12 @@ static inline int xc_ConvertPixels(int width,
 #ifdef LIBX11_COMPAT_SDL3
     return SDL_ConvertPixels(width, height, (SDL_PixelFormat) srcFormat, src,
                              srcPitch, (SDL_PixelFormat) dstFormat, dst,
-                             dstPitch) ? 0 : -1;
+                             dstPitch)
+               ? 0
+               : -1;
 #else
-    return SDL_ConvertPixels(width, height, srcFormat, src, srcPitch,
-                             dstFormat, dst, dstPitch);
+    return SDL_ConvertPixels(width, height, srcFormat, src, srcPitch, dstFormat,
+                             dst, dstPitch);
 #endif
 }
 

@@ -9,7 +9,8 @@ int main(void)
         if (XGetErrorText(NULL, code, buffer, sizeof(buffer)) != 0 ||
             strncmp(buffer, "Bad", 3) != 0 || strchr(buffer, '%') ||
             strchr(buffer, '\n')) {
-            fprintf(stderr, "invalid text for core error %d: %s\n", code, buffer);
+            fprintf(stderr, "invalid text for core error %d: %s\n", code,
+                    buffer);
             return 1;
         }
     }

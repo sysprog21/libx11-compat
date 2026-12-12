@@ -4172,7 +4172,8 @@ XModifierKeymap *XNewModifiermap(int keyspermodifier)
         return NULL;
     map->max_keypermod = keyspermodifier;
     if (keyspermodifier > 0) {
-        map->modifiermap = calloc((size_t) 8 * keyspermodifier, sizeof(KeyCode));
+        map->modifiermap =
+            calloc((size_t) 8 * keyspermodifier, sizeof(KeyCode));
         if (!map->modifiermap) {
             free(map);
             return NULL;
