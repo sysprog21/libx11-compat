@@ -11,35 +11,43 @@
 # Usage: glx-snapshot.sh <binary> <out.png>
 # Env:   GLX_EXTRA_LIBS extra colon-separated loader dirs (e.g. ANGLE, Motif libs)
 #        GLX_SNAPSHOT_SECONDS watchdog ceiling in seconds (default 14)
+#        GLX_SNAPSHOT_EXIT_KEYCODE key the demo handles as a clean exit
+#        GLX_SNAPSHOT_RENDERER_PATTERN extended regex required in the demo log
 set -eu
 
 demo=${1:?usage: glx-snapshot.sh <binary> <out.png>}
 shot=${2:?usage: glx-snapshot.sh <binary> <out.png>}
 out=${OUT:-build}
+case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
 seconds=${GLX_SNAPSHOT_SECONDS:-14}
 extra=${GLX_EXTRA_LIBS:-}
+exit_key=${GLX_SNAPSHOT_EXIT_KEYCODE:-}
+renderer=${GLX_SNAPSHOT_RENDERER_PATTERN:-}
+log="$shot.log"
+if [ -n "$renderer" ]; then
+    export LIBX11_COMPAT_GL_RENDERER_LOG=1
+fi
 
 [ -x "$demo" ] || {
     echo "missing $demo" >&2
     exit 1
 }
 
-runner=""
-libpath="$PWD/$out${extra:+:$extra}"
+libpath="$out${extra:+:$extra}"
 case "$(uname -s)" in
     Darwin)
         export DYLD_LIBRARY_PATH="$libpath${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
         export SDL_VIDEODRIVER=dummy
         ;;
     Linux)
-        export LD_LIBRARY_PATH="$libpath${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         if [ -z "${DISPLAY:-}" ]; then
             command -v xvfb-run >/dev/null 2>&1 || {
                 echo "no DISPLAY and no xvfb-run" >&2
                 exit 1
             }
-            runner="xvfb-run -a"
+            exec xvfb-run -a "$0" "$demo" "$shot"
         fi
+        export LD_LIBRARY_PATH="$libpath${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         ;;
     *)
         echo "unsupported OS: $(uname -s)" >&2
@@ -71,6 +79,15 @@ case "$seconds" in
         ;;
 esac
 
+# A keycode is replayed verbatim, so a non-integer would be dropped by the
+# replay parser and leave the run to the full watchdog.
+case "$exit_key" in
+    *[!0-9]*)
+        echo "glx-snapshot: GLX_SNAPSHOT_EXIT_KEYCODE must be an integer, got $exit_key" >&2
+        exit 2
+        ;;
+esac
+
 # The watchdog below (seconds) kills the demo after this many seconds. It must
 # outlast the snapshot delay plus the trailing "delay 200" and some processing
 # margin, or the process dies before the replay ever reaches the snapshot command
@@ -86,23 +103,24 @@ cat >"$replay" <<EOF
 delay $delay_ms
 snapshot $shot
 delay 200
-close latest
 EOF
+if [ -n "$exit_key" ]; then
+    printf 'key %s press\n' "$exit_key" >>"$replay"
+else
+    printf 'close latest\n' >>"$replay"
+fi
 export LIBX11_COMPAT_REPLAY="$replay"
 
 # Apply any caller-supplied preload (the gl4es desktop-GL interposer for Motif
 # GLw; empty for the statically-linked mesa demos) to the demo process only, so
-# it never taints the shell helpers above. It goes AFTER $runner so it wraps the
-# demo, not xvfb-run: xvfb-run is itself a shell script, and preloading gl4es into
-# it corrupts its internals with the interposer's banner. $runner stays unquoted
-# (it must split into "xvfb-run -a"); the LD_PRELOAD value and demo stay quoted so
-# a build path with spaces survives.
+# it never taints the shell helpers. xvfb-run wraps this script on Linux,
+# leaving the watchdog with the demo PID and cleaning up Xvfb after it returns.
 rm -f "$shot"
 if [ -n "${GLX_DEMO_PRELOAD:-}" ]; then
-    $runner env "LD_PRELOAD=$GLX_DEMO_PRELOAD" "$demo" \
-        >/tmp/glx-snapshot-run.log 2>&1 &
+    env "LD_PRELOAD=$GLX_DEMO_PRELOAD" "$demo" \
+        >"$log" 2>&1 &
 else
-    $runner "$demo" >/tmp/glx-snapshot-run.log 2>&1 &
+    "$demo" >"$log" 2>&1 &
 fi
 pid=$!
 
@@ -112,11 +130,22 @@ while [ "$i" -lt "$seconds" ]; do
     sleep 1
     i=$((i + 1))
 done
-kill -9 "$pid" 2>/dev/null || true
-wait "$pid" 2>/dev/null || true
+if [ "$i" -eq "$seconds" ]; then
+    kill -9 "$pid" 2>/dev/null || true
+fi
+status=0
+wait "$pid" 2>/dev/null || status=$?
 
-[ -f "$shot" ] || {
-    echo "FAIL: no snapshot from $demo; see /tmp/glx-snapshot-run.log" >&2
+[ -s "$shot" ] || {
+    echo "FAIL: no snapshot from $demo; see $log" >&2
     exit 1
 }
+if { [ -n "$exit_key" ] || [ -n "$renderer" ]; } && [ "$status" -ne 0 ]; then
+    echo "FAIL: $demo did not exit cleanly (status $status); see $log" >&2
+    exit 1
+fi
+if [ -n "$renderer" ] && ! grep -E -e "^GLX snapshot renderer: $renderer" "$log"; then
+    echo "FAIL: renderer did not match $renderer; see $log" >&2
+    exit 1
+fi
 echo "snapshot: $shot"

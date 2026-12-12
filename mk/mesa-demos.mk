@@ -116,7 +116,7 @@ define mesa_demo_link
 endef
 
 MESA_DEMO_DEPS := $(GL4ES_LIB) $(TARGET) $(UPSTREAM_HEADERS_STAMP) $(MESA_DEMOS_EXPORTS) \
-    $(GL_HDR_FILES)
+    $(GL_HDR_FILES) $(MESA_DEMOS_ANGLE)
 
 # Single-file demos: one static pattern rule over MESA_DEMOS_SIMPLE.
 $(addprefix $(MESA_DEMOS_BUILD_DIR)/,$(MESA_DEMOS_SIMPLE)): $(MESA_DEMOS_BUILD_DIR)/%: \
@@ -155,6 +155,7 @@ check-mesa-demos:
 	$(MAKE) --no-print-directory check-mesa-demos-metal
 
 ## Required ANGLE/Metal run. The pinned ANGLE build only includes Metal.
+## sharedtex exits cleanly on Escape (keycode 27 in the shim).
 check-mesa-demos-metal:
 	$(Q)set -e; \
 	egl="$(abspath $(OUT)/angle/libEGL.dylib)"; \
@@ -165,8 +166,13 @@ check-mesa-demos-metal:
 	$(MAKE) --no-print-directory mesa-demos; \
 	for name in $(MESA_DEMOS_NAMES); do \
 	    echo "  CHECK   mesa-demo $$name"; \
-	    LIBX11_COMPAT_EGL="$$egl" LIBX11_COMPAT_EGL_STRICT=1 \
-	        scripts/run-mesa-demo.sh $$name --snapshot $(OUT)/mesa-demo-$$name.png; \
+	    set --; \
+	    if [ "$$name" = sharedtex ]; then \
+	        set -- GLX_SNAPSHOT_EXIT_KEYCODE=27 \
+	            'GLX_SNAPSHOT_RENDERER_PATTERN=.*ANGLE.*Metal'; \
+	    fi; \
+	    env LIBX11_COMPAT_EGL="$$egl" LIBX11_COMPAT_EGL_STRICT=1 "$$@" \
+	        scripts/run-mesa-demo.sh "$$name" --snapshot "$(OUT)/mesa-demo-$$name.png"; \
 	    $(call MESA_DEMO_ASSERT,$$name); \
 	done
 else
