@@ -30,12 +30,9 @@ ifeq ($(GLX),1)
   CHECK_BINS += $(OUT)/tests/test-glx-link $(OUT)/tests/test-glx-provider \
                 $(OUT)/tests/test-glx-init-fail
 endif
-# The libXaw link test only runs in-process on Linux. The macOS dyld loader
-# hangs before main() while resolving the libXaw -> libXt -> libXmu chain
-# under SDL_VIDEODRIVER=dummy (see TODO.md "Athena widget stack" Tier 1).
-# Until that lockup has a fix, the test binary is still produced via
-# check-link-xaw so the build path is gated, but it is not auto-run on
-# Darwin.
+# check-link-xaw builds the libXaw link test separately. check-unit runs it
+# only on Linux because a macOS run previously hung before main() while
+# loading the libXaw -> libXt -> libXmu chain with SDL_VIDEODRIVER=dummy.
 ifeq ($(UNAME_S),Linux)
   CHECK_BINS += $(OUT)/tests/test-libxaw-link
 endif
