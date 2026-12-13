@@ -26,6 +26,9 @@
 #include "window.h"
 #include "atoms.h"
 
+/* A request accepted locally that needs no server-side action. */
+#define NOOP_SUCCESS(result) return result
+
 int _Xdebug;
 
 /* Saturating 64-bit multiply-add for geometry math. Real Xlib only ever deals
@@ -262,7 +265,7 @@ static void clearXcmsColor(XcmsColor *c)
 
 long XExtendedMaxRequestSize(Display *dpy)
 {
-    WARN_UNIMPLEMENTED;
+    /* There is no BIG-REQUESTS protocol extension in-process. */
     return 0;
 }
 
@@ -274,9 +277,7 @@ Status XAllocColorCells(register Display *dpy,
                         unsigned long *pixels /* LISTofCARD32 */ /* RETURN */,
                         unsigned int ncolors /* CARD16 */)
 {
-    WARN_UNIMPLEMENTED;
-    /* Failure: no cells allocated. Zero caller arrays for counts representable
-     * by the protocol's CARD16 fields; larger counts are invalid. */
+    /* TrueColor cells are read-only. Clear outputs for valid CARD16 counts. */
     if (masks && nplanes < 65536)
         memset(masks, 0, nplanes * sizeof(*masks));
     if (pixels && ncolors < 65536)
@@ -324,8 +325,7 @@ int XSetScreenSaver(register Display *dpy,
                     int prefer_blank,
                     int allow_exp)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 void XUnsetICFocus(XIC ic)
@@ -665,7 +665,6 @@ int XGetScreenSaver(register Display *dpy,
                     int *prefer_blanking,
                     int *allow_exp) /*boolean */
 {
-    WARN_UNIMPLEMENTED;
     /* No screen saver is managed: report it disabled. */
     if (timeout)
         *timeout = 0;
@@ -675,7 +674,7 @@ int XGetScreenSaver(register Display *dpy,
         *prefer_blanking = DontPreferBlanking;
     if (allow_exp)
         *allow_exp = DontAllowExposures;
-    return 0;
+    return 1;
 }
 
 Bool XkbSetDetectableAutoRepeat(Display *dpy, Bool detectable, Bool *supported)
@@ -802,7 +801,7 @@ int XkbTranslateKeySym(Display *dpy,
 
 int XStoreColor(register Display *dpy, Colormap cmap, XColor *def)
 {
-    WARN_UNIMPLEMENTED;
+    /* TrueColor cells are read-only. */
     return 0;
 }
 
@@ -1105,7 +1104,8 @@ int XChangeKeyboardMapping(register Display *dpy,
                            int nkeycodes)
 {
     WARN_UNIMPLEMENTED;
-    return 0;
+    /* Report rejection directly because the SDL mapping is fixed. */
+    return BadImplementation;
 }
 
 static Window childAtIndex(Array *children, size_t index)
@@ -1390,7 +1390,7 @@ Status XQueryBestSize(register Display *dpy,
 
 void XFlushGC(Display *dpy, GC gc)
 {
-    WARN_UNIMPLEMENTED;
+    NOOP_SUCCESS();
 }
 
 Status XQueryBestTile(register Display *dpy,
@@ -1465,8 +1465,7 @@ Colormap XCopyColormapAndFree(register Display *dpy, Colormap src_cmap)
 
 int XRemoveHost(register Display *dpy, XHostAddress *host)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 int XRemoveHosts(register Display *dpy, XHostAddress *hosts, int n)
@@ -1477,14 +1476,12 @@ int XRemoveHosts(register Display *dpy, XHostAddress *hosts, int n)
 
 int XChangeSaveSet(register Display *dpy, Window win, int mode)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 int XAddToSaveSet(register Display *dpy, Window win)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    return XChangeSaveSet(dpy, win, SetModeInsert);
 }
 
 int XSetFillRule(register Display *dpy, register GC gc, int fill_rule)
@@ -1507,14 +1504,12 @@ Status XQueryBestStipple(register Display *dpy,
 
 int XKillClient(register Display *dpy, XID resource)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 int XActivateScreenSaver(register Display *dpy)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 int XDrawText16(register Display *dpy,
@@ -1574,14 +1569,12 @@ int XDrawText16(register Display *dpy,
 
 int XEnableAccessControl(register Display *dpy)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    return XSetAccessControl(dpy, EnableAccess);
 }
 
 int XSetAccessControl(register Display *dpy, int mode)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 /* Convert XcmsColor structures to another format
@@ -1659,7 +1652,7 @@ int XStoreNamedColor(register Display *dpy,
                      unsigned long pixel /* CARD32 */,
                      int flags /* DoRed, DoGreen, DoBlue */)
 {
-    WARN_UNIMPLEMENTED;
+    /* TrueColor cells are read-only. */
     return 0;
 }
 
@@ -1819,7 +1812,7 @@ int XStoreColors(register Display *dpy,
                  XColor *defs,
                  int ncolors)
 {
-    WARN_UNIMPLEMENTED;
+    /* TrueColor cells are read-only. */
     return 0;
 }
 
@@ -1859,7 +1852,7 @@ int XQueryKeymap(register Display *dpy, char keys[32])
 
 unsigned long XDisplayMotionBufferSize(Display *dpy)
 {
-    WARN_UNIMPLEMENTED;
+    /* No motion history is kept. */
     return 0;
 }
 
@@ -1867,14 +1860,13 @@ int XSetPointerMapping(register Display *dpy,
                        _Xconst unsigned char *map,
                        int nmaps)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    /* Accept requests without changing the fixed SDL button mapping. */
+    return MappingSuccess;
 }
 
 int XAddHost(register Display *dpy, XHostAddress *host)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 int XAddHosts(register Display *dpy, XHostAddress *hosts, int n)
@@ -1887,13 +1879,12 @@ int XSetModifierMapping(register Display *dpy,
                         register XModifierKeymap *modifier_map)
 {
     WARN_UNIMPLEMENTED;
-    return 0;
+    return MappingFailed;
 }
 
 int XRemoveFromSaveSet(register Display *dpy, Window win)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    return XChangeSaveSet(dpy, win, SetModeDelete);
 }
 
 int XAllowEvents(register Display *dpy, int mode, Time time)
@@ -1981,8 +1972,12 @@ int XGetPointerMapping(register Display *dpy,
                        unsigned char *map,
                        /* RETURN */ int nmaps)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    /* SDL events map to X buttons 1 through 5, including wheel events. */
+    if (map) {
+        for (int i = 0; i < nmaps && i < Button5; i++)
+            map[i] = i + 1;
+    }
+    return Button5;
 }
 
 Bool XContextDependentDrawing(XFontSet font_set)
@@ -2711,7 +2706,8 @@ int XRebindKeysym(Display *dpy,
                   int nbytes)
 {
     WARN_UNIMPLEMENTED;
-    return 0;
+    /* Report rejection directly because SDL lookup has no keysym overrides. */
+    return BadImplementation;
 }
 
 int XSetIconSizes(Display *dpy,
@@ -2719,8 +2715,7 @@ int XSetIconSizes(Display *dpy,
                   /* typically, root */ XIconSize *list,
                   int count) /* number of items on the list */
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 int XWMGeometry(Display *dpy /* user's display connection */,
@@ -3623,7 +3618,6 @@ XTimeCoord *XGetMotionEvents(register Display *dpy,
                              Time stop,
                              int *nEvents) /* RETURN */
 {
-    WARN_UNIMPLEMENTED;
     /* No motion history is kept. */
     if (nEvents)
         *nEvents = 0;

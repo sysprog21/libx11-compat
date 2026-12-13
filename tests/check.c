@@ -1509,6 +1509,26 @@ static int test_colors(Display *display)
     CHECK(query.red == 0xffff && query.green == 0 && query.blue == 0,
           "XQueryColors decoded ARGB pixels incorrectly");
 
+    CHECK(DefaultVisual(display, DefaultScreen(display))->CLASS_ATTRIBUTE ==
+              TrueColor,
+          "default visual should be TrueColor");
+    unsigned long plane = ~0UL, pixel = ~0UL;
+    CHECK(!XAllocColorCells(display, colormap, False, &plane, 1, &pixel, 1) &&
+              plane == 0 && pixel == 0,
+          "TrueColor unexpectedly allocated writable cells");
+    XColor green = {.green = 0xffff, .flags = DoRed | DoGreen | DoBlue};
+    CHECK(XAllocColor(display, colormap, &green),
+          "read-only color allocation failed");
+    green.pixel = exact.pixel;
+    CHECK(!XStoreColor(display, colormap, &green) &&
+              !XStoreColors(display, colormap, &green, 1) &&
+              !XStoreNamedColor(display, colormap, "green", green.pixel,
+                                green.flags),
+          "TrueColor accepted a write to a read-only cell");
+    CHECK(XQueryColors(display, colormap, &query, 1) && query.red == 0xffff &&
+              query.green == 0 && query.blue == 0,
+          "TrueColor changed a read-only cell");
+
     Window root = RootWindow(display, DefaultScreen(display));
     Pixmap pixmap = XCreatePixmap(
         display, root, 2, 2, DefaultDepth(display, DefaultScreen(display)));

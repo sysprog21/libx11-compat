@@ -32,6 +32,20 @@ int main(void)
     XTimeCoord *ev = XGetMotionEvents(NULL, 0, 0, CurrentTime, &n);
     CHECK(n == 0 && ev == NULL);
     XFree(ev);
+    CHECK(XGetMotionEvents(NULL, 0, 0, CurrentTime, NULL) == NULL);
+    CHECK(XDisplayMotionBufferSize(NULL) == 0);
+
+    const unsigned char swapped[] = {3, 2, 1, 4, 5};
+    unsigned char map[6] = {0};
+    CHECK(XGetPointerMapping(NULL, NULL, 0) == 5);
+    CHECK(XGetPointerMapping(NULL, map, -1) == 5 && map[0] == 0);
+    CHECK(XGetPointerMapping(NULL, map, 2) == 5);
+    CHECK(map[0] == 1 && map[1] == 2 && map[2] == 0);
+    CHECK(XSetPointerMapping(NULL, swapped, sizeof(swapped)) == MappingSuccess);
+    CHECK(XGetPointerMapping(NULL, map, sizeof(map)) == 5);
+    for (int i = 0; i < 5; i++)
+        CHECK(map[i] == i + 1);
+    CHECK(map[5] == 0);
 
     XIconSize *is = XAllocIconSize();
     CHECK(is != NULL);
@@ -55,9 +69,24 @@ int main(void)
         CHECK(keys[i] != 0x5a);
 
     int t = 1, iv = 1, pb = 1, ae = 1;
-    XGetScreenSaver(NULL, &t, &iv, &pb, &ae);
+    CHECK(XSetScreenSaver(NULL, 10, 5, PreferBlanking, AllowExposures) == 1);
+    CHECK(XActivateScreenSaver(NULL) == 1);
+    CHECK(XGetScreenSaver(NULL, &t, &iv, &pb, &ae) == 1);
     CHECK(t == 0 && iv == 0 && pb == DontPreferBlanking &&
           ae == DontAllowExposures);
+    CHECK(XGetScreenSaver(NULL, NULL, NULL, NULL, NULL) == 1);
+    CHECK(XExtendedMaxRequestSize(NULL) == 0);
+
+    CHECK(XAddHost(NULL, NULL) == 1);
+    CHECK(XRemoveHost(NULL, NULL) == 1);
+    CHECK(XEnableAccessControl(NULL) == 1);
+    CHECK(XSetAccessControl(NULL, EnableAccess) == 1);
+    CHECK(XKillClient(NULL, AllTemporary) == 1);
+    XFlushGC(NULL, NULL);
+    CHECK(XSetIconSizes(NULL, None, NULL, 0) == 1);
+    CHECK(XChangeSaveSet(NULL, None, SetModeInsert) == 1);
+    CHECK(XAddToSaveSet(NULL, None) == 1);
+    CHECK(XRemoveFromSaveSet(NULL, None) == 1);
 
     n = 99;
     char *bytes = XFetchBytes(NULL, &n);
