@@ -1,117 +1,342 @@
 diff --git a/lib/Xm/XmString.c b/lib/Xm/XmString.c
-index aed38e37..5a03e807 100644
 --- a/lib/Xm/XmString.c
 +++ b/lib/Xm/XmString.c
-@@ -312,6 +312,14 @@ static int _get_generate_parse_table(XmParseTable *gen_table);
- static const char *WCHAR_T = "WCHAR_T";
- static const XmStringTag TO_UTF8 = "UTF-8";
- 
-+/* Quiet variant of _Xmcsconv: returns NULL on iconv_open failure without
-+ * emitting XmeWarning. Used by the XmStringParse cascade (tag → locale.tag
-+ * → XmFALLBACK_CHARSET) where each non-final step is expected to fail and
-+ * only the final aggregated failure warrants a user-visible warning. */
-+static char *_Xmcsconv_silent(const char *from, const char *to,
-+                              char *text, size_t bytes, size_t *len_out);
-+
-+
- static struct __Xmlocale locale;
+@@ -36,6 +36,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>		/* for strcasecmp */
+ #include <stdarg.h>
+ #include <limits.h>		/* for MB_LEN_MAX */
+ #include <errno.h>
+@@ -278,7 +279,7 @@
+ 				 Boolean	  *non_text_match);
+ static void unparse_text(char **result, int *length, XmTextType output_type,
+                          XmStringComponentType c_type, size_t c_length,
+-                         XtPointer c_value, XmStringTag c_tag);
++                         XtPointer c_value, XmStringTag c_tag, Boolean to_utf8);
+ static Boolean unparse_is_plausible(XmParseMapping pattern);
+ static void unparse_components(char          **result,
+ 			       int            *length,
+@@ -316,92 +317,90 @@
  static XmStringTag *_tag_cache = NULL;
  static size_t _cache_count = 0;
-@@ -404,6 +412,86 @@ again:
- 	return result;
- }
  
-+/* See declaration comment near the top of this file. */
-+static char *_Xmcsconv_silent(const char *from, const char *to,
-+                              char *text, size_t bytes, size_t *len_out)
-+{
-+	iconv_t ic;
-+	char *inbuf, *outbuf, *result;
-+	size_t insz, outsz, used, conv;
-+	char msg[256];
-+#if defined(_LIBICONV_VERSION)
-+	char *_to, *_from;
-+#endif
-+
-+	if (from == XmFONTLIST_DEFAULT_TAG || (from && !strcmp(from, XmFONTLIST_DEFAULT_TAG)))
-+		from = locale.tag;
-+
-+#if defined(_LIBICONV_VERSION)
-+	_to   = XtMalloc(strlen(to) + 9);
-+	_from = XtMalloc(strlen(from) + 9);
-+	sprintf(_to,   "%s//IGNORE", to);
-+	sprintf(_from, "%s//IGNORE", from);
-+	to   = _to;
-+	from = _from;
-+#endif
-+
-+	if ((ic = iconv_open(to, from)) == (iconv_t)-1) {
-+		/* Silent: caller will cascade or warn aggregate. */
+-/**
+- * Character set conversion routine
+- *
+- * Converts \a text from \a from encoding to \a to encoding.
+- *
+- * Returns NULL on conversion failure; converted buffer on success, with
+- * the buffer length optionally returned in *len_out.
++/*
++ * Convert a segment without dropping invalid or unrepresentable bytes.
++ * A missing converter is distinct from invalid input in a known charset.
+  */
+-char *_Xmcsconv(const char *from, const char *to, char *text, size_t bytes, size_t *len_out)
++static char *convert_charset(const char *from, const char *to, char *text,
++                             size_t bytes, size_t *len_out, Boolean warn,
++                             Boolean *unsupported)
+ {
+ 	iconv_t ic;
+-	char *inbuf, *outbuf, *result;
+-	size_t insz, outsz, used, conv;
++	char *result = NULL, *inbuf = text;
++	size_t insz = bytes, used = 0;
++	size_t capacity = bytes < 32 ? 32 : bytes;
++	Boolean flushing = False;
++	int error;
+ 	char msg[256];
+-#if defined(_LIBICONV_VERSION)
+-	char *_to, *_from;
+-#endif
+ 
+-	if (from == XmFONTLIST_DEFAULT_TAG || (from && !strcmp(from, XmFONTLIST_DEFAULT_TAG)))
++	if (len_out)
 +		*len_out = 0;
-+#if defined(_LIBICONV_VERSION)
-+		XtFree(_to);
-+		XtFree(_from);
-+#endif
-+		return NULL;
++	if (unsupported)
++		*unsupported = False;
++	if (!from || !strcmp(from, XmFONTLIST_DEFAULT_TAG))
+ 		from = locale.tag;
+ 
+-#if defined(_LIBICONV_VERSION)
+-	_to   = XtMalloc(strlen(to) + 9);
+-	_from = XtMalloc(strlen(from) + 9);
+-	sprintf(_to,   "%s//IGNORE", to);
+-	sprintf(_from, "%s//IGNORE", from);
+-	to   = _to;
+-	from = _from;
+-#endif
+-
+-	if ((ic = iconv_open(to, from)) == (iconv_t)-1) {
+-		snprintf(msg, sizeof msg, "Could not get converter from '%s' to '%s'",
+-		         from, to);
+-		XmeWarning(NULL, msg);
+-		*len_out = 0;
+-#if defined(_LIBICONV_VERSION)
+-		XtFree(_to);
+-		XtFree(_from);
+-#endif
+-		return NULL;
+-	}
++	/* XmString callers use int lengths and Xt takes a Cardinal size. */
++	if (capacity > INT_MAX) {
++		error = E2BIG;
++		goto failed;
++	}
++	if (!to) {
++		error = EINVAL;
++		goto failed;
++	}
++	ic = iconv_open(to, from);
++	if (ic == (iconv_t)-1) {
++		error = errno;
++		if (unsupported)
++			*unsupported = (error == EINVAL);
++		goto failed;
 +	}
 +
-+	insz   = bytes;
-+	inbuf  = text;
-+	outsz  = 1 + (bytes << 2);
-+	outbuf = XtMalloc(outsz);
-+	result = outbuf;
++	result = XtMalloc(capacity);
++	for (;;) {
++		char *outbuf = result + used;
++		size_t remaining = capacity - used;
++		size_t converted = iconv(ic, flushing ? NULL : &inbuf,
++		                         flushing ? NULL : &insz, &outbuf, &remaining);
 +
-+silent_again:
-+	if ((conv  = iconv(ic, &inbuf, &insz, &outbuf, &outsz)) == (size_t)-1) {
-+		switch (errno) {
-+		case EINVAL:
-+			break;
-+		case E2BIG:
-+			insz   = bytes;
-+			inbuf  = text;
-+			used   = (size_t)(outbuf - result);
-+			outsz += 2 + (outsz >> 2);
-+			result = XtRealloc(result, outsz);
-+			outbuf = result + used;
-+			goto silent_again;
-+		case EILSEQ:
-+			XmeWarning(NULL, "Invalid byte sequence in character set conversion input");
-+			break;
-+		default:
-+			snprintf(msg, sizeof msg, "Error during charset conversion: %s", strerror(errno));
-+			XmeWarning(NULL, msg);
++		used = capacity - remaining;
++		if (converted == 0) {
++			if (flushing) {
++				iconv_close(ic);
++				if (len_out)
++					*len_out = used;
++				return result;
++			}
++			flushing = True;
++			continue;
 +		}
-+
-+		iconv_close(ic);
-+		XtFree(result);
-+#if defined(_LIBICONV_VERSION)
-+		XtFree(_to);
-+		XtFree(_from);
-+#endif
-+		if (len_out) *len_out = 0;
-+		return NULL;
+ 
+-	insz   = bytes;
+-	inbuf  = text;
+-	outsz  = 1 + (bytes << 2);
+-	outbuf = XtMalloc(outsz);
+-	result = outbuf;
+-
+-again:
+-	if ((conv  = iconv(ic, &inbuf, &insz, &outbuf, &outsz)) == (size_t)-1) {
+-		switch (errno) {
+-		case EINVAL: /* Incomplete input sequence */
+-			break;
+-		case E2BIG: /* Our buffer is somehow too small */
+-			insz   = bytes;
+-			inbuf  = text;
+-			used   = (size_t)(outbuf - result);
+-			outsz += 2 + (outsz >> 2);
+-			result = XtRealloc(result, outsz);
+-			outbuf = result + used;
+-			goto again;
+-		case EILSEQ:
+-			XmeWarning(NULL, "Invalid byte sequence in character set conversion input");
++		/* A positive result counts nonreversible conversions. Reject those
++		 * as well as invalid input so substitutions never pass silently. */
++		error = converted == (size_t)-1 ? errno : EILSEQ;
++		if (error != E2BIG || capacity == INT_MAX)
+ 			break;
+-		default:
+-			snprintf(msg, sizeof msg, "Error during charset conversion: %s", strerror(errno));
+-			XmeWarning(NULL, msg);
+-		}
+ 
+-		iconv_close(ic);
+-		XtFree(result);
+-#if defined(_LIBICONV_VERSION)
+-		XtFree(_to);
+-		XtFree(_from);
+-#endif
+-		if (len_out) *len_out = 0;
+-		return NULL;
++		/* Keep the already converted bytes and iconv's shift state. */
++		capacity = capacity > INT_MAX / 2 ? INT_MAX : capacity * 2;
++		result = XtRealloc(result, capacity);
+ 	}
+ 
+ 	iconv_close(ic);
+-#if defined(_LIBICONV_VERSION)
+-	XtFree(_to);
+-	XtFree(_from);
+-#endif
+-	if (len_out) *len_out = (size_t)(outbuf - result);
+-	return result;
++	XtFree(result);
++failed:
++	if (warn) {
++		snprintf(msg, sizeof msg, "Could not convert from '%s' to '%s': %s",
++		         from ? from : "", to ? to : "", strerror(error));
++		XmeWarning(NULL, msg);
 +	}
-+
-+	iconv_close(ic);
-+#if defined(_LIBICONV_VERSION)
-+	XtFree(_to);
-+	XtFree(_from);
-+#endif
-+	if (len_out) *len_out = (size_t)(outbuf - result);
-+	return result;
++	return NULL;
 +}
 +
++char *_Xmcsconv(const char *from, const char *to, char *text, size_t bytes, size_t *len_out)
++{
++	return convert_charset(from, to, text, bytes, len_out, True, NULL);
+ }
+ 
  /**
-  * Create a new XmString
-  */
-@@ -5876,8 +5964,8 @@ static void parse_unmatched(XmString *result, char **ptr,
-      * So, if we can't convert based on the tag, fallback to the locale
-      * charset and further back to the fallback charset (Latin 1).
+@@ -5764,7 +5763,7 @@
+ 	}
+ 
+ 	unparse_text(&pat, &len, type, ptype, pattern->pattern_size,
+-	             pattern->pattern, tag);
++	             pattern->pattern, tag, False);
+ 	result = pat && len && text_size >= (size_t)len &&
+ 	         !memcmp(text, pat, (size_t)len);
+ 	XtFree(pat);
+@@ -5809,38 +5808,38 @@
+       return;
+     }
+ 
+-  if (text_type == XmCHARSET_TEXT && tag && strcmp(tag, TO_UTF8)) {
+-    if (tag == XmFONTLIST_DEFAULT_TAG)
+-      tag = locale.tag;
+-
+-    /**
+-     * The previous behavior blindly assumed that whatever was
+-     * specified in the tag was a charset that was magically compatible
+-     * with the current locale charset. Here, we will attempt to honor
+-     * the specified charset, falling back first to the locale charset,
+-     * and ultimately to our fallback charset (Latin 1).
+-     *
+-     * Since the charset tag annoyingly affects which rendition table
+-     * entry is chosen by default to draw the string, CDE uses this
+-     * (together with the olias font) to indicate that it should be used
+-     * to render certain strings; and that certainly isn't a valid
+-     * charset. I would expect other applications to do similar things;
+-     * although the most ubiquitous case seems to simply be
+-     * XmFONTLIST_DEFAULT_TAG.
+-     *
+-     * So, if we can't convert based on the tag, fallback to the locale
+-     * charset and further back to the fallback charset (Latin 1).
++  if (text_type == XmCHARSET_TEXT && tag &&
++      (!strcasecmp(tag, TO_UTF8) || !strcasecmp(tag, "UTF8"))) {
++    /* Text declared as UTF-8 needs no conversion, so keep its bytes even
++     * when some are invalid instead of losing the whole segment.
       */
 -    if (!(out = _Xmcsconv(tag, TO_UTF8, *ptr, length, &convsz))) {
 -      if (!(out = _Xmcsconv(locale.tag, TO_UTF8, *ptr, length, &convsz)))
-+    if (!(out = _Xmcsconv_silent(tag, TO_UTF8, *ptr, length, &convsz))) {
-+      if (!(out = _Xmcsconv_silent(locale.tag, TO_UTF8, *ptr, length, &convsz)))
-         out = _Xmcsconv(XmFALLBACK_CHARSET, TO_UTF8, *ptr, length, &convsz);
+-        out = _Xmcsconv(XmFALLBACK_CHARSET, TO_UTF8, *ptr, length, &convsz);
++    out = *ptr;
++    outsz = length;
++  } else if (text_type == XmCHARSET_TEXT) {
++    Boolean unsupported;
++    out = convert_charset(tag, TO_UTF8, *ptr, length, &convsz, False,
++                          &unsupported);
++    /*
++     * A tag can name a rendition rather than a charset, and the default tag
++     * declares none. In those cases, try the locale charset and then Latin-1.
++     * Invalid bytes in a declared charset must not be reinterpreted as a
++     * different encoding.
++     */
++    if (unsupported ||
++        (!out && (!tag || !strcmp(tag, XmFONTLIST_DEFAULT_TAG)))) {
++      out = convert_charset(locale.tag, TO_UTF8, *ptr, length, &convsz,
++                            False, NULL);
++      if (!out)
++        out = convert_charset(XmFALLBACK_CHARSET, TO_UTF8, *ptr, length,
++                              &convsz, False, NULL);
      }
+-
++    outsz = (int)convsz;
++  } else if (text_type == XmMULTIBYTE_TEXT) {
++    out = convert_charset(locale.ctype, TO_UTF8, *ptr, length, &convsz,
++                          False, NULL);
+     outsz = (int)convsz;
+   } else {
+-    if (text_type == XmCHARSET_TEXT && tag)
+-      text_type = XmUTF8_TEXT;
+-    unparse_text(&out, &outsz, text_type, ctype, length, *ptr, TO_UTF8);
++    unparse_text(&out, &outsz, text_type, ctype, length, *ptr, NULL, True);
+   }
  
+   if (!out) {
+@@ -5854,7 +5853,8 @@
+     return;
+   }
+ 
+-  if (_XmStrOptimized(tmp) && out != *ptr)
++  /* XmStringComponentCreate copies the text in either representation. */
++  if (out != *ptr)
+     XtFree(out);
+ 
+   *result = XmStringConcatAndFree(*result, tmp);
+@@ -6142,7 +6142,7 @@
+  */
+ static void unparse_text(char **result, int *length, XmTextType output_type,
+                          XmStringComponentType c_type, size_t c_length,
+-                         XtPointer c_value, XmStringTag c_tag)
++                         XtPointer c_value, XmStringTag c_tag, Boolean to_utf8)
+ {
+ 	size_t bufsz = (size_t)c_length, interimsz = 0;
+ 	Boolean noconv, freebuf = False;
+@@ -6158,7 +6158,7 @@
+ 	noconv = noconv || (output_type == XmMULTIBYTE_TEXT && !strcmp(locale.ctype, TO_UTF8));
+ 	if (!noconv && c_type == XmSTRING_COMPONENT_TEXT) {
+ 		if (output_type == XmCHARSET_TEXT || output_type == XmNO_TEXT)
+-			noconv = c_tag && c_tag != TO_UTF8 && !strcmp(c_tag, TO_UTF8);
++			noconv = !to_utf8 && c_tag && (!strcasecmp(c_tag, TO_UTF8) || !strcasecmp(c_tag, "UTF8"));
+ 	}
+ 
+ 	if (noconv) {
+@@ -6169,7 +6169,7 @@
+ 		return;
+ 	}
+ 
+-	if (c_tag == TO_UTF8) {
++	if (to_utf8) {
+ 		to = TO_UTF8;
+ 		switch (c_type) {
+ 		case XmSTRING_COMPONENT_TEXT:        from = locale.tag;   break;
+@@ -6388,22 +6388,22 @@
+ 	              )))
+ 		      unparse_text(result, length, output_type,
+ 		                   XmSTRING_COMPONENT_TEXT,
+-		                   pat->pattern_size, pat->pattern, "UTF-8");
++		                   pat->pattern_size, pat->pattern, "UTF-8", False);
+ 	          break;
+ 	      case XmCHARSET_TEXT:
+ 		      unparse_text(result, length, output_type,
+ 	                       XmSTRING_COMPONENT_TEXT,
+-	                       pat->pattern_size, pat->pattern, NULL);
++	                       pat->pattern_size, pat->pattern, NULL, False);
+ 	          break;
+ 	      case XmMULTIBYTE_TEXT:
+ 	          unparse_text(result, length, output_type,
+ 	                       XmSTRING_COMPONENT_LOCALE_TEXT,
+-	                       pat->pattern_size, pat->pattern, NULL);
++	                       pat->pattern_size, pat->pattern, NULL, False);
+ 	          break;
+ 	      case XmWIDECHAR_TEXT:
+ 	          unparse_text(result, length, output_type,
+ 	                       XmSTRING_COMPONENT_WIDECHAR_TEXT,
+-	                       pat->pattern_size, pat->pattern, NULL);
++	                       pat->pattern_size, pat->pattern, NULL, False);
+ 	          break;
+ 	      }
+ 
+@@ -6478,7 +6478,7 @@
+ 	  /* Text component matches are computed in advance. */
+ 	  if (next_text_match) {
+ 	    unparse_text(&result, &length, output_type,
+-			 c_type, c_length, c_value, _XmStrContTag(&stack_context));
++			 c_type, c_length, c_value, _XmStrContTag(&stack_context), False);
+ 	   }
+ 
+ 	  /* Advance to the next component. */
+@@ -7132,7 +7132,7 @@
+ 	    out     = NULL;
+ 	    *length = 0;
+ 	    unparse_text(&out, (int *)length, text_type, c_type,
+-	                 byte_count, seg_text, _XmStrContTag(context));
++	                 byte_count, seg_text, _XmStrContTag(context), False);
+ 	    *value = out;
+ 	    if (!copy_data) {
+ 	      XtFree(_XmStrContTmpText(context));

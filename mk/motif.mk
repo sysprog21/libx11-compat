@@ -30,6 +30,7 @@ MOTIF_LIBXM := $(OUT)/libXm.so
 MOTIF_LIBMRM := $(OUT)/libMrm.so
 MOTIF_TEST_BINS := $(OUT)/tests/test-motif-link \
                    $(OUT)/tests/test-motif-resources \
+                   $(OUT)/tests/test-motif-xmstring \
                    $(OUT)/tests/test-toolkit-probe
 MOTIF_YACC ?= $(shell if [ -x /opt/homebrew/opt/bison/bin/bison ]; then printf '%s\n' '/opt/homebrew/opt/bison/bin/bison -y'; else printf '%s\n' yacc; fi)
 
@@ -295,6 +296,9 @@ endif
 $(MOTIF_LIBXM) $(MOTIF_LIBMRM): $(MOTIF_STAGE_STAMP)
 	$(Q)test -e $@
 
+$(OUT)/tests/test-motif-xmstring: $(XFT_COMPAT_TARGET)
+$(OUT)/tests/test-motif-xmstring: MOTIF_TEST_LIBS = $(XFT_COMPAT_TARGET)
+
 $(OUT)/tests/test-motif-%: tests/test-motif-%.c $(MOTIF_LIBXM) \
     $(MOTIF_LIBMRM) $(LIBXT_TARGET) $(TARGET)
 	@mkdir -p $(dir $@)
@@ -302,7 +306,7 @@ $(OUT)/tests/test-motif-%: tests/test-motif-%.c $(MOTIF_LIBXM) \
 	$(Q)$(CC) $(CPPFLAGS) $(LIBXT_CPPFLAGS) -I$(MOTIF_BUILD_DIR)/lib \
 	    -I$(MOTIF_SRC_DIR)/lib $(FP_CFLAGS) $(CFLAGS_EXTRA) $< \
 	    $(MOTIF_LIBXM) $(MOTIF_LIBMRM) $(LIBXT_TARGET) $(TARGET) \
-	    $(LDLIBS) $(MOTIF_LIBS) $(LIBXT_TEST_LDFLAGS) $(TEST_LDFLAGS) \
+	    $(MOTIF_TEST_LIBS) $(LDLIBS) $(MOTIF_LIBS) $(LIBXT_TEST_LDFLAGS) $(TEST_LDFLAGS) \
 	    -o $@
 
 $(OUT)/tests/test-toolkit-probe: tests/test-toolkit-probe.c $(MOTIF_LIBXM) \
@@ -326,6 +330,8 @@ check-link-motif: $(MOTIF_TEST_BINS)
 	    printf "$(BLUE)RUN$(RESET) %s\n" "$$test_bin"; \
 	    $(motif_runtime_env) SDL_VIDEODRIVER=dummy $$test_bin; \
 	done
+	$(Q)$(motif_runtime_env) SDL_VIDEODRIVER=dummy \
+	    $(OUT)/tests/test-motif-xmstring --latin1
 
 UI_REPLAY_DISPLAY ?= 121
 UI_REPLAY_GEOMETRY ?= 1280x1024x24

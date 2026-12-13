@@ -599,6 +599,9 @@ jobs:
       - name: Build Motif libXm and libMrm against compat stack
         run: make motif -j"$(nproc)"
 
+      - name: Run Motif link and XmString tests
+        run: make check-link-motif
+
       - name: Build Motif demos
         run: make motif-demos -j"$(nproc)"
 
