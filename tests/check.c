@@ -5769,6 +5769,83 @@ static int test_regions(Display *display)
     return 1;
 }
 
+static int test_send_event_propagation(Display *display)
+{
+    Window root = DefaultRootWindow(display);
+    Window ancestor = XCreateSimpleWindow(display, root, 0, 0, 32, 32, 0, 0, 0);
+    Window parent =
+        XCreateSimpleWindow(display, ancestor, 0, 0, 16, 16, 0, 0, 0);
+    Window child = XCreateSimpleWindow(display, parent, 0, 0, 8, 8, 0, 0, 0);
+    CHECK(ancestor != None && parent != None && child != None,
+          "could not create SendEvent propagation windows");
+
+    XSetWindowAttributes barrier = {.do_not_propagate_mask = ButtonPressMask};
+    XChangeWindowAttributes(display, child, CWDontPropagate, &barrier);
+    barrier.do_not_propagate_mask = ButtonReleaseMask;
+    XChangeWindowAttributes(display, parent, CWDontPropagate, &barrier);
+
+    /* ClientMessage has no intrinsic selection mask. The request supplies the
+     * filter, and its surviving bits carry across every hop.
+     */
+    const long buttons = ButtonPressMask | ButtonReleaseMask;
+    const struct {
+        const char *name;
+        Bool propagate;
+        long sendMask;
+        long childMask;
+        long parentMask;
+        long ancestorMask;
+        Bool delivered;
+    } cases[] = {
+        {"blocked caller mask", True, ButtonPressMask, 0, ButtonPressMask, 0,
+         False},
+        {"blocked bit cannot select parent", True, buttons, 0, ButtonPressMask,
+         0, False},
+        {"surviving bit selects parent before its barrier", True, buttons, 0,
+         ButtonReleaseMask, 0, True},
+        {"successive barriers exhaust the mask", True, buttons, 0, 0, buttons,
+         False},
+        {"unblocked bit reaches ancestor", True, buttons | KeyPressMask, 0, 0,
+         KeyPressMask, True},
+        {"destination selection precedes its barrier", True, ButtonPressMask,
+         ButtonPressMask, 0, 0, True},
+        {"ancestor selection requires propagation", False, ButtonReleaseMask, 0,
+         ButtonReleaseMask, 0, False},
+        {"zero mask reaches destination", True, NoEventMask, 0, 0, 0, True},
+    };
+    Atom message =
+        XInternAtom(display, "_LIBX11_COMPAT_TEST_SEND_EVENT", False);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        XSelectInput(display, child, cases[i].childMask);
+        XSelectInput(display, parent, cases[i].parentMask);
+        XSelectInput(display, ancestor, cases[i].ancestorMask);
+
+        XEvent event = make_event(ClientMessage, child);
+        event.xclient.message_type = message;
+        event.xclient.data.l[0] = (long) i + 1;
+        CHECK(XSendEvent(display, child, cases[i].propagate, cases[i].sendMask,
+                         &event),
+              "XSendEvent failed");
+        XSync(display, False);
+        XEvent received;
+        CHECK(XCheckTypedEvent(display, ClientMessage, &received) ==
+                  cases[i].delivered,
+              cases[i].name);
+        if (cases[i].delivered) {
+            CHECK(received.xclient.send_event &&
+                      received.xclient.window == child &&
+                      received.xclient.message_type == message &&
+                      received.xclient.format == 32 &&
+                      received.xclient.data.l[0] == (long) i + 1,
+                  "XSendEvent altered the ClientMessage payload");
+            CHECK(!XCheckTypedEvent(display, ClientMessage, &received),
+                  "XSendEvent queued a duplicate ClientMessage");
+        }
+    }
+    XDestroyWindow(display, ancestor);
+    return 1;
+}
+
 static int test_events(Display *display)
 {
     Window root = RootWindow(display, DefaultScreen(display));
@@ -6540,7 +6617,25 @@ static int test_events(Display *display)
           "offset SDL key did not target focused parent");
     CHECK(out.xkey.subwindow == offsetPointerChild,
           "offset SDL key did not report child under pointer as subwindow");
+    XSetWindowAttributes keyBarrier = {.do_not_propagate_mask = KeyPressMask};
+    CHECK(XChangeWindowAttributes(display, offsetPointerChild, CWDontPropagate,
+                                  &keyBarrier),
+          "could not set key propagation barrier");
+    CHECK(convertEvent(display, &keyEvent, &out, True) == 0 &&
+              out.xkey.window == offsetPointerParent &&
+              out.xkey.subwindow == None,
+          "explicit focus lost direct key delivery after propagation stopped");
     XSelectInput(display, offsetPointerParent, NoEventMask);
+    CHECK(convertEvent(display, &keyEvent, &out, True) < 0,
+          "unselected focus received a key after propagation stopped");
+    XSetInputFocus(display, PointerRoot, RevertToParent, CurrentTime);
+    CHECK(convertEvent(display, &keyEvent, &out, True) < 0,
+          "key propagated through an unselected child with PointerRoot focus");
+    XSetInputFocus(display, offsetPointerParent, RevertToParent, CurrentTime);
+    keyBarrier.do_not_propagate_mask = NoEventMask;
+    CHECK(XChangeWindowAttributes(display, offsetPointerChild, CWDontPropagate,
+                                  &keyBarrier),
+          "could not clear key propagation barrier");
 
     XSelectInput(display, offsetPointerChild, KeyPressMask);
     XSetInputFocus(display, offsetPointerChild, RevertToParent, CurrentTime);
@@ -6829,9 +6924,17 @@ static int test_events(Display *display)
     CHECK(convertEvent(display, &buttonEvent, &out, True) == 0,
           "SDL button release after probe did not convert");
 
-    Window pointerGrandchild =
-        XCreateSimpleWindow(display, pointerChild, 3, 4, 6, 7, 0, 0, 0);
+    XSetWindowAttributes pointerBarrier = {
+        .do_not_propagate_mask = ButtonPressMask | PointerMotionMask};
+    Window pointerGrandchild = XCreateWindow(
+        display, pointerChild, 3, 4, 6, 7, 0, CopyFromParent, InputOutput,
+        CopyFromParent, CWDontPropagate, &pointerBarrier);
     CHECK(pointerGrandchild != None, "pointer grandchild creation failed");
+    XWindowAttributes barrierAttrs;
+    CHECK(XGetWindowAttributes(display, pointerGrandchild, &barrierAttrs) &&
+              barrierAttrs.do_not_propagate_mask ==
+                  pointerBarrier.do_not_propagate_mask,
+          "create-time do-not-propagate mask did not round-trip");
     CHECK(XMapWindow(display, pointerGrandchild),
           "pointer grandchild map failed");
     SDL_zero(buttonEvent);
@@ -6841,6 +6944,46 @@ static int test_events(Display *display)
     buttonEvent.button.x = 16;
     buttonEvent.button.y = 19;
     buttonEvent.button.button = SDL_BUTTON_LEFT;
+    CHECK(convertEvent(display, &buttonEvent, &out, False) < 0,
+          "button propagated through an unselected grandchild");
+    XSelectInput(display, pointerGrandchild, ButtonPressMask);
+    CHECK(convertEvent(display, &buttonEvent, &out, False) == 0 &&
+              out.xbutton.window == pointerGrandchild,
+          "propagation barrier suppressed a locally selected button");
+    XSelectInput(display, pointerGrandchild, NoEventMask);
+    SDL_zero(hintMotion);
+    hintMotion.type = SDL_MOUSEMOTION;
+    hintMotion.motion.windowID = buttonEvent.button.windowID;
+    hintMotion.motion.x = buttonEvent.button.x;
+    hintMotion.motion.y = buttonEvent.button.y;
+    CHECK(convertEvent(display, &hintMotion, &out, False) < 0,
+          "motion propagated through an unselected grandchild");
+    XEvent sentButton = {0};
+    sentButton.xbutton.type = ButtonPress;
+    sentButton.xbutton.window = pointerGrandchild;
+    CHECK(XSendEvent(display, pointerGrandchild, True, ButtonPressMask,
+                     &sentButton) &&
+              !XCheckTypedWindowEvent(display, pointerGrandchild, ButtonPress,
+                                      &out),
+          "sent button propagated through an unselected grandchild");
+    pointerBarrier.do_not_propagate_mask = KeyPressMask;
+    CHECK(XChangeWindowAttributes(display, pointerGrandchild, CWDontPropagate,
+                                  &pointerBarrier),
+          "could not change the grandchild propagation mask");
+    CHECK(convertEvent(display, &buttonEvent, &out, False) == 0 &&
+              out.xbutton.window == pointerChild,
+          "unrelated key barrier suppressed a device button");
+    CHECK(XSendEvent(display, pointerGrandchild, True, ButtonPressMask,
+                     &sentButton) &&
+              XCheckTypedWindowEvent(display, pointerGrandchild, ButtonPress,
+                                     &out),
+          "unrelated key barrier suppressed a sent button");
+    pointerBarrier.do_not_propagate_mask = NoEventMask;
+    CHECK(XChangeWindowAttributes(display, pointerGrandchild, CWDontPropagate,
+                                  &pointerBarrier) &&
+              XGetWindowAttributes(display, pointerGrandchild, &barrierAttrs) &&
+              barrierAttrs.do_not_propagate_mask == NoEventMask,
+          "clearing do-not-propagate mask did not round-trip");
     CHECK(convertEvent(display, &buttonEvent, &out, True) == 0,
           "SDL nested-child button did not convert");
     CHECK(out.type == ButtonPress && out.xbutton.window == pointerChild,
@@ -6853,10 +6996,6 @@ static int test_events(Display *display)
     CHECK((out.xbutton.state & Button1Mask) == 0,
           "nested ButtonPress state included the newly pressed button");
 
-    SDL_zero(hintMotion);
-    hintMotion.type = SDL_MOUSEMOTION;
-    hintMotion.motion.windowID =
-        SDL_GetWindowID(GET_WINDOW_STRUCT(pointerParent)->sdlWindow);
     hintMotion.motion.x = 18;
     hintMotion.motion.y = 21;
     resetPointerResolveDescentCount();
@@ -6903,6 +7042,32 @@ static int test_events(Display *display)
           "SDL post-release motion did not convert");
     CHECK((out.xmotion.state & Button1Mask) == 0,
           "SDL motion kept Button1 state after release");
+
+    XSelectInput(display, pointerChild, Button1MotionMask);
+    pointerBarrier.do_not_propagate_mask = PointerMotionMask;
+    CHECK(XChangeWindowAttributes(display, pointerGrandchild, CWDontPropagate,
+                                  &pointerBarrier),
+          "could not set drag propagation barrier");
+    buttonEvent.type = SDL_MOUSEBUTTONDOWN;
+    buttonEvent.button.x = hintMotion.motion.x;
+    buttonEvent.button.y = hintMotion.motion.y;
+    CHECK(convertEvent(display, &buttonEvent, &out, True) < 0,
+          "unselected drag press started an implicit grab");
+    CHECK(convertEvent(display, &hintMotion, &out, True) < 0,
+          "PointerMotion barrier let a held-button motion propagate");
+    pointerBarrier.do_not_propagate_mask = NoEventMask;
+    CHECK(XChangeWindowAttributes(display, pointerGrandchild, CWDontPropagate,
+                                  &pointerBarrier) &&
+              convertEvent(display, &hintMotion, &out, True) == 0 &&
+              out.xmotion.window == pointerChild &&
+              (out.xmotion.state & Button1Mask),
+          "held-button motion did not propagate after clearing the barrier");
+    buttonEvent.type = SDL_MOUSEBUTTONUP;
+    CHECK(convertEvent(display, &buttonEvent, &out, True) < 0,
+          "unselected drag release converted");
+    XSelectInput(
+        display, pointerChild,
+        ButtonPressMask | ButtonReleaseMask | PointerMotionMask | KeyPressMask);
 
     Window stalePressWindow =
         XCreateSimpleWindow(display, root, 180, 0, 30, 30, 0, 0, 0);
@@ -17568,6 +17733,7 @@ int main(void)
     run_test("images", test_images);
     run_test("path_accelerator", test_path_accelerator);
     run_test("regions", test_regions);
+    run_test("send_event_propagation", test_send_event_propagation);
     run_test("events", test_events);
     run_test("event_window_gravity", test_event_window_gravity);
     run_test("grab_release_on_unviewable", test_grab_release_on_unviewable);

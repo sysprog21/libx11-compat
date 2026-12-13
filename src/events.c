@@ -1943,6 +1943,11 @@ static Window selectPointerEventWindow(Display *display,
     Window eventWindow = deepest;
     while (eventWindow != None && eventWindow != SCREEN_WINDOW &&
            !windowSelectsAny(eventWindow, mask)) {
+        /* A core device event stops on any matching bit, including one of the
+         * several active filters for a motion with held buttons.
+         */
+        if (GET_WINDOW_STRUCT(eventWindow)->doNotPropagateMask & mask)
+            return None;
         eventWindow = GET_PARENT(eventWindow);
     }
     if (eventWindow == None || !windowSelectsAny(eventWindow, mask))
@@ -3536,6 +3541,33 @@ static Window resolveKeyboardFocusWindow(Display *display)
     return eventWindow;
 }
 
+/* Find the focus window's child under the pointer. A propagation barrier
+ * applies only inside that subtree and only before any window selects the key.
+ */
+static Window keySourceChild(Window focus,
+                             Window deepest,
+                             long mask,
+                             Bool *blocked)
+{
+    Bool barrier = False;
+    *blocked = False;
+    for (Window child = deepest; child != None && child != focus;) {
+        WindowStruct *ws = GET_WINDOW_STRUCT(child);
+        if (ws->eventMask & mask)
+            mask = NoEventMask;
+        if (ws->doNotPropagateMask & mask) {
+            barrier = True;
+            mask = NoEventMask;
+        }
+        if (ws->parent == focus) {
+            *blocked = barrier;
+            return child;
+        }
+        child = ws->parent;
+    }
+    return None;
+}
+
 /* Shared by convertEvent and the per-event handlers split out of it: stamp the
  * fields every XEvent carries. Defined once at file scope so a handler and its
  * caller cannot disagree about what "standard values" means.
@@ -4667,16 +4699,37 @@ int convertEventBehind(Display *display,
         PointerHit keyHit =
             resolvePointerHit(xEvent->xkey.root, sdlKeyWindow,
                               xEvent->xkey.x_root, xEvent->xkey.y_root, False);
+        Bool useFocus = keyboardGrabWindow != None
+                            ? eventWindow != keyboardGrabWindow
+                            : passiveGrabWindow == None;
+        long keyMask = type == KeyPress ? KeyPressMask : KeyReleaseMask;
+        Bool blocked = False;
+        Window child =
+            useFocus
+                ? keySourceChild(eventWindow, keyHit.deepest, keyMask, &blocked)
+                : directChildFromDeepest(eventWindow, keyHit.deepest);
+        if (blocked) {
+            if (keyboardGrabWindow != None) {
+                eventWindow = keyboardGrabWindow;
+                child = directChildFromDeepest(eventWindow, keyHit.deepest);
+                blocked = False;
+            } else if (getKeyboardFocusKind() != FocusKindWindow ||
+                       !windowSelectsAny(eventWindow, keyMask)) {
+                return -1;
+            } else {
+                /* An explicit focus still receives the key directly. */
+                child = None;
+            }
+        }
         xEvent->xkey.window = eventWindow;
         xEvent->xkey.time = XC_EVENT_TIME_MS(sdlEvent->key.timestamp);
         translateRootPointToWindow(display, SCREEN_WINDOW, eventWindow,
                                    xEvent->xkey.x_root, xEvent->xkey.y_root,
                                    &xEvent->xkey.x, &xEvent->xkey.y);
-        xEvent->xkey.subwindow =
-            directChildFromDeepest(eventWindow, keyHit.deepest);
-        if (xEvent->xkey.subwindow == None)
-            xEvent->xkey.subwindow = getDirectChildContainingPoint(
-                eventWindow, xEvent->xkey.x, xEvent->xkey.y);
+        if (child == None && !blocked)
+            child = getDirectChildContainingPoint(eventWindow, xEvent->xkey.x,
+                                                  xEvent->xkey.y);
+        xEvent->xkey.subwindow = child;
         // xEvent->xkey.keycode = (unsigned int) sdlEvent->key.keysym.scancode;
         xEvent->xkey.same_screen = True;
         break;
@@ -5503,6 +5556,13 @@ Status XSendEvent(Display *display,
             GET_PARENT(eventWindow) == None) {
             return 1;
         }
+
+        /* SendEvent propagates the remaining request mask regardless of the
+         * event payload type.
+         */
+        event_mask &= ~GET_WINDOW_STRUCT(eventWindow)->doNotPropagateMask;
+        if (event_mask == NoEventMask)
+            return 1;
         eventWindow = GET_PARENT(eventWindow);
     }
     event_send->xany.send_event = True;

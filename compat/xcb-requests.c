@@ -352,13 +352,7 @@ static uint8_t validateAttributes(uint32_t mask,
         *errorValue = attributes->event_mask;
         return XCB_VALUE;
     }
-    const uint32_t validDoNotPropagate =
-        XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE |
-        XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE |
-        XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_BUTTON_1_MOTION |
-        XCB_EVENT_MASK_BUTTON_2_MOTION | XCB_EVENT_MASK_BUTTON_3_MOTION |
-        XCB_EVENT_MASK_BUTTON_4_MOTION | XCB_EVENT_MASK_BUTTON_5_MOTION |
-        XCB_EVENT_MASK_BUTTON_MOTION;
+    const uint32_t validDoNotPropagate = DO_NOT_PROPAGATE_EVENT_MASK;
     if ((mask & XCB_CW_DONT_PROPAGATE) &&
         ((uint32_t) attributes->do_not_propagate_mask & ~validDoNotPropagate)) {
         *errorValue = attributes->do_not_propagate_mask;

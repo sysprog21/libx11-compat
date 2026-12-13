@@ -447,6 +447,37 @@ int main(int argc, char **argv)
 
     Display *display = XtDisplay(shell);
     Window window = XtWindow(shell);
+    XWindowAttributes labelAttrs;
+    const long motifBarrier = ButtonPressMask | ButtonReleaseMask |
+                              KeyPressMask | KeyReleaseMask | PointerMotionMask;
+    if (!XGetWindowAttributes(display, XtWindow(label), &labelAttrs) ||
+        labelAttrs.do_not_propagate_mask != motifBarrier) {
+        fprintf(stderr, "Motif label propagation mask did not round-trip\n");
+        XtDestroyWidget(shell);
+        return 1;
+    }
+    XWindowAttributes shellAttrs;
+    if (!XGetWindowAttributes(display, window, &shellAttrs)) {
+        XtDestroyWidget(shell);
+        return 1;
+    }
+    XSelectInput(display, window, shellAttrs.your_event_mask | ButtonPressMask);
+    XSelectInput(display, XtWindow(label),
+                 labelAttrs.your_event_mask & ~ButtonPressMask);
+    XEvent sentButton = {0};
+    XEvent receivedButton;
+    sentButton.xbutton.type = ButtonPress;
+    sentButton.xbutton.window = XtWindow(label);
+    if (!XSendEvent(display, XtWindow(label), True, ButtonPressMask,
+                    &sentButton) ||
+        XCheckTypedWindowEvent(display, XtWindow(label), ButtonPress,
+                               &receivedButton)) {
+        fprintf(stderr, "Motif label let an unselected button propagate\n");
+        XtDestroyWidget(shell);
+        return 1;
+    }
+    XSelectInput(display, XtWindow(label), labelAttrs.your_event_mask);
+    XSelectInput(display, window, shellAttrs.your_event_mask);
     XSync(display, False);
     XImage *image =
         XGetImage(display, window, 0, 0, 32, 32, AllPlanes, ZPixmap);
