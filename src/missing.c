@@ -686,20 +686,7 @@ Bool XkbSetDetectableAutoRepeat(Display *dpy, Bool detectable, Bool *supported)
     return True;
 }
 
-/* Synthetic XKB extension codes. libx11-compat does not implement a real XKB
- * protocol, but Motif / GTK / xfreerdp probe XkbUseExtension and
- * XkbQueryExtension before any keyboard work. Reporting "available" with
- * consistent base codes from both probes keeps the downstream dispatch logic
- * happy; the actual XKB requests are still WARN_UNIMPLEMENTED stubs.
- *
- * The opcode/event/error bases are chosen above the core-protocol ranges so a
- * caller doing event.type - eventBase math does not collide with X core events
- * (0..34).
- */
-#define XKB_SYNTHETIC_OPCODE 135
-#define XKB_SYNTHETIC_EVENT_BASE 85
-#define XKB_SYNTHETIC_ERROR_BASE 137
-
+/* Toolkits probe for XKB before using the shim's synthetic keyboard support. */
 Bool XkbUseExtension(Display *dpy, int *major_rtrn, int *minor_rtrn)
 {
     (void) dpy;
@@ -717,18 +704,10 @@ Bool XkbQueryExtension(Display *dpy,
                        int *majorRtrn,
                        int *minorRtrn)
 {
-    (void) dpy;
-    if (opcodeReturn)
-        *opcodeReturn = XKB_SYNTHETIC_OPCODE;
-    if (eventBaseReturn)
-        *eventBaseReturn = XKB_SYNTHETIC_EVENT_BASE;
-    if (errorBaseReturn)
-        *errorBaseReturn = XKB_SYNTHETIC_ERROR_BASE;
-    if (majorRtrn)
-        *majorRtrn = XkbMajorVersion;
-    if (minorRtrn)
-        *minorRtrn = XkbMinorVersion;
-    return True;
+    if (!XQueryExtension(dpy, XkbName, opcodeReturn, eventBaseReturn,
+                         errorBaseReturn))
+        return False;
+    return XkbUseExtension(dpy, majorRtrn, minorRtrn);
 }
 
 /* TkX11 (and other XKB-aware toolkits) open their connection through

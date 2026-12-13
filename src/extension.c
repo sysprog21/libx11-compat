@@ -3,22 +3,39 @@
 #include <string.h>
 #include <X11/Xlib.h>
 #include <X11/Xlibint.h>
+#include <X11/extensions/XKB.h>
 #include <X11/extensions/shape.h>
 #include <X11/extensions/xtestconst.h>
 #include "extension.h"
 #include "util.h"
 
-/* Built-in extensions get fixed protocol codes assigned by hand in
- * XQueryExtension below: SHAPE (opcode 129, event 64, error 128), MIT-SHM
- * (opcode 130, event 128, error 129), XTEST (opcode 132), plus synthetic XKB
- * from missing.c (opcode 135, event 85, error 137). XAddExtension hands
- * app-registered extensions auto-assigned codes; base them past the highest
- * built-in in each class so the two schemes never overlap. Bump these if a new
- * built-in is added above them.
+/* XAddExtension hands app-registered extensions auto-assigned codes. Start
+ * beyond the highest built-in in each class so the two schemes never overlap.
+ * Raise these bounds if a new built-in uses a higher code.
  */
 #define BUILTIN_EXT_OPCODE_MAX 135
 #define BUILTIN_EXT_EVENT_MAX 128
 #define BUILTIN_EXT_ERROR_MAX 137
+
+/* GLX is intentionally absent. Generic discovery sends some toolkits down the
+ * GLX protocol path, which this shim cannot support. Apps can probe the
+ * provider-aware GLX layer with glXQueryExtension.
+ */
+static const struct {
+    const char *name;
+    int opcode;
+    int eventBase;
+    int errorBase;
+} builtinExtensions[] = {
+    {SHAPENAME, 129, 64, 128},
+    /* Match XShmGetEventBase so both queries agree on ShmCompletion. The error
+     * base is advisory and distinct from SHAPE's.
+     */
+    {"MIT-SHM", 130, 128, 129},
+    {XTestExtensionName, 132, 0, 0},
+    /* Synthetic XKB codes above the core protocol ranges. */
+    {XkbName, 135, 85, 137},
+};
 
 static _XExtension *findExtension(Display *display, int extension)
 {
@@ -87,45 +104,15 @@ Bool XQueryExtension(Display *display,
                      int *first_error_return)
 {
     (void) display;
-    /* Deliberately do NOT advertise "GLX" here. Apps that want our GLX layer
-     * use glXQueryExtension (which is provider-aware). Reporting GLX present
-     * through the generic probe steers real toolkits into a GLX-protocol path:
-     * on any host with real GL/GLX loaded in-process (node11 has a system
-     * libEGL) that path issues X_GLXGetVisualConfigs and dies. Never break
-     * userspace.
-     */
-    if (name && !strcmp(name, SHAPENAME)) {
+    for (size_t i = 0; name && i < ARRAY_LENGTH(builtinExtensions); i++) {
+        if (strcmp(name, builtinExtensions[i].name) != 0)
+            continue;
         if (major_opcode_return)
-            *major_opcode_return = 129;
+            *major_opcode_return = builtinExtensions[i].opcode;
         if (first_event_return)
-            *first_event_return = 64;
+            *first_event_return = builtinExtensions[i].eventBase;
         if (first_error_return)
-            *first_error_return = 128;
-        return True;
-    }
-    if (name && !strcmp(name, XTestExtensionName)) {
-        if (major_opcode_return)
-            *major_opcode_return = 132;
-        if (first_event_return)
-            *first_event_return = 0;
-        if (first_error_return)
-            *first_error_return = 0;
-        return True;
-    }
-    /* Stay coherent with the per-extension entry points in src/xshm.c:
-     * XShmQueryExtension reports MIT-SHM present, so probing the generic name
-     * must agree. The event base matches XShmGetEventBase (128) so
-     * ShmCompletion derives to one value from either path. The error base is
-     * advisory (this shim never dispatches extension errors), but must stay
-     * distinct from SHAPE's 128, so MIT-SHM gets 129.
-     */
-    if (name && !strcmp(name, "MIT-SHM")) {
-        if (major_opcode_return)
-            *major_opcode_return = 130;
-        if (first_event_return)
-            *first_event_return = 128;
-        if (first_error_return)
-            *first_error_return = 129;
+            *first_error_return = builtinExtensions[i].errorBase;
         return True;
     }
 
@@ -137,6 +124,36 @@ Bool XQueryExtension(Display *display,
     if (first_error_return)
         *first_error_return = 0;
     return False;
+}
+
+char **XListExtensions(Display *display, int *nextensions_return)
+{
+    (void) display;
+    if (nextensions_return)
+        *nextensions_return = 0;
+
+    size_t count = ARRAY_LENGTH(builtinExtensions);
+    char **list = calloc(count + 1, sizeof(*list));
+    if (!list)
+        return NULL;
+
+    for (size_t i = 0; i < count; i++) {
+        list[i] = strdup(builtinExtensions[i].name);
+        if (!list[i]) {
+            XFreeExtensionList(list);
+            return NULL;
+        }
+    }
+
+    if (nextensions_return)
+        *nextensions_return = count;
+    return list;
+}
+
+int XFreeExtensionList(char **list)
+{
+    XFreeStringList(list);
+    return 1;
 }
 
 Bool XFixesQueryExtension(Display *dpy,

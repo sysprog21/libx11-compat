@@ -10954,6 +10954,30 @@ static int test_extensions(Display *display)
     CHECK(XkbQueryExtension(display, &xkbOpcode, &xkbEvent, &xkbError,
                             &xkbMajor, &xkbMinor),
           "XkbQueryExtension must report supported");
+    CHECK(XQueryExtension(display, XkbName, &major, &event, &error) &&
+              major == xkbOpcode && event == xkbEvent && error == xkbError,
+          "Generic and dedicated XKB extension codes disagree");
+
+    const char *const expected[] = {SHAPENAME, "MIT-SHM", "XTEST", XkbName};
+    int count = 0;
+    char **names = XListExtensions(display, &count);
+    CHECK(names != NULL, "XListExtensions returned NULL");
+    CHECK(count == (int) ARRAY_LENGTH(expected) && names[count] == NULL,
+          "XListExtensions returned an incorrect count or terminator");
+    for (int i = 0; i < count; i++)
+        CHECK(names[i] != NULL &&
+                  XQueryExtension(display, names[i], NULL, NULL, NULL),
+              "A listed extension did not round-trip through XQueryExtension");
+
+    for (int i = 0; i < count; i++) {
+        int matches = 0;
+        for (int j = 0; j < count; j++)
+            matches += strcmp(expected[i], names[j]) == 0;
+        CHECK(matches == 1,
+              "Expected extension missing or listed more than once");
+    }
+    CHECK(XFreeExtensionList(names) == 1, "XFreeExtensionList failed");
+    CHECK(XFreeExtensionList(NULL) == 1, "XFreeExtensionList rejected NULL");
 
     /* MIT-SHM holds the highest built-in event base; derive the bound from it
      * rather than a literal so a reserve bump cannot silently invalidate this.
