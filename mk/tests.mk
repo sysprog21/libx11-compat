@@ -164,6 +164,7 @@ $(eval $(call raster_reference,dashed-polyline,probe-polygon-reference,-DPROBE_D
 $(eval $(call raster_reference,wide-patterns,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_PATTERNS))
 $(eval $(call raster_reference,wide-dashed-groups,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_PATTERNS -DPROBE_WIDE_DASHED_GROUPS))
 $(eval $(call raster_reference,wide-joins,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_JOINS))
+$(eval $(call raster_reference,bitmap,test-bitmap-file))
 
 $(XCB_REFERENCE_BIN): tests/probe-system-xcb.c | $(OUT)
 	@mkdir -p $(dir $@)

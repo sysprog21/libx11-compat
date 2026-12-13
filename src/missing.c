@@ -3235,7 +3235,7 @@ int XWriteBitmapFile(Display *display,
     return BitmapSuccess;
 }
 
-static int readBitmapHex(FILE *f, int *out)
+static int readBitmapHex(FILE *f, Bool isShort, uint16_t *out)
 {
     int c;
     /* skip whitespace and separators */
@@ -3252,8 +3252,9 @@ static int readBitmapHex(FILE *f, int *out)
             *out = 0;
             return 1;
         }
-        int value = 0;
-        int digits = 0;
+        uint16_t value = 0;
+        Bool gotDigits = False;
+        int byteDigits = 0;
         while ((c = fgetc(f)) != EOF) {
             int v = -1;
             if (c >= '0' && c <= '9')
@@ -3262,15 +3263,18 @@ static int readBitmapHex(FILE *f, int *out)
                 v = 10 + c - 'a';
             else if (c >= 'A' && c <= 'F')
                 v = 10 + c - 'A';
-            else
+            else {
+                if (isShort)
+                    ungetc(c, f);
                 break;
-            value = (value << 4) | v;
-            digits++;
-            if (digits >= 2)
+            }
+            value = (uint16_t) ((value << 4) | v);
+            gotDigits = True;
+            if (!isShort && ++byteDigits == 2)
                 break;
         }
         *out = value;
-        return digits > 0;
+        return gotDigits;
     }
     return 0;
 }
@@ -3322,6 +3326,7 @@ int XReadBitmapFileData(_Xconst char *filename,
     int xh = -1, yh = -1;
     char line[512];
     long bitsOffset = -1;
+    Bool isShort = False;
     while (fgets(line, sizeof(line), f)) {
         unsigned int v;
         char *p;
@@ -3337,6 +3342,10 @@ int XReadBitmapFileData(_Xconst char *filename,
                    sscanf(p, "y_hot %u", &v) == 1) {
             yh = (int) v;
         } else if (strstr(line, "_bits[]") || strstr(line, "bits[]")) {
+            char storage[16], type[16];
+            isShort = sscanf(line, "%15s %15s", storage, type) == 2 &&
+                      strcmp(storage, "static") == 0 &&
+                      strcmp(type, "short") == 0;
             char *brace = strchr(line, '{');
             if (brace) {
                 bitsOffset =
@@ -3367,23 +3376,25 @@ int XReadBitmapFileData(_Xconst char *filename,
         fclose(f);
         return BitmapNoMemory;
     }
-    size_t read = 0;
-    for (size_t i = 0; i < total; i++) {
-        int byte = 0;
-        if (!readBitmapHex(f, &byte))
-            break;
-        bits[i] = (unsigned char) byte;
-        read = i + 1;
+
+    /* X10 stores each row in 16-bit words, low byte first. If the packed row
+     * has an odd byte count, the last word's high byte is padding.
+     */
+    size_t bytesPerValue = isShort ? 2 : 1;
+    for (size_t offset = 0; offset < total; offset += bytesPerRow) {
+        for (size_t col = 0; col < bytesPerRow; col += bytesPerValue) {
+            uint16_t value;
+            if (!readBitmapHex(f, isShort, &value)) {
+                free(bits);
+                fclose(f);
+                return BitmapFileInvalid;
+            }
+            bits[offset + col] = (unsigned char) value;
+            if (isShort && col + 1 < bytesPerRow)
+                bits[offset + col + 1] = (unsigned char) (value >> 8);
+        }
     }
     fclose(f);
-    if (read < total) {
-        /* Short data: the file declared an X-by-Y bitmap but ran out of hex
-         * bytes before filling it. Reporting BitmapSuccess here would leave the
-         * caller drawing uninitialized regions.
-         */
-        free(bits);
-        return BitmapFileInvalid;
-    }
     *width = w;
     *height = h;
     *data = bits;
