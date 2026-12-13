@@ -11,7 +11,7 @@ CHECK_BINS := $(OUT)/tests/check $(OUT)/tests/symbol-coverage \
               $(OUT)/tests/test-xi-link \
               $(OUT)/tests/test-libxpm-link \
               $(OUT)/tests/test-xft-link \
-              $(OUT)/tests/test-xft-bounds \
+              $(OUT)/tests/test-xft-bounds $(OUT)/tests/test-font-index \
               $(OUT)/tests/test-xlibint-link \
               $(OUT)/tests/test-xtest
 ifeq ($(XCB),1)
@@ -202,6 +202,9 @@ check-unit: $(CHECK_BINS)
 		printf "$(BLUE)RUN$(RESET) %s\n" "$$test_bin"; \
 		$(TEST_RUNTIME_ENV) SDL_VIDEODRIVER=dummy LIBX11_COMPAT_STATE_SNAPSHOT_TIMEOUT_SEC=2 $$test_bin; \
 	done
+	@printf "$(BLUE)RUN$(RESET) %s (SDL-only coverage)\n" "$(OUT)/tests/test-font-index"
+	$(Q)env -u LIBX11_COMPAT_REQUIRE_FREETYPE $(TEST_RUNTIME_ENV) SDL_VIDEODRIVER=dummy \
+	    LIBX11_COMPAT_NO_FREETYPE=1 $(OUT)/tests/test-font-index
 	@printf "$(BLUE)RUN$(RESET) tests/check-api-symbols.py\n"
 	$(Q)LIBX11_COMPAT_GLX=$(GLX) $(PYTHON) tests/check-api-symbols.py $(TARGET) tests/api-symbols.txt
 	@printf "$(BLUE)RUN$(RESET) tests/check-host-link-audit.py\n"
@@ -378,7 +381,7 @@ $(OUT)/tests/test-xi-link: tests/test-xi-link.c $(XI_COMPAT_TARGET) $(TARGET)
 	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) $< \
 	    $(XI_COMPAT_TARGET) $(TARGET) $(LDLIBS) $(TEST_LDFLAGS) -o $@
 
-$(OUT)/tests/test-xft-link $(OUT)/tests/test-xft-bounds: $(OUT)/tests/%: tests/%.c $(XFT_COMPAT_TARGET) $(TARGET)
+$(OUT)/tests/test-xft-link $(OUT)/tests/test-xft-bounds $(OUT)/tests/test-font-index: $(OUT)/tests/%: tests/%.c $(XFT_COMPAT_TARGET) $(TARGET)
 	@mkdir -p $(dir $@)
 	@echo "  CC      $<"
 	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) $< \

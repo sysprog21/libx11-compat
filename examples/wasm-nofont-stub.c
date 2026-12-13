@@ -43,6 +43,12 @@ TTF_Font *TTF_OpenFont(const char *file, int ptsize)
     return NULL;
 }
 
+TTF_Font *TTF_OpenFontIndex(const char *file, int ptsize, long index)
+{
+    (void) index;
+    return TTF_OpenFont(file, ptsize);
+}
+
 void TTF_CloseFont(TTF_Font *font)
 {
     (void) font;

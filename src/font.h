@@ -8,33 +8,102 @@
 extern void freeFontStorage(void);
 Bool initFontStorage(void);
 
-/* Open a TTF font for `familyHint` at `size`, sharing the same per-family
+typedef enum {
+    COMPAT_FONT_OVERRIDE,
+    COMPAT_FONT_BUNDLED,
+    COMPAT_FONT_HOST,
+} CompatFontSource;
+
+typedef struct {
+    Uint32 first;
+    Uint32 last;
+} CompatFontRange;
+
+#define DEFAULT_FONT_SIZE 10
+#define COMPAT_FONT_SAMPLE_FIRST 0x20u
+#define COMPAT_FONT_SAMPLE_LIMIT 0x400u
+
+typedef struct {
+    const char *filePath;
+    const char *family;
+    const char *style;
+    int index;
+    int weight;
+    int slant;
+    int width;
+    int spacing;
+    Bool scalable;
+    CompatFontSource source;
+    const CompatFontRange *ranges; /* Sorted, disjoint Unicode ranges. */
+    size_t rangeCount;
+    Bool sampledCoverage; /* Only the sample interval has been checked. */
+    const int *pixelSizes;
+    size_t sizeCount;
+
+    /* Position of the family in each CompatFallbackFamily probe list, so Xft
+     * prefers the same families as core fonts. UCHAR_MAX when unlisted.
+     */
+    unsigned char probeRank[4];
+} CompatFontFace;
+
+/* Indexed face data is valid during visit and finish. All callbacks run under
+ * the index lock and must avoid re-entering the font index. When wantsProbes is
+ * given and returns True, the system fonts outside the font path are visited
+ * too.
+ */
+Bool compatFontVisitIndex(Bool (*visit)(const CompatFontFace *, void *),
+                          Bool (*wantsProbes)(void *),
+                          Bool (*finish)(void *),
+                          void *data);
+Bool compatFontFaceHasChar(const CompatFontFace *face, Uint32 codepoint);
+
+/* Remember SDL_ttf point probes for a face, so sampled coverage opens a file at
+ * most once per character. Only valid inside compatFontVisitIndex.
+ */
+Bool compatFontRecallProbe(const CompatFontFace *face,
+                           Uint32 codepoint,
+                           Bool *provided);
+void compatFontRememberProbe(const CompatFontFace *face,
+                             Uint32 codepoint,
+                             Bool provided);
+
+/* Metadata reader used by a single scan, independent of SDL_ttf rendering. */
+typedef struct CompatFontMetadata CompatFontMetadata;
+CompatFontMetadata *compatFontMetadataOpen(void);
+void compatFontMetadataClose(CompatFontMetadata *metadata);
+Bool compatFontMetadataRead(CompatFontMetadata *metadata,
+                            const char *path,
+                            Bool (*visit)(const CompatFontFace *, void *),
+                            void *data);
+
+typedef enum {
+    FALLBACK_MONOSPACE,
+    FALLBACK_SERIF,
+    FALLBACK_SANS_BOLD,
+    FALLBACK_SANS,
+} CompatFallbackFamily;
+
+CompatFallbackFamily compatFontClassifyFallback(const char *name);
+
+/* Pixel size actually used by the fallback font openers. */
+int compatFontFallbackSize(int size);
+
+/* Open a fallback face for `familyHint` at `size`, sharing the per-family
  * probe-path tables (sans / sans-bold / serif / monospace) the core font path
  * uses for XLoadQueryFont fallbacks. familyHint may be NULL (treated as "sans")
  * or any free-form family / XLFD substring - the heuristics inside font.c
- * decide which probe list applies.
+ * decide which probe list applies. A NULL codepoint requests a base text face.
  *
  * Returns a TTF_Font * the caller must TTF_CloseFont, or NULL when no probe
- * path is openable on this host.
+ * path is openable on this host. *path (malloc'd, caller frees; NULL when
+ * unavailable) and *index identify the face so a caller can reopen it, which
+ * SDL_ttf cannot hand back.
  */
-TTF_Font *compatFontOpenFamilyFallback(const char *familyHint, int size);
-/* Pixel size actually used by the fallback font openers. */
-int compatFontFallbackSize(int size);
-TTF_Font *compatFontOpenFamilyFallbackForChar(const char *familyHint,
-                                              int size,
-                                              Uint32 codepoint);
-
-/* Same as the openers above, but also report the file the face was opened
- * from through *path (malloc'd, caller frees; NULL when unavailable). Lets a
- * caller re-open the exact selected face, which SDL_ttf cannot hand back.
- */
-TTF_Font *compatFontOpenFamilyFallbackPath(const char *familyHint,
-                                           int size,
-                                           char **path);
-TTF_Font *compatFontOpenFamilyFallbackForCharPath(const char *familyHint,
-                                                  int size,
-                                                  Uint32 codepoint,
-                                                  char **path);
+TTF_Font *compatFontOpenFallbackFace(const char *familyHint,
+                                     int size,
+                                     const Uint32 *codepoint,
+                                     char **path,
+                                     int *index);
 
 /* Face-wide maximum advance in pixels of the face `font` was opened from at
  * `size`. When `path` names that file and FreeType is usable, the value is
@@ -44,6 +113,10 @@ TTF_Font *compatFontOpenFamilyFallbackForCharPath(const char *familyHint,
  * Returns 0 for a NULL font. Defined in src/font-metrics.c.
  */
 int compatFontMaxAdvance(TTF_Font *font, const char *path, int size);
+int compatFontMaxAdvanceForIndex(TTF_Font *font,
+                                 const char *path,
+                                 int index,
+                                 int size);
 
 /* Saturate a glyph metric into XCharStruct's short fields instead of letting
  * the cast wrap (a 40000-pixel advance must not become negative).

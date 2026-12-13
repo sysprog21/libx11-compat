@@ -2,22 +2,18 @@
 #include <X11/Xregion.h>
 #include <X11/Xutil.h>
 #include "sdl-ttf-compat.h"
-#include <ctype.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "colors.h"
 #include "drawing.h"
 #include "font.h"
 #include "util.h"
-
-#ifndef FC_MATCH_PATTERN
-#define FC_MATCH_PATTERN 0
-#endif
 
 typedef struct {
     char *object;
@@ -32,9 +28,9 @@ typedef struct {
 } FcPatternEntry;
 
 struct _FcCharSet {
-    FcChar32 *chars;
-    int length;
-    int capacity;
+    CompatFontRange *ranges;
+    size_t length;
+    size_t capacity;
     FcBool universal;
 };
 
@@ -56,16 +52,13 @@ static FcCharSet *copyCharSet(const FcCharSet *src)
     dst->universal = src->universal;
     if (src->length == 0)
         return dst;
-    if (src->length < 0 || (size_t) src->length > SIZE_MAX / sizeof(FcChar32)) {
+    size_t size = src->length * sizeof(*src->ranges);
+    dst->ranges = malloc(size);
+    if (!dst->ranges) {
         free(dst);
         return NULL;
     }
-    dst->chars = malloc(sizeof(FcChar32) * (size_t) src->length);
-    if (!dst->chars) {
-        free(dst);
-        return NULL;
-    }
-    memcpy(dst->chars, src->chars, sizeof(FcChar32) * (size_t) src->length);
+    memcpy(dst->ranges, src->ranges, size);
     dst->length = src->length;
     dst->capacity = src->length;
     return dst;
@@ -75,6 +68,7 @@ struct _FcPattern {
     FcPatternEntry *entries;
     int length;
     int capacity;
+    FcBool faceCoverage;
 
     /* Real fontconfig reference-counts patterns; many Xft clients (Motif, older
      * GTK) destroy the pattern they pass to XftFontOpenPattern as soon as the
@@ -84,25 +78,6 @@ struct _FcPattern {
      */
     int refcount;
 };
-
-static FcPattern *makeFontPattern(const char *family,
-                                  const char *style,
-                                  FcBool monospace)
-{
-    FcPattern *pattern = FcPatternCreate();
-    if (!pattern)
-        return NULL;
-    if (!FcPatternAddString(pattern, FC_FAMILY, (const FcChar8 *) family) ||
-        !FcPatternAddString(pattern, FC_STYLE, (const FcChar8 *) style) ||
-        !FcPatternAddString(pattern, FC_FULLNAME, (const FcChar8 *) family) ||
-        !FcPatternAddBool(pattern, FC_SCALABLE, FcTrue) ||
-        !FcPatternAddInteger(pattern, FC_SPACING,
-                             monospace ? FC_MONO : FC_PROPORTIONAL)) {
-        FcPatternDestroy(pattern);
-        return NULL;
-    }
-    return pattern;
-}
 
 typedef struct {
     int x;
@@ -178,6 +153,12 @@ static FcBool reservePatternEntry(FcPattern *pattern)
     return FcTrue;
 }
 
+static Bool faceIdentityField(const char *object)
+{
+    return !strcmp(object, FC_FILE) || !strcmp(object, FC_INDEX) ||
+           !strcmp(object, FC_CHARSET);
+}
+
 static FcBool addPatternEntry(FcPattern *pattern,
                               const char *object,
                               FcType type,
@@ -186,6 +167,8 @@ static FcBool addPatternEntry(FcPattern *pattern,
 {
     if (!pattern || !object || !reservePatternEntry(pattern))
         return FcFalse;
+    if (faceIdentityField(object))
+        pattern->faceCoverage = FcFalse;
     int index = pattern->length;
     if (!append) {
         for (int i = 0; i < pattern->length; i++) {
@@ -290,6 +273,8 @@ FcBool FcPatternDel(FcPattern *pattern, const char *object)
         dst++;
     }
     pattern->length = dst;
+    if (found && faceIdentityField(object))
+        pattern->faceCoverage = FcFalse;
     return found;
 }
 
@@ -350,6 +335,8 @@ FcBool FcPatternRemove(FcPattern *pattern, const char *object, int n)
             for (int j = i; j + 1 < pattern->length; j++)
                 pattern->entries[j] = pattern->entries[j + 1];
             pattern->length--;
+            if (faceIdentityField(object))
+                pattern->faceCoverage = FcFalse;
             return FcTrue;
         }
         seen++;
@@ -485,6 +472,25 @@ FcBool FcPatternAdd(FcPattern *pattern,
  *
  * Returns a fresh pattern with refcount=1.
  */
+static FcBool copyPatternEntry(FcPattern *dst, const FcPatternEntry *e)
+{
+    switch (e->type) {
+    case FcTypeString:
+        return FcPatternAddString(dst, e->object, (const FcChar8 *) e->value.s);
+    case FcTypeInteger:
+        return FcPatternAddInteger(dst, e->object, e->value.i);
+    case FcTypeDouble:
+        return FcPatternAddDouble(dst, e->object, e->value.d);
+    case FcTypeBool:
+        return FcPatternAddBool(dst, e->object, e->value.b);
+    case FcTypeCharSet:
+        return addPatternEntry(dst, e->object, FcTypeCharSet, e->value.c,
+                               FcTrue);
+    default:
+        return FcFalse;
+    }
+}
+
 FcPattern *FcPatternDuplicate(const FcPattern *src)
 {
     if (!src)
@@ -493,35 +499,12 @@ FcPattern *FcPatternDuplicate(const FcPattern *src)
     if (!dst)
         return NULL;
     for (int i = 0; i < src->length; i++) {
-        const FcPatternEntry *e = &src->entries[i];
-        FcBool ok = FcFalse;
-        switch (e->type) {
-        case FcTypeString:
-            ok = FcPatternAddString(dst, e->object,
-                                    (const FcChar8 *) e->value.s);
-            break;
-        case FcTypeInteger:
-            ok = FcPatternAddInteger(dst, e->object, e->value.i);
-            break;
-        case FcTypeDouble:
-            ok = FcPatternAddDouble(dst, e->object, e->value.d);
-            break;
-        case FcTypeBool:
-            ok = FcPatternAddBool(dst, e->object, e->value.b);
-            break;
-        case FcTypeCharSet:
-            ok = addPatternEntry(dst, e->object, FcTypeCharSet, e->value.c,
-                                 FcTrue);
-            break;
-        default:
-            ok = FcFalse;
-            break;
-        }
-        if (!ok) {
+        if (!copyPatternEntry(dst, &src->entries[i])) {
             FcPatternDestroy(dst);
             return NULL;
         }
     }
+    dst->faceCoverage = src->faceCoverage;
     return dst;
 }
 
@@ -530,47 +513,99 @@ FcCharSet *FcCharSetCreate(void)
     return calloc(1, sizeof(FcCharSet));
 }
 
+/* Index of the first range whose end is at or after the codepoint. */
+static size_t charSetPosition(const FcCharSet *charset, FcChar32 codepoint)
+{
+    size_t left = 0, right = charset->length;
+    while (left < right) {
+        size_t middle = left + (right - left) / 2;
+        if (charset->ranges[middle].last < codepoint)
+            left = middle + 1;
+        else
+            right = middle;
+    }
+    return left;
+}
+
 FcBool FcCharSetHasChar(const FcCharSet *charset, FcChar32 ucs4)
 {
     if (!charset)
         return FcFalse;
     if (charset->universal)
         return FcTrue;
-    for (int i = 0; i < charset->length; i++) {
-        if (charset->chars[i] == ucs4)
-            return FcTrue;
-    }
-    return FcFalse;
+    size_t pos = charSetPosition(charset, ucs4);
+    return pos < charset->length && charset->ranges[pos].first <= ucs4;
 }
 
 FcBool FcCharSetAddChar(FcCharSet *charset, FcChar32 ucs4)
 {
     if (!charset)
         return FcFalse;
-    if (FcCharSetHasChar(charset, ucs4))
+    if (charset->universal)
         return FcTrue;
-    if (charset->length == charset->capacity) {
-        if (charset->capacity > INT_MAX / 2)
-            return FcFalse;
-        int capacity = charset->capacity ? charset->capacity * 2 : 8;
-        if ((size_t) capacity > SIZE_MAX / sizeof(FcChar32))
-            return FcFalse;
-        FcChar32 *chars =
-            realloc(charset->chars, sizeof(FcChar32) * (size_t) capacity);
-        if (!chars)
-            return FcFalse;
-        charset->chars = chars;
-        charset->capacity = capacity;
+    size_t pos = charSetPosition(charset, ucs4);
+    if (pos < charset->length && charset->ranges[pos].first <= ucs4)
+        return FcTrue;
+
+    Bool touchesLeft = pos && charset->ranges[pos - 1].last + 1 == ucs4;
+    Bool touchesRight =
+        pos < charset->length && charset->ranges[pos].first - 1 == ucs4;
+    if (touchesLeft && touchesRight) {
+        charset->ranges[pos - 1].last = charset->ranges[pos].last;
+        charset->length--;
+        memmove(charset->ranges + pos, charset->ranges + pos + 1,
+                (charset->length - pos) * sizeof(*charset->ranges));
+    } else if (touchesLeft) {
+        charset->ranges[pos - 1].last = ucs4;
+    } else if (touchesRight) {
+        charset->ranges[pos].first = ucs4;
+    } else {
+        if (charset->length == charset->capacity) {
+            if (charset->capacity > SIZE_MAX / sizeof(*charset->ranges) / 2)
+                return FcFalse;
+            size_t capacity = charset->capacity ? charset->capacity * 2 : 8;
+            CompatFontRange *ranges =
+                realloc(charset->ranges, capacity * sizeof(*ranges));
+            if (!ranges)
+                return FcFalse;
+            charset->ranges = ranges;
+            charset->capacity = capacity;
+        }
+        memmove(charset->ranges + pos + 1, charset->ranges + pos,
+                (charset->length - pos) * sizeof(*charset->ranges));
+        charset->ranges[pos] = (CompatFontRange) {ucs4, ucs4};
+        charset->length++;
     }
-    charset->chars[charset->length++] = ucs4;
     return FcTrue;
+}
+
+typedef struct {
+    size_t range;
+    FcChar32 cursor;
+} CharSetIterator;
+
+static Bool charSetNext(const FcCharSet *charset,
+                        CharSetIterator *iter,
+                        FcChar32 *codepoint)
+{
+    if (iter->range == charset->length)
+        return False;
+    const CompatFontRange *range = &charset->ranges[iter->range];
+    *codepoint = iter->cursor < range->first ? range->first : iter->cursor;
+    if (*codepoint == range->last) {
+        iter->range++;
+        iter->cursor = 0;
+    } else {
+        iter->cursor = *codepoint + 1;
+    }
+    return True;
 }
 
 void FcCharSetDestroy(FcCharSet *charset)
 {
     if (!charset)
         return;
-    free(charset->chars);
+    free(charset->ranges);
     free(charset);
 }
 
@@ -667,30 +702,114 @@ FcResult FcPatternGetCharSet(const FcPattern *pattern,
     return FcResultMatch;
 }
 
-static int parseTrailingSize(const char *name)
+/* The symbolic constants a font name may carry, alone or as a property value.
+ */
+static const struct {
+    const char *name;
+    const char *object;
+    int value;
+} nameConstants[] = {
+    {"thin", FC_WEIGHT, FC_WEIGHT_THIN},
+    {"extralight", FC_WEIGHT, FC_WEIGHT_EXTRALIGHT},
+    {"light", FC_WEIGHT, FC_WEIGHT_LIGHT},
+    {"book", FC_WEIGHT, FC_WEIGHT_BOOK},
+    {"regular", FC_WEIGHT, FC_WEIGHT_REGULAR},
+    {"medium", FC_WEIGHT, FC_WEIGHT_MEDIUM},
+    {"demibold", FC_WEIGHT, FC_WEIGHT_DEMIBOLD},
+    {"semibold", FC_WEIGHT, FC_WEIGHT_DEMIBOLD},
+    {"bold", FC_WEIGHT, FC_WEIGHT_BOLD},
+    {"extrabold", FC_WEIGHT, FC_WEIGHT_EXTRABOLD},
+    {"black", FC_WEIGHT, FC_WEIGHT_BLACK},
+    {"roman", FC_SLANT, FC_SLANT_ROMAN},
+    {"italic", FC_SLANT, FC_SLANT_ITALIC},
+    {"oblique", FC_SLANT, FC_SLANT_OBLIQUE},
+    {"condensed", FC_WIDTH, FC_WIDTH_CONDENSED},
+    {"expanded", FC_WIDTH, FC_WIDTH_EXPANDED},
+    {"proportional", FC_SPACING, FC_PROPORTIONAL},
+    {"mono", FC_SPACING, FC_MONO},
+    {"charcell", FC_SPACING, FC_CHARCELL},
+};
+
+static Bool addNameNumber(FcPattern *pattern, const char *object, double value)
 {
-    if (!name)
-        return 12;
-    const char *end = name + strlen(name);
-    const char *p = end;
-    while (p > name && isdigit((unsigned char) p[-1]))
-        p--;
-    if (p == end)
-        return 12;
-    long size = strtol(p, NULL, 10);
-    if (size < 1 || size > 256)
-        return 12;
-    return (int) size;
+    FcPatternDel(pattern, object);
+    return value == (int) value
+               ? FcPatternAddInteger(pattern, object, (int) value)
+               : FcPatternAddDouble(pattern, object, value);
 }
 
+/* One ":" separated property of a font name. Unknown ones are ignored. */
+static Bool addNameProperty(FcPattern *pattern, char *property)
+{
+    char *value = strchr(property, '=');
+    const char *key = NULL;
+    if (value) {
+        *value++ = '\0';
+        key = property;
+    } else {
+        value = property;
+    }
+    if (key && !strcasecmp(key, FC_STYLE))
+        return FcPatternAddString(pattern, FC_STYLE, (const FcChar8 *) value);
+    for (size_t i = 0; i < ARRAY_LENGTH(nameConstants); i++) {
+        if (!strcasecmp(value, nameConstants[i].name) &&
+            (!key || !strcasecmp(key, nameConstants[i].object)))
+            return addNameNumber(pattern, nameConstants[i].object,
+                                 nameConstants[i].value);
+    }
+    static const char *const numeric[] = {FC_SIZE,  FC_PIXEL_SIZE, FC_WEIGHT,
+                                          FC_SLANT, FC_WIDTH,      FC_SPACING,
+                                          FC_DPI};
+    for (size_t i = 0; key && i < ARRAY_LENGTH(numeric); i++) {
+        if (strcasecmp(key, numeric[i]))
+            continue;
+        char *end;
+        double number = strtod(value, &end);
+        if (end != value && !*end && number >= 0 && number <= INT_MAX)
+            return addNameNumber(pattern, numeric[i], number);
+    }
+    return True;
+}
+
+/* Parse "family[-size][:property[=value]]...". */
 FcPattern *FcNameParse(const FcChar8 *name)
 {
     FcPattern *pattern = FcPatternCreate();
-    if (!pattern)
-        return NULL;
     const char *text = name ? (const char *) name : "Sans-12";
-    FcPatternAddString(pattern, FC_FAMILY, (const FcChar8 *) text);
-    FcPatternAddInteger(pattern, FC_SIZE, parseTrailingSize(text));
+    char *family = xftStrdup(text);
+    if (!pattern || !family) {
+        FcPatternDestroy(pattern);
+        free(family);
+        return NULL;
+    }
+    char *properties = strchr(family, ':');
+    if (properties)
+        *properties++ = '\0';
+    double size = 12;
+    char *dash = strrchr(family, '-');
+    if (dash && dash != family) {
+        char *end;
+        double suffix = strtod(dash + 1, &end);
+        if (!*end && suffix >= 1 && suffix <= 256) {
+            *dash = '\0';
+            size = suffix;
+        }
+    }
+    Bool success = (!*family || FcPatternAddString(pattern, FC_FAMILY,
+                                                   (const FcChar8 *) family)) &&
+                   addNameNumber(pattern, FC_SIZE, size);
+    while (success && properties) {
+        char *next = strchr(properties, ':');
+        if (next)
+            *next++ = '\0';
+        success = addNameProperty(pattern, properties);
+        properties = next;
+    }
+    free(family);
+    if (!success) {
+        FcPatternDestroy(pattern);
+        return NULL;
+    }
     return pattern;
 }
 
@@ -707,48 +826,477 @@ FcBool FcInit(void)
 
 void FcFini(void) {}
 
+static const FcCharSet *patternCharSet(FcPattern *pattern);
+static double patternPixelSize(FcPattern *pattern);
+
+typedef enum {
+    FAMILY_NAMED,
+    FAMILY_SANS,
+    FAMILY_SERIF,
+    FAMILY_MONO,
+} FontFamilyKind;
+
+static FontFamilyKind genericFamily(const char *family)
+{
+    if (!family || !strcasecmp(family, "sans") ||
+        !strcasecmp(family, "sans-serif"))
+        return FAMILY_SANS;
+    if (!strcasecmp(family, "serif"))
+        return FAMILY_SERIF;
+    if (!strcasecmp(family, "monospace") || !strcasecmp(family, "fixed"))
+        return FAMILY_MONO;
+    return FAMILY_NAMED;
+}
+
+static Bool familyContains(const char *family, const char *part)
+{
+    size_t length = strlen(part);
+    for (; *family; family++) {
+        if (!strncasecmp(family, part, length))
+            return True;
+    }
+    return False;
+}
+
+static Bool genericFamilyMatches(FontFamilyKind kind,
+                                 const CompatFontFace *face)
+{
+    if (kind == FAMILY_MONO)
+        return face->spacing >= FC_MONO;
+    if (kind == FAMILY_NAMED || face->spacing >= FC_MONO)
+        return False;
+    Bool sans = familyContains(face->family, "sans") ||
+                familyContains(face->family, "gothic") ||
+                familyContains(face->family, "helvetica") ||
+                familyContains(face->family, "arial");
+    Bool serif = familyContains(face->family, "serif") ||
+                 familyContains(face->family, "times") ||
+                 familyContains(face->family, "roman");
+    return kind == FAMILY_SANS ? sans : serif && !sans;
+}
+
+static FcBool substituteAlias(FcPattern *pattern)
+{
+    FcChar8 *family;
+    if (FcPatternGetString(pattern, FC_FAMILY, 0, &family) != FcResultMatch)
+        return FcPatternAddString(pattern, FC_FAMILY,
+                                  (const FcChar8 *) "sans-serif");
+    switch (genericFamily((const char *) family)) {
+    case FAMILY_SANS:
+        if (strcasecmp((const char *) family, "sans-serif")) {
+            for (int i = 1; FcPatternGetString(pattern, FC_FAMILY, i,
+                                               &family) == FcResultMatch;
+                 i++) {
+                if (!strcasecmp((const char *) family, "sans-serif"))
+                    return FcTrue;
+            }
+            return FcPatternAddString(pattern, FC_FAMILY,
+                                      (const FcChar8 *) "sans-serif");
+        }
+        break;
+    case FAMILY_MONO:
+        if (FcPatternGetInteger(pattern, FC_SPACING, 0, NULL) ==
+            FcResultNoMatch)
+            return FcPatternAddInteger(pattern, FC_SPACING, FC_MONO);
+        break;
+    default:
+        break;
+    }
+    return FcTrue;
+}
+
 FcBool FcConfigSubstitute(FcConfig *config, FcPattern *pattern, int kind)
 {
     (void) config;
-    (void) pattern;
-    (void) kind;
-    return FcTrue;
+    return pattern && (kind != FcMatchPattern || substituteAlias(pattern));
 }
 
 void FcDefaultSubstitute(FcPattern *pattern)
 {
     if (!pattern)
         return;
-    if (FcPatternGetInteger(pattern, FC_SIZE, 0, NULL) == FcResultNoMatch)
+    if (FcPatternGetDouble(pattern, FC_SIZE, 0, NULL) == FcResultNoMatch)
         FcPatternAddInteger(pattern, FC_SIZE, 12);
-    if (FcPatternGetString(pattern, FC_STYLE, 0, NULL) == FcResultNoMatch)
-        FcPatternAddString(pattern, FC_STYLE, (const FcChar8 *) "Regular");
+}
+
+typedef struct {
+    FcPattern *pattern;
+    const char *file;
+    const char *style;
+    const FcCharSet *charset;
+    int index;
+    int weight;
+    int slant;
+    int width;
+    int spacing;
+    FontFamilyKind fallbackFamily;
+    CompatFallbackFamily probeList; /* Indexes CompatFontFace.probeRank. */
+    double pixels;
+} FontRequest;
+
+static const char *patternString(FcPattern *pattern, const char *object)
+{
+    FcChar8 *value;
+    return FcPatternGetString(pattern, object, 0, &value) == FcResultMatch
+               ? (const char *) value
+               : NULL;
+}
+
+static FontRequest fontRequest(FcPattern *pattern)
+{
+    FontRequest request = {
+        .pattern = pattern,
+        .file = patternString(pattern, FC_FILE),
+        .style = patternString(pattern, FC_STYLE),
+        .charset = patternCharSet(pattern),
+        .index = -1,
+        .weight = FC_WEIGHT_REGULAR,
+        .slant = FC_SLANT_ROMAN,
+        .width = FC_WIDTH_NORMAL,
+        .spacing = -1,
+        .pixels = patternPixelSize(pattern),
+    };
+    FcPatternGetInteger(pattern, FC_INDEX, 0, &request.index);
+    FcPatternGetInteger(pattern, FC_WEIGHT, 0, &request.weight);
+    FcPatternGetInteger(pattern, FC_SLANT, 0, &request.slant);
+    FcPatternGetInteger(pattern, FC_WIDTH, 0, &request.width);
+    FcPatternGetInteger(pattern, FC_SPACING, 0, &request.spacing);
+    CompatFallbackFamily fallback =
+        compatFontClassifyFallback(patternString(pattern, FC_FAMILY));
+    request.fallbackFamily =
+        request.spacing >= FC_MONO || fallback == FALLBACK_MONOSPACE
+            ? FAMILY_MONO
+        : fallback == FALLBACK_SERIF ? FAMILY_SERIF
+                                     : FAMILY_SANS;
+    request.probeList =
+        request.fallbackFamily == FAMILY_MONO    ? FALLBACK_MONOSPACE
+        : request.fallbackFamily == FAMILY_SERIF ? FALLBACK_SERIF
+                                                 : FALLBACK_SANS;
+    return request;
+}
+
+static Bool fileMatches(const FontRequest *request, const CompatFontFace *face)
+{
+    return (!request->file || !strcmp(request->file, face->filePath)) &&
+           (request->index < 0 || request->index == face->index);
+}
+
+static unsigned int familyRank(FcPattern *pattern, const CompatFontFace *face)
+{
+    Bool hasFamily = False;
+    unsigned int rank = 0;
+    FcChar8 *family;
+    while (FcPatternGetString(pattern, FC_FAMILY, (int) rank, &family) ==
+           FcResultMatch) {
+        hasFamily = True;
+        if (!strcasecmp((const char *) family, face->family) ||
+            genericFamilyMatches(genericFamily((const char *) family), face))
+            return rank;
+        rank++;
+    }
+    if (!hasFamily && genericFamilyMatches(FAMILY_SANS, face))
+        return 0;
+    return UINT_MAX;
+}
+
+#define UNICODE_LIMIT 0x110000u
+
+static FcCharSet faceCharSet(const CompatFontFace *face,
+                             const FcCharSet *probed)
+{
+    return probed ? *probed
+                  : (FcCharSet) {.ranges = (CompatFontRange *) face->ranges,
+                                 .length = face->rangeCount};
+}
+
+/* SDL_ttf exposes point queries. Probe only the requested characters outside
+ * the sample so ordinary discovery stays cheap on SDL-only builds. If the file
+ * can no longer be opened, retain the coverage already indexed.
+ */
+static Bool queryFaceCoverage(const CompatFontFace *face,
+                              const FcCharSet *requested,
+                              FcCharSet **probed)
+{
+    *probed = NULL;
+    if (!face->sampledCoverage || !requested || requested->universal)
+        return True;
+    TTF_Font *font = NULL;
+    FcCharSet base = faceCharSet(face, NULL);
+    CharSetIterator iter = {0};
+    FcChar32 cp;
+    Bool success = True;
+    while (charSetNext(requested, &iter, &cp) && cp < UNICODE_LIMIT) {
+        if (cp >= COMPAT_FONT_SAMPLE_FIRST && cp < COMPAT_FONT_SAMPLE_LIMIT)
+            continue;
+        Bool provided;
+        if (!compatFontRecallProbe(face, cp, &provided)) {
+            if (!font) {
+                if (TTF_Init() != 0)
+                    break;
+                font = xc_TTF_OpenFontIndex(face->filePath, DEFAULT_FONT_SIZE,
+                                            face->index);
+                if (!font) {
+                    TTF_Quit();
+                    break;
+                }
+            }
+            provided = xc_TTF_GlyphIsProvidedUcs4(font, cp);
+            compatFontRememberProbe(face, cp, provided);
+        }
+        if (!provided)
+            continue;
+        if (!*probed)
+            *probed = copyCharSet(&base);
+        if (!*probed || !FcCharSetAddChar(*probed, cp)) {
+            FcCharSetDestroy(*probed);
+            *probed = NULL;
+            success = False;
+            break;
+        }
+    }
+    if (font) {
+        TTF_CloseFont(font);
+        TTF_Quit();
+    }
+    return success;
+}
+
+static long long missingChars(const FcCharSet *charset,
+                              const FcCharSet *available)
+{
+    long long missing = 0;
+    if (!charset || charset->universal)
+        return missing;
+    size_t pos = 0;
+    for (size_t i = 0; i < charset->length; i++) {
+        const CompatFontRange *request = &charset->ranges[i];
+        missing += 1ll + request->last - request->first;
+        while (pos < available->length &&
+               available->ranges[pos].last < request->first)
+            pos++;
+        while (pos < available->length &&
+               available->ranges[pos].first <= request->last) {
+            const CompatFontRange *range = &available->ranges[pos];
+            Uint32 first =
+                range->first > request->first ? range->first : request->first;
+            Uint32 last =
+                range->last < request->last ? range->last : request->last;
+            missing -= 1ll + last - first;
+            if (range->last >= request->last)
+                break;
+            pos++;
+        }
+    }
+    return missing;
+}
+
+static unsigned int scoreFamily(const FontRequest *request,
+                                const CompatFontFace *face)
+{
+    unsigned int rank = familyRank(request->pattern, face);
+    if (rank != UINT_MAX)
+        return rank;
+    return genericFamilyMatches(request->fallbackFamily, face) ? UINT_MAX - 1
+                                                               : UINT_MAX;
+}
+
+static double facePixelSize(const CompatFontFace *face, double requested)
+{
+    if (!face->sizeCount)
+        return requested;
+    int best = face->pixelSizes[0];
+    for (size_t i = 1; i < face->sizeCount; i++) {
+        int size = face->pixelSizes[i];
+        double distance = requested - size, previous = requested - best;
+        if (distance * distance < previous * previous)
+            best = size;
+    }
+    return best;
+}
+
+/* Compare lexicographically. Index traversal order breaks equal scores. */
+typedef struct {
+    long long fields[11];
+} FontScore;
+
+static FontScore scoreFont(const FontRequest *request,
+                           const CompatFontFace *face,
+                           const FcCharSet *coverage)
+{
+    double pixels = facePixelSize(face, request->pixels);
+    return (FontScore) {{
+        missingChars(request->charset, coverage),
+        scoreFamily(request, face),
+        face->source,
+        request->style && strcasecmp(request->style, face->style),
+        request->spacing < 0
+            ? 0
+            : llabs((long long) request->spacing - face->spacing),
+        llabs((long long) request->slant - face->slant),
+        llabs((long long) request->width - face->width),
+        llabs((long long) request->weight - face->weight),
+        face->probeRank[request->probeList],
+        llabs((long long) ((request->pixels - pixels) * 64)),
+        !compatFontFaceHasChar(face, 'A'),
+    }};
+}
+
+static int compareFontScores(const FontScore *a, const FontScore *b)
+{
+    for (size_t i = 0; i < ARRAY_LENGTH(a->fields); i++) {
+        if (a->fields[i] != b->fields[i])
+            return a->fields[i] < b->fields[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+static Bool includesFontProperty(const FcObjectSet *os, const char *field)
+{
+    if (!os)
+        return True;
+    for (int i = 0; i < os->length; i++) {
+        if (!strcmp(field, os->objects[i]))
+            return True;
+    }
+    return False;
+}
+
+static FcPattern *makeFacePattern(const CompatFontFace *face,
+                                  const FcCharSet *probed,
+                                  FcPattern *request,
+                                  const FcObjectSet *os)
+{
+    FcPattern *pattern =
+        request ? FcPatternDuplicate(request) : FcPatternCreate();
+    if (!pattern)
+        return NULL;
+
+    const struct {
+        const char *name;
+        FcValue value;
+    } properties[] = {
+        {FC_FAMILY, {FcTypeString, {.s = (const FcChar8 *) face->family}}},
+        {FC_STYLE, {FcTypeString, {.s = (const FcChar8 *) face->style}}},
+        {FC_FILE, {FcTypeString, {.s = (const FcChar8 *) face->filePath}}},
+        {FC_INDEX, {FcTypeInteger, {.i = face->index}}},
+        {FC_WEIGHT, {FcTypeInteger, {.i = face->weight}}},
+        {FC_SLANT, {FcTypeInteger, {.i = face->slant}}},
+        {FC_WIDTH, {FcTypeInteger, {.i = face->width}}},
+        {FC_SPACING, {FcTypeInteger, {.i = face->spacing}}},
+        {FC_SCALABLE, {FcTypeBool, {.b = face->scalable}}},
+        {FC_OUTLINE, {FcTypeBool, {.b = face->scalable}}},
+    };
+    for (size_t i = 0; i < ARRAY_LENGTH(properties); i++) {
+        if (!includesFontProperty(os, properties[i].name))
+            continue;
+        FcPatternDel(pattern, properties[i].name);
+        if (!FcPatternAdd(pattern, properties[i].name, properties[i].value,
+                          FcTrue))
+            goto failure;
+    }
+    if (includesFontProperty(os, FC_FULLNAME)) {
+        size_t size = strlen(face->family) + strlen(face->style) + 2;
+        char *fullname = malloc(size);
+        if (!fullname)
+            goto failure;
+        snprintf(fullname, size, "%s %s", face->family, face->style);
+        FcPatternDel(pattern, FC_FULLNAME);
+        FcBool success = FcPatternAddString(pattern, FC_FULLNAME,
+                                            (const FcChar8 *) fullname);
+        free(fullname);
+        if (!success)
+            goto failure;
+    }
+    if (includesFontProperty(os, FC_CHARSET)) {
+        FcPatternDel(pattern, FC_CHARSET);
+        FcCharSet charset = faceCharSet(face, probed);
+        if (!FcPatternAddCharSet(pattern, FC_CHARSET, &charset))
+            goto failure;
+        pattern->faceCoverage = FcTrue;
+    }
+    if (includesFontProperty(os, FC_PIXEL_SIZE) &&
+        (request || face->sizeCount)) {
+        FcPatternDel(pattern, FC_PIXEL_SIZE);
+        if (request) {
+            if (!FcPatternAddDouble(
+                    pattern, FC_PIXEL_SIZE,
+                    facePixelSize(face, patternPixelSize(request))))
+                goto failure;
+        } else {
+            for (size_t i = 0; i < face->sizeCount; i++) {
+                if (!FcPatternAddDouble(pattern, FC_PIXEL_SIZE,
+                                        face->pixelSizes[i]))
+                    goto failure;
+            }
+        }
+    }
+    return pattern;
+
+failure:
+    FcPatternDestroy(pattern);
+    return NULL;
+}
+
+typedef struct {
+    FontRequest request;
+    FontScore score;
+    const CompatFontFace *best;
+    FcCharSet *probed;
+    FcPattern *match;
+} FontMatch;
+
+static Bool matchFontFace(const CompatFontFace *face, void *data)
+{
+    FontMatch *match = data;
+    if (!fileMatches(&match->request, face))
+        return True;
+    FcCharSet *probed;
+    if (!queryFaceCoverage(face, match->request.charset, &probed))
+        return False;
+    FcCharSet coverage = faceCharSet(face, probed);
+    FontScore score = scoreFont(&match->request, face, &coverage);
+    if (!match->best || compareFontScores(&score, &match->score) < 0) {
+        FcCharSetDestroy(match->probed);
+        match->best = face;
+        match->score = score;
+        match->probed = probed;
+    } else
+        FcCharSetDestroy(probed);
+    return True;
+}
+
+/* XSetFontPath narrows core fonts, not what Xft can fall back on. */
+static Bool matchWantsProbes(void *data)
+{
+    const FontMatch *match = data;
+    /* Missing characters, or no face of the family asked for. */
+    return !match->best || match->score.fields[0] > 0 ||
+           match->score.fields[1] >= UINT_MAX - 1;
+}
+
+static Bool finishFontMatch(void *data)
+{
+    FontMatch *match = data;
+    if (!match->best)
+        return True;
+    match->match = makeFacePattern(match->best, match->probed,
+                                   match->request.pattern, NULL);
+    return match->match != NULL;
 }
 
 FcPattern *FcFontMatch(FcConfig *config, FcPattern *pattern, FcResult *result)
 {
     (void) config;
-    if (!pattern) {
-        if (result)
-            *result = FcResultNoMatch;
-        return NULL;
-    }
-    FcPattern *match = FcPatternDuplicate(pattern);
-    if (!match) {
-        if (result)
-            *result = FcResultOutOfMemory;
-        return NULL;
-    }
-    FcDefaultSubstitute(match);
-    if (FcPatternGetString(match, FC_FULLNAME, 0, NULL) == FcResultNoMatch) {
-        FcChar8 *family = NULL;
-        if (FcPatternGetString(match, FC_FAMILY, 0, &family) != FcResultMatch)
-            family = (FcChar8 *) "Sans";
-        FcPatternAddString(match, FC_FULLNAME, family);
-    }
+    FontMatch match = {.request = fontRequest(pattern)};
+    Bool success =
+        pattern && compatFontVisitIndex(matchFontFace, matchWantsProbes,
+                                        finishFontMatch, &match);
+    FcCharSetDestroy(match.probed);
     if (result)
-        *result = FcResultMatch;
-    return match;
+        *result = pattern && !success ? FcResultOutOfMemory
+                  : match.match       ? FcResultMatch
+                                      : FcResultNoMatch;
+    return match.match;
 }
 
 FcObjectSet *FcObjectSetCreate(void)
@@ -790,36 +1338,351 @@ void FcObjectSetDestroy(FcObjectSet *os)
     free(os);
 }
 
+static Bool listFaceMatches(const FontRequest *request,
+                            const CompatFontFace *face)
+{
+    if (!fileMatches(request, face))
+        return False;
+    if (patternString(request->pattern, FC_FAMILY) &&
+        familyRank(request->pattern, face) == UINT_MAX)
+        return False;
+    if (request->style && strcasecmp(request->style, face->style))
+        return False;
+    const char *const names[] = {FC_WEIGHT, FC_SLANT, FC_WIDTH, FC_SPACING};
+    const int values[] = {face->weight, face->slant, face->width,
+                          face->spacing};
+    for (size_t i = 0; i < ARRAY_LENGTH(names); i++) {
+        int requested;
+        if (FcPatternGetInteger(request->pattern, names[i], 0, &requested) ==
+                FcResultMatch &&
+            requested != values[i])
+            return False;
+    }
+    FcBool scalable;
+    if (FcPatternGetBool(request->pattern, FC_SCALABLE, 0, &scalable) ==
+            FcResultMatch &&
+        scalable != face->scalable)
+        return False;
+    FcBool outline;
+    if (FcPatternGetBool(request->pattern, FC_OUTLINE, 0, &outline) ==
+            FcResultMatch &&
+        outline != face->scalable)
+        return False;
+    const char *fullname = patternString(request->pattern, FC_FULLNAME);
+    if (fullname) {
+        size_t family = strlen(face->family);
+        if (strncasecmp(fullname, face->family, family) ||
+            fullname[family] != ' ' ||
+            strcasecmp(fullname + family + 1, face->style))
+            return False;
+    }
+    double pixel;
+    if (FcPatternGetDouble(request->pattern, FC_PIXEL_SIZE, 0, &pixel) ==
+        FcResultMatch) {
+        size_t i = 0;
+        while (i < face->sizeCount && face->pixelSizes[i] != pixel)
+            i++;
+        if (i == face->sizeCount)
+            return False;
+    }
+    return True;
+}
+
+static FcFontSet *createFontSet(size_t capacity)
+{
+    if (capacity > INT_MAX || capacity > SIZE_MAX / sizeof(FcPattern *))
+        return NULL;
+    FcFontSet *set = calloc(1, sizeof(*set));
+    if (set && capacity) {
+        set->fonts = malloc(capacity * sizeof(*set->fonts));
+        if (!set->fonts) {
+            free(set);
+            return NULL;
+        }
+        set->sfont = (int) capacity;
+    }
+    return set;
+}
+
+typedef struct {
+    FontRequest request;
+    const FcObjectSet *objects;
+    Array patterns;
+} FontList;
+
+static Bool samePatternEntry(const FcPatternEntry *a, const FcPatternEntry *b)
+{
+    if (a->type != b->type || strcmp(a->object, b->object))
+        return False;
+    switch (a->type) {
+    case FcTypeString:
+        return !strcmp(a->value.s, b->value.s);
+    case FcTypeInteger:
+        return a->value.i == b->value.i;
+    case FcTypeDouble:
+        return a->value.d == b->value.d;
+    case FcTypeBool:
+        return a->value.b == b->value.b;
+    case FcTypeCharSet:
+        return a->value.c->universal == b->value.c->universal &&
+               a->value.c->length == b->value.c->length &&
+               (!a->value.c->length ||
+                !memcmp(a->value.c->ranges, b->value.c->ranges,
+                        a->value.c->length * sizeof(*a->value.c->ranges)));
+    default:
+        return False;
+    }
+}
+
+/* Faces can agree on every property the object set asked for. */
+static Bool patternListed(const Array *patterns, const FcPattern *pattern)
+{
+    for (size_t i = 0; i < patterns->length; i++) {
+        const FcPattern *other = patterns->array[i];
+        int j = 0;
+        if (other->length != pattern->length)
+            continue;
+        while (j < pattern->length &&
+               samePatternEntry(&other->entries[j], &pattern->entries[j]))
+            j++;
+        if (j == pattern->length)
+            return True;
+    }
+    return False;
+}
+
+static Bool listFontFace(const CompatFontFace *face, void *data)
+{
+    FontList *list = data;
+    if (!listFaceMatches(&list->request, face))
+        return True;
+    FcCharSet *probed;
+    if (!queryFaceCoverage(face, list->request.charset, &probed))
+        return False;
+    FcCharSet coverage = faceCharSet(face, probed);
+    Bool matches = !missingChars(list->request.charset, &coverage);
+    FcPattern *pattern =
+        matches ? makeFacePattern(face, probed, NULL, list->objects) : NULL;
+    FcCharSetDestroy(probed);
+    if (!matches)
+        return True;
+    if (pattern && list->objects && patternListed(&list->patterns, pattern)) {
+        FcPatternDestroy(pattern);
+        return True;
+    }
+    if (!pattern || !insertArray(&list->patterns, pattern)) {
+        FcPatternDestroy(pattern);
+        return False;
+    }
+    return True;
+}
+
 FcFontSet *FcFontList(FcConfig *config, FcPattern *pattern, FcObjectSet *os)
 {
     (void) config;
-    (void) os;
-    int spacing = FC_PROPORTIONAL;
-    Bool monoOnly = pattern &&
-                    FcPatternGetInteger(pattern, FC_SPACING, 0, &spacing) ==
-                        FcResultMatch &&
-                    spacing >= FC_MONO;
-    FcFontSet *set = calloc(1, sizeof(FcFontSet));
-    if (!set)
-        return NULL;
-    set->sfont = monoOnly ? 1 : 3;
-    set->fonts = calloc((size_t) set->sfont, sizeof(FcPattern *));
-    if (!set->fonts) {
-        free(set);
-        return NULL;
+    FontList list = {.request = fontRequest(pattern), .objects = os};
+    FcFontSet *set = NULL;
+    if (compatFontVisitIndex(listFontFace, NULL, NULL, &list))
+        set = createFontSet(list.patterns.length);
+    for (size_t i = 0; i < list.patterns.length; i++) {
+        FcPattern *face = list.patterns.array[i];
+        if (set)
+            set->fonts[set->nfont++] = face;
+        else
+            FcPatternDestroy(face);
     }
-    set->fonts[set->nfont++] = makeFontPattern("Monospace", "Regular", FcTrue);
-    if (!monoOnly) {
-        set->fonts[set->nfont++] = makeFontPattern("Sans", "Regular", FcFalse);
-        set->fonts[set->nfont++] = makeFontPattern("Serif", "Regular", FcFalse);
+    freeArray(&list.patterns);
+    return set;
+}
+
+typedef struct {
+    const CompatFontFace *face;
+    FcCharSet *probed;
+    FontScore score;
+    size_t order;
+    Bool selected;
+} FontCandidate;
+
+typedef struct {
+    FontRequest request;
+    Array candidates;
+    Bool trim;
+    FcCharSet **csp;
+    FcFontSet *set;
+} FontCatalog;
+
+static Bool collectFontCandidate(const CompatFontFace *face, void *data)
+{
+    FontCatalog *catalog = data;
+    if (!fileMatches(&catalog->request, face))
+        return True;
+    FcCharSet *probed;
+    if (!queryFaceCoverage(face, catalog->request.charset, &probed))
+        return False;
+    FontCandidate *candidate = malloc(sizeof(*candidate));
+    if (!candidate) {
+        FcCharSetDestroy(probed);
+        return False;
     }
-    for (int i = 0; i < set->nfont; i++) {
-        if (!set->fonts[i]) {
-            FcFontSetDestroy(set);
-            return NULL;
+    FcCharSet coverage = faceCharSet(face, probed);
+    *candidate = (FontCandidate) {
+        .face = face,
+        .probed = probed,
+        .score = scoreFont(&catalog->request, face, &coverage),
+        .order = catalog->candidates.length,
+    };
+    if (!insertArray(&catalog->candidates, candidate)) {
+        FcCharSetDestroy(probed);
+        free(candidate);
+        return False;
+    }
+    return True;
+}
+
+static int compareFontCandidates(const void *left, const void *right)
+{
+    const FontCandidate *a = *(void *const *) left;
+    const FontCandidate *b = *(void *const *) right;
+    int order = compareFontScores(&a->score, &b->score);
+    return order ? order : (a->order > b->order) - (a->order < b->order);
+}
+
+#define COVERAGE_BYTES (UNICODE_LIMIT / 8)
+
+static Bool addCoverage(unsigned char *coverage, const FcCharSet *charset)
+{
+    Bool added = False;
+    for (size_t i = 0; i < charset->length; i++) {
+        const CompatFontRange *range = &charset->ranges[i];
+        for (Uint32 cp = range->first; cp <= range->last; cp++) {
+            int bit = 1 << (cp % 8);
+            if (!(coverage[cp / 8] & bit)) {
+                coverage[cp / 8] |= bit;
+                added = True;
+            }
         }
     }
-    return set;
+    return added;
+}
+
+static FcCharSet *coverageCharSet(const unsigned char *coverage)
+{
+    FcCharSet *charset = FcCharSetCreate();
+    if (!charset)
+        return NULL;
+    for (unsigned int byte = 0; byte < COVERAGE_BYTES; byte++) {
+        if (!coverage[byte])
+            continue;
+        for (unsigned int bit = 0; bit < 8; bit++) {
+            if ((coverage[byte] & (1 << bit)) &&
+                !FcCharSetAddChar(charset, 8 * byte + bit)) {
+                FcCharSetDestroy(charset);
+                return NULL;
+            }
+        }
+    }
+    return charset;
+}
+
+static size_t coverRequestedChars(const FcCharSet *requested,
+                                  const FcCharSet *available,
+                                  unsigned char *pending)
+{
+    size_t covered = 0;
+    CharSetIterator iter = {0};
+    FcChar32 cp;
+    while (charSetNext(requested, &iter, &cp) && cp < UNICODE_LIMIT) {
+        int bit = 1 << (cp % 8);
+        if ((pending[cp / 8] & bit) && FcCharSetHasChar(available, cp)) {
+            pending[cp / 8] &= ~bit;
+            covered++;
+        }
+    }
+    return covered;
+}
+
+static Bool appendSortedFace(FcFontSet *set,
+                             FontCandidate *candidate,
+                             unsigned char *coverage,
+                             Bool trim)
+{
+    candidate->selected = True;
+    FcCharSet charset = faceCharSet(candidate->face, candidate->probed);
+    Bool added = coverage && addCoverage(coverage, &charset);
+    /* An SDL sample cannot establish that the face adds no other glyphs. */
+    if (trim && set->nfont && !added && !candidate->face->sampledCoverage)
+        return True;
+    FcPattern *pattern =
+        makeFacePattern(candidate->face, candidate->probed, NULL, NULL);
+    if (!pattern)
+        return False;
+    set->fonts[set->nfont++] = pattern;
+    return True;
+}
+
+static Bool sortFontCatalog(void *data)
+{
+    FontCatalog *catalog = data;
+    Array *candidates = &catalog->candidates;
+    FcFontSet *set = createFontSet(candidates->length);
+    if (!set)
+        return False;
+    const FcCharSet *requested = catalog->request.charset;
+    Bool prioritizeCoverage =
+        requested && !requested->universal && requested->length;
+    unsigned char *pending =
+        prioritizeCoverage ? calloc(COVERAGE_BYTES, 1) : NULL;
+    unsigned char *coverage =
+        catalog->trim || catalog->csp ? calloc(COVERAGE_BYTES, 1) : NULL;
+    if ((prioritizeCoverage && !pending) ||
+        ((catalog->trim || catalog->csp) && !coverage))
+        goto failure;
+    if (candidates->length)
+        qsort(candidates->array, candidates->length, sizeof(*candidates->array),
+              compareFontCandidates);
+    if (pending) {
+        CharSetIterator iter = {0};
+        FcChar32 cp;
+        size_t remaining = 0;
+        while (charSetNext(requested, &iter, &cp) && cp < UNICODE_LIMIT) {
+            pending[cp / 8] |= 1 << (cp % 8);
+            remaining++;
+        }
+
+        /* Keep the best face first and bring forward remaining faces that cover
+         * request characters before the rest of the sorted list.
+         */
+        for (size_t i = 0; i < candidates->length && remaining; i++) {
+            FontCandidate *candidate = candidates->array[i];
+            FcCharSet charset = faceCharSet(candidate->face, candidate->probed);
+            size_t covered = coverRequestedChars(requested, &charset, pending);
+            remaining -= covered;
+            if ((!i || covered) &&
+                !appendSortedFace(set, candidate, coverage, catalog->trim))
+                goto failure;
+        }
+    }
+    for (size_t i = 0; i < candidates->length; i++) {
+        FontCandidate *candidate = candidates->array[i];
+        if (!candidate->selected &&
+            !appendSortedFace(set, candidate, coverage, catalog->trim))
+            goto failure;
+    }
+    if (catalog->csp) {
+        *catalog->csp = coverageCharSet(coverage);
+        if (!*catalog->csp)
+            goto failure;
+    }
+    free(pending);
+    free(coverage);
+    catalog->set = set;
+    return True;
+
+failure:
+    free(pending);
+    free(coverage);
+    FcFontSetDestroy(set);
+    return False;
 }
 
 FcFontSet *FcFontSort(FcConfig *config,
@@ -828,19 +1691,24 @@ FcFontSet *FcFontSort(FcConfig *config,
                       FcCharSet **csp,
                       FcResult *result)
 {
-    (void) trim;
+    (void) config;
     if (csp)
         *csp = NULL;
-    FcFontSet *set = FcFontList(config, pattern, NULL);
-    if (result) {
-        if (!set)
-            *result = FcResultOutOfMemory;
-        else if (set->nfont == 0)
-            *result = FcResultNoMatch;
-        else
-            *result = FcResultMatch;
+    FontCatalog catalog = {
+        .request = fontRequest(pattern), .trim = trim, .csp = csp};
+    Bool success = compatFontVisitIndex(collectFontCandidate, NULL,
+                                        sortFontCatalog, &catalog);
+    for (size_t i = 0; i < catalog.candidates.length; i++) {
+        FontCandidate *candidate = catalog.candidates.array[i];
+        FcCharSetDestroy(candidate->probed);
+        free(candidate);
     }
-    return set;
+    freeArray(&catalog.candidates);
+    if (result)
+        *result = !success             ? FcResultOutOfMemory
+                  : catalog.set->nfont ? FcResultMatch
+                                       : FcResultNoMatch;
+    return catalog.set;
 }
 
 void FcFontSetDestroy(FcFontSet *set)
@@ -867,35 +1735,57 @@ FcPattern *FcFontRenderPrepare(FcConfig *config,
     FcPattern *result = FcPatternDuplicate(font);
     if (!result || !pat)
         return result;
-    double d;
-    int i;
-    if (FcPatternGetDouble(pat, FC_PIXEL_SIZE, 0, &d) == FcResultMatch) {
-        FcPatternDel(result, FC_PIXEL_SIZE);
-        FcPatternAddDouble(result, FC_PIXEL_SIZE, d);
+    FcBool scalable = FcTrue;
+    FcPatternGetBool(font, FC_SCALABLE, 0, &scalable);
+    double pixel = patternPixelSize(pat);
+    double preferred = pixel;
+    double option;
+    if (!scalable && FcPatternGetDouble(font, FC_PIXEL_SIZE, 0, &preferred) ==
+                         FcResultMatch) {
+        for (int i = 1; FcPatternGetDouble(font, FC_PIXEL_SIZE, i, &option) ==
+                        FcResultMatch;
+             i++) {
+            double distance = option - pixel;
+            double best = preferred - pixel;
+            if (distance * distance < best * best)
+                preferred = option;
+        }
     }
-    if (FcPatternGetDouble(pat, FC_SIZE, 0, &d) == FcResultMatch) {
-        FcPatternDel(result, FC_SIZE);
-        FcPatternAddDouble(result, FC_SIZE, d);
-    } else if (FcPatternGetInteger(pat, FC_SIZE, 0, &i) == FcResultMatch) {
-        FcPatternDel(result, FC_SIZE);
-        FcPatternAddInteger(result, FC_SIZE, i);
+    FcPatternDel(result, FC_PIXEL_SIZE);
+    Bool success = FcPatternAddDouble(result, FC_PIXEL_SIZE, preferred);
+
+    /* What only the request says, such as rendering options, carries over.
+     * Coverage stays the face's: a request cannot add glyphs to it.
+     */
+    FcValue present;
+    for (int i = 0; i < pat->length && success; i++) {
+        const FcPatternEntry *entry = &pat->entries[i];
+        if (entry->type != FcTypeCharSet &&
+            strcmp(entry->object, FC_PIXEL_SIZE) &&
+            FcPatternGet(font, entry->object, 0, &present) != FcResultMatch)
+            success = copyPatternEntry(result, entry);
     }
-    if (FcPatternGetInteger(pat, FC_DPI, 0, &i) == FcResultMatch) {
-        FcPatternDel(result, FC_DPI);
-        FcPatternAddInteger(result, FC_DPI, i);
+    const char *const fields[] = {FC_SIZE, FC_DPI};
+    for (size_t i = 0; i < ARRAY_LENGTH(fields) && success; i++) {
+        FcValue value;
+        if (FcPatternGet(pat, fields[i], 0, &value) == FcResultMatch) {
+            FcPatternDel(result, fields[i]);
+            success = FcPatternAdd(result, fields[i], value, FcTrue);
+        }
+    }
+    if (!success) {
+        FcPatternDestroy(result);
+        return NULL;
     }
     return result;
 }
 
 static double patternDoubleField(FcPattern *pattern, const char *field)
 {
-    double d;
-    int i;
-    if (FcPatternGetDouble(pattern, field, 0, &d) == FcResultMatch)
-        return d;
-    if (FcPatternGetInteger(pattern, field, 0, &i) == FcResultMatch)
-        return (double) i;
-    return -1.0;
+    double value;
+    return FcPatternGetDouble(pattern, field, 0, &value) == FcResultMatch
+               ? value
+               : -1.0;
 }
 
 /* Resolve a font's pixel size the way fontconfig does. An explicit pixelsize is
@@ -907,50 +1797,34 @@ static double patternDoubleField(FcPattern *pattern, const char *field)
  * pixel size a native X server would. Fall back to 96 DPI, the value the compat
  * screen advertises, when no DPI is present.
  */
-static int patternSize(FcPattern *pattern)
+static double patternPixelSize(FcPattern *pattern)
 {
     double pixel = patternDoubleField(pattern, FC_PIXEL_SIZE);
-    if (pixel > 0 && pixel <= 256) {
-        int px = (int) (pixel + 0.5);
-        return px < 1 ? 1 : px;
-    }
+    if (pixel > 0 && pixel <= 256)
+        return pixel;
     double point = patternDoubleField(pattern, FC_SIZE);
     if (!(point > 0 && point <= 256))
         point = 12;
     double dpi = patternDoubleField(pattern, FC_DPI);
     if (!(dpi > 0 && dpi <= 2000))
         dpi = 96.0;
-    int px = (int) (point * dpi / 72.0 + 0.5);
-    if (px < 1)
-        px = 1;
-    if (px > 256)
-        px = 256;
-    return px;
+    pixel = point * dpi / 72.0;
+    return pixel > 256 ? 256 : pixel;
+}
+
+static int patternSize(FcPattern *pattern)
+{
+    int pixels = (int) (patternPixelSize(pattern) + 0.5);
+    return pixels < 1 ? 1 : pixels;
 }
 
 static const FcCharSet *patternCharSet(FcPattern *pattern)
 {
-    FcValue value;
-    if (FcPatternGet(pattern, FC_CHARSET, 0, &value) != FcResultMatch ||
-        value.type != FcTypeCharSet)
-        return NULL;
-    return value.u.c;
-}
-
-static const char *patternFile(FcPattern *pattern)
-{
-    FcChar8 *file = NULL;
-    if (FcPatternGetString(pattern, FC_FILE, 0, &file) == FcResultMatch)
-        return (const char *) file;
-    return NULL;
-}
-
-static const char *patternFamily(FcPattern *pattern)
-{
-    FcChar8 *family = NULL;
-    if (FcPatternGetString(pattern, FC_FAMILY, 0, &family) == FcResultMatch)
-        return (const char *) family;
-    return NULL;
+    FcCharSet *charset;
+    return FcPatternGetCharSet(pattern, FC_CHARSET, 0, &charset) ==
+                   FcResultMatch
+               ? charset
+               : NULL;
 }
 
 static FcBool ttfProvidesCodepoint(TTF_Font *font, FcChar32 codepoint)
@@ -964,8 +1838,10 @@ static FcBool ttfProvidesCharSet(TTF_Font *font, const FcCharSet *charset)
 {
     if (!charset || charset->universal || charset->length <= 0)
         return FcTrue;
-    for (int i = 0; i < charset->length; i++) {
-        if (!ttfProvidesCodepoint(font, charset->chars[i]))
+    CharSetIterator iter = {0};
+    FcChar32 cp;
+    while (charSetNext(charset, &iter, &cp)) {
+        if (!ttfProvidesCodepoint(font, cp))
             return FcFalse;
     }
     return FcTrue;
@@ -974,14 +1850,17 @@ static FcBool ttfProvidesCharSet(TTF_Font *font, const FcCharSet *charset)
 static TTF_Font *openFallbackForCharSet(const char *family,
                                         int size,
                                         const FcCharSet *charset,
-                                        char **path)
+                                        char **path,
+                                        int *index)
 {
     *path = NULL;
     if (!charset || charset->universal || charset->length <= 0)
-        return compatFontOpenFamilyFallbackPath(family, size, path);
-    for (int i = 0; i < charset->length; i++) {
-        TTF_Font *font = compatFontOpenFamilyFallbackForCharPath(
-            family, size, charset->chars[i], path);
+        return compatFontOpenFallbackFace(family, size, NULL, path, index);
+    CharSetIterator iter = {0};
+    FcChar32 cp;
+    while (charSetNext(charset, &iter, &cp)) {
+        TTF_Font *font =
+            compatFontOpenFallbackFace(family, size, &cp, path, index);
         if (ttfProvidesCharSet(font, charset))
             return font;
         if (font)
@@ -996,7 +1875,7 @@ static TTF_Font *openFallbackForCharSet(const char *family,
      * draw time. Mirror that and hand back the best-effort family fallback
      * instead of NULL so XftFontOpenPattern stays non-NULL.
      */
-    return compatFontOpenFamilyFallbackPath(family, size, path);
+    return compatFontOpenFallbackFace(family, size, NULL, path, index);
 }
 
 /* *path receives the malloc'd file the returned face was opened from (NULL if
@@ -1004,35 +1883,62 @@ static TTF_Font *openFallbackForCharSet(const char *family,
  */
 static TTF_Font *openFontFromPattern(FcPattern *pattern,
                                      char **path,
-                                     int *sizeOut)
+                                     int *indexOut,
+                                     int *sizeOut,
+                                     FcCharSet **indexedCharset)
 {
     int size = patternSize(pattern);
-    const FcCharSet *requestedCharset = patternCharSet(pattern);
+    const FcCharSet *requested = patternCharSet(pattern);
     *path = NULL;
+    *indexOut = 0;
     *sizeOut = size;
+    *indexedCharset = NULL;
 
-    /* FC_FILE wins because the caller named an exact file. Anything else routes
-     * through the shared font-family fallback chain in src/font.c so xft and
-     * the core XLoadQueryFont path agree on which TTF backs "helvetica" /
-     * "sans" / "times" / monospace.
+    /* An explicit file already identifies a face. For a bare request use the
+     * shared index, retaining the historical family-fallback size clamp.
      */
-    const char *file = patternFile(pattern);
+    FcPattern *match = NULL;
+    FcPattern *selected = pattern;
+    if (!patternString(pattern, FC_FILE)) {
+        match = FcFontMatch(NULL, pattern, NULL);
+        if (match) {
+            selected = match;
+            FcBool scalable = FcTrue;
+            FcPatternGetBool(match, FC_SCALABLE, 0, &scalable);
+            size = patternSize(match);
+            if (scalable)
+                size = compatFontFallbackSize(size);
+        }
+    }
+    const char *file = patternString(selected, FC_FILE);
     if (file) {
-        TTF_Font *font = TTF_OpenFont(file, size);
-        if (font && ttfProvidesCharSet(font, requestedCharset)) {
+        int index = 0;
+        FcPatternGetInteger(selected, FC_INDEX, 0, &index);
+        TTF_Font *font =
+            index >= 0 ? xc_TTF_OpenFontIndex(file, size, index) : NULL;
+        if (font &&
+            (selected->faceCoverage || ttfProvidesCharSet(font, requested))) {
             *path = xftStrdup(file);
+            if (selected->faceCoverage)
+                *indexedCharset = copyCharSet(patternCharSet(selected));
+            FcPatternDestroy(match);
             if (!*path) {
+                FcCharSetDestroy(*indexedCharset);
+                *indexedCharset = NULL;
                 TTF_CloseFont(font);
                 return NULL;
             }
+            *indexOut = index;
+            *sizeOut = size;
             return font;
         }
         if (font)
             TTF_CloseFont(font);
     }
+    FcPatternDestroy(match);
     *sizeOut = compatFontFallbackSize(size);
-    return openFallbackForCharSet(patternFamily(pattern), *sizeOut,
-                                  requestedCharset, path);
+    return openFallbackForCharSet(patternString(pattern, FC_FAMILY), *sizeOut,
+                                  requested, path, indexOut);
 }
 
 static FcCharSet *charSetForTtf(TTF_Font *ttf, const FcCharSet *requested)
@@ -1041,10 +1947,12 @@ static FcCharSet *charSetForTtf(TTF_Font *ttf, const FcCharSet *requested)
     if (!charset)
         return NULL;
     if (requested && !requested->universal) {
-        for (int i = 0; i < requested->length; i++) {
-            if (!ttfProvidesCodepoint(ttf, requested->chars[i]))
+        CharSetIterator iter = {0};
+        FcChar32 cp;
+        while (charSetNext(requested, &iter, &cp)) {
+            if (!ttfProvidesCodepoint(ttf, cp))
                 continue;
-            if (!FcCharSetAddChar(charset, requested->chars[i])) {
+            if (!FcCharSetAddChar(charset, cp)) {
                 FcCharSetDestroy(charset);
                 return NULL;
             }
@@ -1120,23 +2028,14 @@ FcPattern *XftFontMatch(Display *dpy,
 {
     (void) dpy;
     (void) screen;
-    if (!pattern) {
-        if (result)
-            *result = FcResultNoMatch;
-        return NULL;
-    }
-
-    /* Real Xft returns a fresh pattern owned by the caller. Keep the match
-     * independent so later edits to the original pattern cannot change it.
-     */
-    FcPattern *match = FcPatternDuplicate(pattern);
-    if (!match) {
-        if (result)
-            *result = FcResultOutOfMemory;
-        return NULL;
+    FcResult status;
+    FcPattern *match = FcFontMatch(NULL, pattern, &status);
+    if (pattern && status == FcResultNoMatch) {
+        match = FcPatternDuplicate(pattern);
+        status = match ? FcResultMatch : FcResultOutOfMemory;
     }
     if (result)
-        *result = FcResultMatch;
+        *result = status;
     return match;
 }
 
@@ -1147,7 +2046,10 @@ XftFont *XftFontOpenPattern(Display *dpy, FcPattern *pattern)
         return NULL;
     char *facePath = NULL;
     int faceSize = 0;
-    TTF_Font *ttf = openFontFromPattern(pattern, &facePath, &faceSize);
+    int faceIndex = 0;
+    FcCharSet *indexedCharset = NULL;
+    TTF_Font *ttf = openFontFromPattern(pattern, &facePath, &faceIndex,
+                                        &faceSize, &indexedCharset);
     if (!ttf) {
         free(facePath);
         return NULL;
@@ -1156,6 +2058,7 @@ XftFont *XftFontOpenPattern(Display *dpy, FcPattern *pattern)
     if (!font) {
         TTF_CloseFont(ttf);
         free(facePath);
+        FcCharSetDestroy(indexedCharset);
         return NULL;
     }
     font->ttf = ttf;
@@ -1165,14 +2068,11 @@ XftFont *XftFontOpenPattern(Display *dpy, FcPattern *pattern)
     /* Measure the selected face at its opened size. The fallback uses the
      * scalable face's nominal maximum or the widest glyph SDL_ttf can probe. */
     font->public.max_advance_width =
-        compatFontMaxAdvance(ttf, facePath, faceSize);
+        compatFontMaxAdvanceForIndex(ttf, facePath, faceIndex, faceSize);
     free(facePath);
-    FcValue charsetValue;
-    const FcCharSet *requestedCharset = NULL;
-    if (FcPatternGet(pattern, FC_CHARSET, 0, &charsetValue) == FcResultMatch &&
-        charsetValue.type == FcTypeCharSet)
-        requestedCharset = charsetValue.u.c;
-    font->public.charset = charSetForTtf(ttf, requestedCharset);
+    font->public.charset = indexedCharset
+                               ? indexedCharset
+                               : charSetForTtf(ttf, patternCharSet(pattern));
     if (!font->public.charset) {
         TTF_CloseFont(ttf);
         free(font);
@@ -1202,7 +2102,14 @@ XftFont *XftFontOpenName(Display *dpy, int screen, const char *name)
 
 XftFont *XftFontOpenXlfd(Display *dpy, int screen, const char *xlfd)
 {
-    return XftFontOpenName(dpy, screen, xlfd);
+    if (!xlfd || xlfd[0] != '-')
+        return XftFontOpenName(dpy, screen, xlfd);
+    FcPattern *pattern = XftXlfdParse(xlfd, FcFalse, FcFalse);
+    if (!pattern)
+        return NULL;
+    XftFont *font = XftFontOpenPattern(dpy, pattern);
+    FcPatternDestroy(pattern);
+    return font;
 }
 
 /* Parse an X Logical Font Description into a pattern (family plus pixel size).
@@ -1242,6 +2149,17 @@ FcPattern *XftXlfdParse(const char *xlfd_orig,
     const char *family =
         (nt > 2 && tokens[2][0] && strcmp(tokens[2], "*")) ? tokens[2] : "Sans";
     FcPatternAddString(pattern, FC_FAMILY, (const FcChar8 *) family);
+    if (nt > 3 && !strcasecmp(tokens[3], "bold"))
+        FcPatternAddInteger(pattern, FC_WEIGHT, FC_WEIGHT_BOLD);
+    if (nt > 4 && !strcasecmp(tokens[4], "i"))
+        FcPatternAddInteger(pattern, FC_SLANT, FC_SLANT_ITALIC);
+    if (nt > 4 && !strcasecmp(tokens[4], "o"))
+        FcPatternAddInteger(pattern, FC_SLANT, FC_SLANT_OBLIQUE);
+    if (nt > 5 && !strcasecmp(tokens[5], "condensed"))
+        FcPatternAddInteger(pattern, FC_WIDTH, FC_WIDTH_CONDENSED);
+    if (nt > 11 &&
+        (!strcasecmp(tokens[11], "m") || !strcasecmp(tokens[11], "c")))
+        FcPatternAddInteger(pattern, FC_SPACING, FC_MONO);
     if (nt > 7 && tokens[7][0]) {
         long px = strtol(tokens[7], NULL, 10);
         if (px >= 1 && px <= 256)
@@ -1251,15 +2169,58 @@ FcPattern *XftXlfdParse(const char *xlfd_orig,
     return pattern;
 }
 
-/* Enumerate the font families this backend can render. The variadic pattern and
- * object-set selectors real XftListFonts takes are ignored; callers use this to
- * populate a family list and get the shim's Monospace / Sans / Serif set.
+/* Read the object, type and value triples of the Xft varargs calls, up to the
+ * NULL that ends them.
  */
+static void addPatternArguments(FcPattern *pattern, va_list *ap)
+{
+    const char *object;
+    while ((object = va_arg(*ap, const char *))) {
+        int type = va_arg(*ap, int);
+        if (type == FcTypeString) {
+            const char *s = va_arg(*ap, const char *);
+            FcPatternAddString(pattern, object, (const FcChar8 *) s);
+        } else if (type == FcTypeInteger) {
+            int i = va_arg(*ap, int);
+            FcPatternAddInteger(pattern, object, i);
+        } else if (type == FcTypeDouble) {
+            double d = va_arg(*ap, double);
+            FcPatternAddDouble(pattern, object, d);
+        } else if (type == FcTypeBool) {
+            FcBool b = va_arg(*ap, int);
+            FcPatternAddBool(pattern, object, b);
+        } else if (type == FcTypeCharSet) {
+            const FcCharSet *cs = va_arg(*ap, const FcCharSet *);
+            FcPatternAddCharSet(pattern, object, cs);
+        } else {
+            (void) va_arg(*ap, void *);
+        }
+    }
+}
+
+/* The arguments are the pattern to match, NULL, the objects to list, NULL. */
 FcFontSet *XftListFonts(Display *dpy, int screen, ...)
 {
     (void) dpy;
     (void) screen;
-    return FcFontList(NULL, NULL, NULL);
+    FcPattern *pattern = FcPatternCreate();
+    FcObjectSet *objects = FcObjectSetCreate();
+    Bool success = pattern && objects;
+    if (success) {
+        va_list ap;
+        va_start(ap, screen);
+        addPatternArguments(pattern, &ap);
+        const char *object;
+        while (success && (object = va_arg(ap, const char *)))
+            success = FcObjectSetAdd(objects, object);
+        va_end(ap);
+    }
+
+    /* As in Xft, naming no object lists no property. */
+    FcFontSet *set = success ? FcFontList(NULL, pattern, objects) : NULL;
+    FcObjectSetDestroy(objects);
+    FcPatternDestroy(pattern);
+    return set;
 }
 
 XftFont *XftFontOpen(Display *dpy, int screen, ...)
@@ -1269,25 +2230,7 @@ XftFont *XftFontOpen(Display *dpy, int screen, ...)
         return NULL;
     va_list ap;
     va_start(ap, screen);
-    const char *object;
-    while ((object = va_arg(ap, const char *))) {
-        int type = va_arg(ap, int);
-        if (type == FcTypeString) {
-            const char *s = va_arg(ap, const char *);
-            FcPatternAddString(pattern, object, (const FcChar8 *) s);
-        } else if (type == FcTypeInteger) {
-            int i = va_arg(ap, int);
-            FcPatternAddInteger(pattern, object, i);
-        } else if (type == FcTypeDouble) {
-            double d = va_arg(ap, double);
-            FcPatternAddDouble(pattern, object, d);
-        } else if (type == FcTypeBool) {
-            FcBool b = va_arg(ap, int);
-            FcPatternAddBool(pattern, object, b);
-        } else {
-            (void) va_arg(ap, void *);
-        }
-    }
+    addPatternArguments(pattern, &ap);
     va_end(ap);
     XftFont *font = XftFontOpenPattern(dpy, pattern);
     FcPatternDestroy(pattern);

@@ -268,10 +268,9 @@ WASM_EXAMPLE_YIELD_LDFLAGS := -Wl,--wrap=poll -Wl,--wrap=select \
 
 # Font stack. These examples never open a font file, so they drop the
 # SDL_ttf/freetype/harfbuzz stack (about 1.6 MB, over half the artifact): filter
-# the TTF/freetype port flags out of the compile+link and satisfy font.c/xft.c's
-# residual TTF references (pulled in by XOpenDisplay's font-storage init) with
-# no-op stubs (examples/wasm-nofont-stub.c). The example .c files include no SDL
-# headers, so the -sUSE_SDL=2 left in the filtered CPPFLAGS still links the
+# the TTF/freetype port flags out of the example build and satisfy residual
+# TTF references with no-op stubs (examples/wasm-nofont-stub.c). The example
+# .c files include no SDL headers, so the -sUSE_SDL=2 left in CPPFLAGS links the
 # core's SDL2 use. Some examples are deliberately plain blocking Xlib clients
 # (XNextEvent/select/usleep), so link the existing browser yield bridge instead
 # of carrying per-example Emscripten loops.
@@ -284,6 +283,16 @@ WASM_EXAMPLE_YIELD_LDFLAGS := -Wl,--wrap=poll -Wl,--wrap=select \
 WASM_EXAMPLE_CPPFLAGS := $(filter-out -sUSE_SDL_TTF=2 -sUSE_FREETYPE=1,$(CPPFLAGS))
 WASM_EXAMPLE_LINK_LIBS := $(PIXMAN_LIBS) -lm
 WASM_NOFONT_STUB := $(OUT)/examples/wasm-nofont-stub.o
+WASM_NOFONT_METRICS := $(OBJROOT)/src/font-metrics-nofont.o
+
+# Supply these definitions before the archive so the linker leaves its
+# FreeType-enabled font-metrics.o member for full-font consumers.
+$(WASM_NOFONT_METRICS): src/font-metrics.c $(SDL_BACKEND_STAMP) mk/wasm-deps.mk \
+    | $(WASM_PIXMAN_LIB)
+	@mkdir -p $(dir $@)
+	@echo "  CC      $@"
+	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(STRICT_CFLAGS) $(CFLAGS_EXTRA) \
+	    -DXC_NO_FREETYPE $(DEPFLAGS) -c $< -o $@
 
 # Compiled with the SDL_ttf header (for the prototypes) but linked without the
 # port; the stub bodies stand in for it.
@@ -301,10 +310,12 @@ $(WASM_NOFONT_STUB): examples/wasm-nofont-stub.c mk/wasm-deps.mk
 # -o the .html explicitly (via the stem) so a rebuild triggered by a missing .js
 # or .wasm still drives emcc's .html output, not $@.
 $(OUT)/%.html $(OUT)/%.js $(OUT)/%.wasm: examples/%.c $(TARGET) \
-    $(WASM_NOFONT_STUB) $(WASM_EXAMPLE_YIELD_OBJS) $(WASM_SHELL) mk/wasm-deps.mk
+    $(WASM_NOFONT_METRICS) $(WASM_NOFONT_STUB) $(WASM_EXAMPLE_YIELD_OBJS) \
+    $(WASM_SHELL) mk/wasm-deps.mk
 	@echo "  LD      $(OUT)/$*.html"
 	$(Q)$(CC) $(WASM_EXAMPLE_CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) $< \
-	    $(TARGET) $(WASM_NOFONT_STUB) $(WASM_EXAMPLE_YIELD_OBJS) \
+	    $(WASM_NOFONT_METRICS) $(TARGET) $(WASM_NOFONT_STUB) \
+	    $(WASM_EXAMPLE_YIELD_OBJS) \
 	    $(WASM_EXAMPLE_LINK_LIBS) $(WASM_EXAMPLE_LDFLAGS) \
 	    $(WASM_EXAMPLE_YIELD_LDFLAGS) -o $(OUT)/$*.html
 

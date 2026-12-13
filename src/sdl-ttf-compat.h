@@ -80,6 +80,38 @@ static inline SDL_Surface *xc_TTF_RenderUTF8_Blended(TTF_Font *font,
       SDL_TTF_PATCHLEVEL >= (z)))
 #endif
 
+#if !defined(LIBX11_COMPAT_SDL3) || defined(TTF_PROP_FONT_CREATE_FACE_NUMBER)
+#define XC_TTF_HAS_FACE_INDEX 1
+#else
+#define XC_TTF_HAS_FACE_INDEX 0
+#endif
+
+static inline TTF_Font *xc_TTF_OpenFontIndex(const char *path,
+                                             int size,
+                                             int index)
+{
+    if (!index)
+        return TTF_OpenFont(path, size);
+#if !XC_TTF_HAS_FACE_INDEX
+    return NULL;
+#elif defined(LIBX11_COMPAT_SDL3)
+    SDL_PropertiesID props = SDL_CreateProperties();
+    if (!props)
+        return NULL;
+    TTF_Font *font = NULL;
+    if (SDL_SetStringProperty(props, TTF_PROP_FONT_CREATE_FILENAME_STRING,
+                              path) &&
+        SDL_SetFloatProperty(props, TTF_PROP_FONT_CREATE_SIZE_FLOAT,
+                             (float) size) &&
+        SDL_SetNumberProperty(props, TTF_PROP_FONT_CREATE_FACE_NUMBER, index))
+        font = TTF_OpenFontWithProperties(props);
+    SDL_DestroyProperties(props);
+    return font;
+#else
+    return TTF_OpenFontIndex(path, size, index);
+#endif
+}
+
 static inline int xc_TTF_GlyphIsProvidedUcs4(TTF_Font *font, Uint32 ch)
 {
 #ifdef LIBX11_COMPAT_SDL3

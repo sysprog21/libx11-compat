@@ -65,6 +65,7 @@ typedef struct _FcValue {
 #define FC_STYLE "style"
 #define FC_SLANT "slant"
 #define FC_WEIGHT "weight"
+#define FC_WIDTH "width"
 #define FC_SIZE "size"
 #define FC_PIXEL_SIZE "pixelsize"
 #define FC_FILE "file"
@@ -92,10 +93,27 @@ typedef struct _FcValue {
 #define FC_SLANT_ITALIC 100
 #define FC_SLANT_OBLIQUE 110
 
+#define FC_WEIGHT_THIN 0
+#define FC_WEIGHT_EXTRALIGHT 40
 #define FC_WEIGHT_LIGHT 50
+#define FC_WEIGHT_DEMILIGHT 55
+#define FC_WEIGHT_BOOK 75
 #define FC_WEIGHT_REGULAR 80
 #define FC_WEIGHT_MEDIUM 100
+#define FC_WEIGHT_DEMIBOLD 180
 #define FC_WEIGHT_BOLD 200
+#define FC_WEIGHT_EXTRABOLD 205
+#define FC_WEIGHT_BLACK 210
+
+#define FC_WIDTH_ULTRACONDENSED 50
+#define FC_WIDTH_EXTRACONDENSED 63
+#define FC_WIDTH_CONDENSED 75
+#define FC_WIDTH_SEMICONDENSED 87
+#define FC_WIDTH_NORMAL 100
+#define FC_WIDTH_SEMIEXPANDED 113
+#define FC_WIDTH_EXPANDED 125
+#define FC_WIDTH_EXTRAEXPANDED 150
+#define FC_WIDTH_ULTRAEXPANDED 200
 
 /* Maximum bytes needed to encode any UTF-8 codepoint. The RFC-3629 range stops
  * at 4, but fontconfig sizes scratch buffers off the original 6-byte UTF-8 spec

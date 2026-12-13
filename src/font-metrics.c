@@ -13,9 +13,9 @@
  *     (__has_include) but resolve the library with dlopen at run time, so
  *     libX11 gains no link-time dependency and a host without libfreetype
  *     degrades instead of failing to load.
- *   - Emscripten links the FreeType port directly when the port is enabled;
- *     with the port filtered out (nofont build) the headers are absent and the
- *     fallback below is used.
+ *   - Emscripten links the FreeType port directly for full-font consumers.
+ *     The no-font examples compile this unit with XC_NO_FREETYPE because
+ *     the Emscripten sysroot can still contain the port's headers.
  *
  * -DXC_NO_FREETYPE forces the fallback at build time; setting the environment
  * variable LIBX11_COMPAT_NO_FREETYPE (any value) forces it at run time, which
@@ -28,6 +28,7 @@
 #include "font.h"
 #include "sdl-ttf-compat.h"
 
+#include <fontconfig/fontconfig.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -43,6 +44,7 @@
 #ifdef XC_HAVE_FREETYPE_HEADERS
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_TRUETYPE_TABLES_H
 #ifndef __EMSCRIPTEN__
 #include <dlfcn.h>
 #endif
@@ -53,6 +55,10 @@ typedef struct {
     FT_Error (*newFace)(FT_Library, const char *, FT_Long, FT_Face *);
     FT_Error (*setPixelSizes)(FT_Face, FT_UInt, FT_UInt);
     FT_Error (*doneFace)(FT_Face);
+    FT_Error (*selectCharmap)(FT_Face, FT_Encoding);
+    FT_ULong (*firstChar)(FT_Face, FT_UInt *);
+    FT_ULong (*nextChar)(FT_Face, FT_ULong, FT_UInt *);
+    void *(*sfntTable)(FT_Face, FT_Sfnt_Tag);
 } XcFt;
 
 #ifdef __EMSCRIPTEN__
@@ -63,6 +69,10 @@ static void *xcFtOpen(XcFt *ft)
     ft->newFace = FT_New_Face;
     ft->setPixelSizes = FT_Set_Pixel_Sizes;
     ft->doneFace = FT_Done_Face;
+    ft->selectCharmap = FT_Select_Charmap;
+    ft->firstChar = FT_Get_First_Char;
+    ft->nextChar = FT_Get_Next_Char;
+    ft->sfntTable = FT_Get_Sfnt_Table;
     return ft;
 }
 static void xcFtClose(void *handle)
@@ -94,8 +104,13 @@ static void *xcFtOpen(XcFt *ft)
     *(void **) &ft->newFace = dlsym(h, "FT_New_Face");
     *(void **) &ft->setPixelSizes = dlsym(h, "FT_Set_Pixel_Sizes");
     *(void **) &ft->doneFace = dlsym(h, "FT_Done_Face");
+    *(void **) &ft->selectCharmap = dlsym(h, "FT_Select_Charmap");
+    *(void **) &ft->firstChar = dlsym(h, "FT_Get_First_Char");
+    *(void **) &ft->nextChar = dlsym(h, "FT_Get_Next_Char");
+    *(void **) &ft->sfntTable = dlsym(h, "FT_Get_Sfnt_Table");
     if (!ft->initFreeType || !ft->doneFreeType || !ft->newFace ||
-        !ft->setPixelSizes || !ft->doneFace) {
+        !ft->setPixelSizes || !ft->doneFace || !ft->selectCharmap ||
+        !ft->firstChar || !ft->nextChar || !ft->sfntTable) {
         dlclose(h);
         return NULL;
     }
@@ -107,8 +122,155 @@ static void xcFtClose(void *handle)
 }
 #endif
 
+struct CompatFontMetadata {
+    XcFt ft;
+    void *handle;
+    FT_Library library;
+};
+
+CompatFontMetadata *compatFontMetadataOpen(void)
+{
+    if (getenv("LIBX11_COMPAT_NO_FREETYPE"))
+        return NULL;
+    CompatFontMetadata *metadata = malloc(sizeof(*metadata));
+    if (!metadata)
+        return NULL;
+    metadata->handle = xcFtOpen(&metadata->ft);
+    if (!metadata->handle || metadata->ft.initFreeType(&metadata->library)) {
+        if (metadata->handle)
+            xcFtClose(metadata->handle);
+        free(metadata);
+        return NULL;
+    }
+    return metadata;
+}
+
+void compatFontMetadataClose(CompatFontMetadata *metadata)
+{
+    if (!metadata)
+        return;
+    metadata->ft.doneFreeType(metadata->library);
+    xcFtClose(metadata->handle);
+    free(metadata);
+}
+
+static int fontWeight(unsigned int weight)
+{
+    static const int weights[] = {
+        FC_WEIGHT_THIN,    FC_WEIGHT_EXTRALIGHT, FC_WEIGHT_LIGHT,
+        FC_WEIGHT_REGULAR, FC_WEIGHT_MEDIUM,     FC_WEIGHT_DEMIBOLD,
+        FC_WEIGHT_BOLD,    FC_WEIGHT_EXTRABOLD,  FC_WEIGHT_BLACK,
+    };
+    if (weight <= 100)
+        return weights[0];
+    if (weight >= 900)
+        return weights[8];
+    unsigned int base = weight / 100 - 1;
+    return weights[base] +
+           (weights[base + 1] - weights[base]) * (int) (weight % 100) / 100;
+}
+
+static Bool visitMetadataFace(XcFt *ft,
+                              FT_Face face,
+                              CompatFontFace *entry,
+                              Bool (*visit)(const CompatFontFace *, void *),
+                              void *data)
+{
+    entry->family = face->family_name ? face->family_name : "";
+    entry->style = face->style_name ? face->style_name : "Regular";
+    entry->weight = face->style_flags & FT_STYLE_FLAG_BOLD ? FC_WEIGHT_BOLD
+                                                           : FC_WEIGHT_REGULAR;
+    entry->slant = face->style_flags & FT_STYLE_FLAG_ITALIC ? FC_SLANT_ITALIC
+                                                            : FC_SLANT_ROMAN;
+    if (strstr(entry->style, "Oblique"))
+        entry->slant = FC_SLANT_OBLIQUE;
+    entry->width = FC_WIDTH_NORMAL;
+    entry->spacing = FT_IS_FIXED_WIDTH(face) ? FC_MONO : FC_PROPORTIONAL;
+    entry->scalable = !!FT_IS_SCALABLE(face);
+
+    const TT_OS2 *os2 = ft->sfntTable(face, FT_SFNT_OS2);
+    if (os2 && os2->version != 0xffff) {
+        static const int widths[] = {
+            FC_WIDTH_ULTRACONDENSED, FC_WIDTH_EXTRACONDENSED,
+            FC_WIDTH_CONDENSED,      FC_WIDTH_SEMICONDENSED,
+            FC_WIDTH_NORMAL,         FC_WIDTH_SEMIEXPANDED,
+            FC_WIDTH_EXPANDED,       FC_WIDTH_EXTRAEXPANDED,
+            FC_WIDTH_ULTRAEXPANDED,
+        };
+        if (os2->usWeightClass)
+            entry->weight = fontWeight(os2->usWeightClass);
+        if (os2->usWidthClass >= 1 && os2->usWidthClass <= 9)
+            entry->width = widths[os2->usWidthClass - 1];
+        if (os2->version >= 4 && (os2->fsSelection & (1 << 9)))
+            entry->slant = FC_SLANT_OBLIQUE;
+    }
+
+    CompatFontRange *ranges = NULL;
+    size_t rangeCount = 0, capacity = 0;
+    if (!ft->selectCharmap(face, FT_ENCODING_UNICODE)) {
+        FT_UInt glyph;
+        for (FT_ULong cp = ft->firstChar(face, &glyph); glyph && cp <= 0x10ffff;
+             cp = ft->nextChar(face, cp, &glyph)) {
+            if (rangeCount && cp == ranges[rangeCount - 1].last + 1) {
+                ranges[rangeCount - 1].last = (Uint32) cp;
+                continue;
+            }
+            if (rangeCount == capacity) {
+                capacity = capacity ? capacity * 2 : 32;
+                CompatFontRange *grown =
+                    realloc(ranges, capacity * sizeof(*ranges));
+                if (!grown) {
+                    free(ranges);
+                    return False;
+                }
+                ranges = grown;
+            }
+            ranges[rangeCount++] = (CompatFontRange) {(Uint32) cp, (Uint32) cp};
+        }
+    }
+    int *sizes = NULL;
+    if (!entry->scalable && face->num_fixed_sizes > 0) {
+        sizes = calloc((size_t) face->num_fixed_sizes, sizeof(*sizes));
+        if (!sizes) {
+            free(ranges);
+            return False;
+        }
+        for (int i = 0; i < face->num_fixed_sizes; i++)
+            sizes[i] = (int) (face->available_sizes[i].y_ppem / 64);
+    }
+    entry->ranges = ranges;
+    entry->rangeCount = rangeCount;
+    entry->pixelSizes = sizes;
+    entry->sizeCount = sizes ? (size_t) face->num_fixed_sizes : 0;
+    Bool success = visit(entry, data);
+    free(sizes);
+    free(ranges);
+    return success;
+}
+
+Bool compatFontMetadataRead(CompatFontMetadata *metadata,
+                            const char *path,
+                            Bool (*visit)(const CompatFontFace *, void *),
+                            void *data)
+{
+    XcFt *ft = &metadata->ft;
+    FT_Long count = 1;
+    for (int index = 0; index < count && index <= 0xffff; index++) {
+        FT_Face face;
+        if (ft->newFace(metadata->library, path, index, &face))
+            continue;
+        count = XC_TTF_HAS_FACE_INDEX ? face->num_faces : 1;
+        CompatFontFace entry = {.filePath = path, .index = index};
+        Bool success = visitMetadataFace(ft, face, &entry, visit, data);
+        ft->doneFace(face);
+        if (!success)
+            return False;
+    }
+    return True;
+}
+
 /* Returns the FreeType max advance in pixels (> 0), or 0 when unavailable. */
-static int freetypeMaxAdvance(const char *path, int size)
+static int freetypeMaxAdvance(const char *path, int index, int size)
 {
     if (!path || size <= 0 || getenv("LIBX11_COMPAT_NO_FREETYPE"))
         return 0;
@@ -120,10 +282,8 @@ static int freetypeMaxAdvance(const char *path, int size)
     FT_Library lib;
     if (ft.initFreeType(&lib) == 0) {
         FT_Face face;
-        /* Face index 0 and FT_Set_Pixel_Sizes match what TTF_OpenFont does. A
-         * bitmap-only face that rejects the size simply yields 0 -> fallback.
-         */
-        if (ft.newFace(lib, path, 0, &face) == 0) {
+        /* A bitmap-only face may reject the size and use the fallback. */
+        if (ft.newFace(lib, path, index, &face) == 0) {
             if (ft.setPixelSizes(face, 0, (FT_UInt) size) == 0 && face->size) {
                 FT_Pos units = face->size->metrics.max_advance;
                 FT_Pos adv = units / 64 + (units % 64 > 0);
@@ -138,9 +298,32 @@ static int freetypeMaxAdvance(const char *path, int size)
     return result;
 }
 #else
-static int freetypeMaxAdvance(const char *path, int size)
+CompatFontMetadata *compatFontMetadataOpen(void)
+{
+    return NULL;
+}
+
+void compatFontMetadataClose(CompatFontMetadata *metadata)
+{
+    (void) metadata;
+}
+
+Bool compatFontMetadataRead(CompatFontMetadata *metadata,
+                            const char *path,
+                            Bool (*visit)(const CompatFontFace *, void *),
+                            void *data)
+{
+    (void) metadata;
+    (void) path;
+    (void) visit;
+    (void) data;
+    return False;
+}
+
+static int freetypeMaxAdvance(const char *path, int index, int size)
 {
     (void) path;
+    (void) index;
     (void) size;
     return 0;
 }
@@ -170,14 +353,16 @@ static int readFontBytes(FILE *file,
 /* OpenType head.unitsPerEm and hhea.advanceWidthMax are face-wide design
  * metrics. For a collection, SDL_ttf opens face zero and table offsets are
  * relative to the beginning of the file. */
-static int sfntAdvance(FILE *file, long length, int size)
+static int sfntAdvance(FILE *file, long length, int index, int size)
 {
     unsigned char header[16];
     uint64_t directory = 0;
     if (!readFontBytes(file, length, 0, header, 12))
         return 0;
     if (memcmp(header, "ttcf", 4) == 0) {
-        if (!sfntU32(header + 8) || !readFontBytes(file, length, 12, header, 4))
+        if ((uint32_t) index >= sfntU32(header + 8) ||
+            !readFontBytes(file, length, 12 + 4ull * (unsigned int) index,
+                           header, 4))
             return 0;
         directory = sfntU32(header);
         if (!readFontBytes(file, length, directory, header, 12))
@@ -224,7 +409,7 @@ static int sfntAdvance(FILE *file, long length, int size)
     return pixels <= INT_MAX ? (int) pixels : 0;
 }
 
-static int sfntMaxAdvance(const char *path, int size)
+static int sfntMaxAdvance(const char *path, int index, int size)
 {
     if (!path || size <= 0)
         return 0;
@@ -232,7 +417,7 @@ static int sfntMaxAdvance(const char *path, int size)
     if (!file)
         return 0;
     long length = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : -1;
-    int advance = length >= 0 ? sfntAdvance(file, length, size) : 0;
+    int advance = length >= 0 ? sfntAdvance(file, length, index, size) : 0;
     fclose(file);
     return advance;
 }
@@ -258,12 +443,20 @@ static int scanMaxAdvance(TTF_Font *font)
     return widest;
 }
 
-int compatFontMaxAdvance(TTF_Font *font, const char *path, int size)
+int compatFontMaxAdvanceForIndex(TTF_Font *font,
+                                 const char *path,
+                                 int index,
+                                 int size)
 {
     if (!font)
         return 0;
-    int advance = freetypeMaxAdvance(path, size);
+    int advance = freetypeMaxAdvance(path, index, size);
     if (!advance)
-        advance = sfntMaxAdvance(path, size);
+        advance = sfntMaxAdvance(path, index, size);
     return advance > 0 ? advance : scanMaxAdvance(font);
+}
+
+int compatFontMaxAdvance(TTF_Font *font, const char *path, int size)
+{
+    return compatFontMaxAdvanceForIndex(font, path, 0, size);
 }
