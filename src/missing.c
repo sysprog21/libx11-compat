@@ -2689,15 +2689,6 @@ Status XGetIconName(register Display *dpy, Window w, char **icon_name)
     return fetchLatin1NameProperty(dpy, w, XA_WM_ICON_NAME, icon_name);
 }
 
-int XStoreBuffer(register Display *dpy,
-                 _Xconst char *bytes,
-                 int nbytes,
-                 register int buffer)
-{
-    WARN_UNIMPLEMENTED;
-    return 0;
-}
-
 int XRebindKeysym(Display *dpy,
                   KeySym keysym,
                   KeySym *mlist,
@@ -3526,12 +3517,6 @@ Status XGetRGBColormaps(Display *dpy,
     return 1;
 }
 
-int XStoreBytes(register Display *dpy, _Xconst char *bytes, int nbytes)
-{
-    WARN_UNIMPLEMENTED;
-    return 0;
-}
-
 Status XGetWMName(Display *dpy, Window w, XTextProperty *tp)
 {
     /* Deliberately wider than libX11, which reads XA_WM_NAME only: this library
@@ -3578,22 +3563,6 @@ char *XScreenResourceString(Screen *screen)
     return screen->display->xdefaults;
 }
 
-
-char *XFetchBuffer(register Display *dpy, int *nbytes, register int buffer)
-{
-    WARN_UNIMPLEMENTED;
-    if (nbytes)
-        *nbytes = 0;
-    return NULL;
-}
-
-char *XFetchBytes(register Display *dpy, int *nbytes)
-{
-    WARN_UNIMPLEMENTED;
-    if (nbytes)
-        *nbytes = 0;
-    return NULL;
-}
 
 char *XResourceManagerString(Display *dpy)
 {
@@ -4105,12 +4074,6 @@ Status XcmsCIEXYZToCIEuvY(XcmsCCC ccc,
                           XcmsColor *puvY_WhitePt,
                           XcmsColor *pColors_in_out,
                           unsigned int nColors)
-{
-    WARN_UNIMPLEMENTED;
-    return 0;
-}
-
-int XRotateBuffers(register Display *dpy, int rotate)
 {
     WARN_UNIMPLEMENTED;
     return 0;
