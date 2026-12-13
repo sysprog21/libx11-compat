@@ -207,7 +207,10 @@ static Bool useFontSetFontForGC(GC gc, XFontSet font_set, Font *oldFontReturn)
         return False;
     if (!compatFontRetainForGC(newFont))
         return False;
-    compatFontReleaseForGC(oldFont);
+
+    /* The GC's reference to oldFont passes to the caller until the restore, so
+     * a font the client already unloaded survives the swap.
+     */
     gContext->font = newFont;
     GC_BUMP_GENERATION(gContext);
     if (oldFontReturn)
@@ -220,12 +223,7 @@ static void restoreGCFontAfterFontSet(GC gc, Font oldFont)
     if (!gc)
         return;
     GraphicContext *gContext = GET_GC(gc);
-    Font current = gContext->font;
-    if (current == oldFont)
-        return;
-    if (oldFont != None && !compatFontRetainForGC(oldFont))
-        return;
-    compatFontReleaseForGC(current);
+    compatFontReleaseForGC(gContext->font);
     gContext->font = oldFont;
     GC_BUMP_GENERATION(gContext);
 }
@@ -1967,6 +1965,115 @@ Bool XContextDependentDrawing(XFontSet font_set)
 
 /* XUngrabKey is defined alongside XGrabKey in src/input.c. */
 
+static int encode_wide_char(wchar_t wide, char *utf8)
+{
+    unsigned long cp = (unsigned long) wide;
+    if (cp < 0x80) {
+        utf8[0] = (char) cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        utf8[0] = (char) (0xc0 | (cp >> 6));
+        utf8[1] = (char) (0x80 | (cp & 0x3f));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        utf8[0] = (char) (0xe0 | (cp >> 12));
+        utf8[1] = (char) (0x80 | ((cp >> 6) & 0x3f));
+        utf8[2] = (char) (0x80 | (cp & 0x3f));
+        return 3;
+    }
+    if (cp <= 0x10ffff) {
+        utf8[0] = (char) (0xf0 | (cp >> 18));
+        utf8[1] = (char) (0x80 | ((cp >> 12) & 0x3f));
+        utf8[2] = (char) (0x80 | ((cp >> 6) & 0x3f));
+        utf8[3] = (char) (0x80 | (cp & 0x3f));
+        return 4;
+    }
+    return 0;
+}
+
+static char *wchar_to_utf8(_Xconst wchar_t *wide,
+                           int wide_len,
+                           int *out_len,
+                           int *glyph_count)
+{
+    *out_len = 0;
+    *glyph_count = 0;
+    if (!wide || wide_len <= 0 || (size_t) wide_len > (SIZE_MAX - 1) / 4)
+        return NULL;
+    size_t cap = (size_t) wide_len * 4 + 1;
+    char *buf = malloc(cap);
+    if (!buf)
+        return NULL;
+
+    size_t pos = 0;
+    int count = 0;
+    for (int i = 0; i < wide_len; i++) {
+        int len = encode_wide_char(wide[i], buf + pos);
+        pos += len;
+        count += len > 0;
+    }
+    if (pos > INT_MAX) {
+        free(buf);
+        return NULL;
+    }
+    buf[pos] = '\0';
+    *out_len = (int) pos;
+    *glyph_count = count;
+    return buf;
+}
+
+static int wideTextEscapement(XFontStruct *font,
+                              const char *utf8,
+                              int byteLength,
+                              int glyphCount)
+{
+    if (!glyphCount)
+        return 0;
+    if (font)
+        return compatFontTextWidth(font, utf8, byteLength, glyphCount);
+    return clampInt64ToInt((int64_t) glyphCount * 8);
+}
+
+/* UTF-8 would spread one character over several cells of the embedded bitmap,
+ * which only has ASCII glyphs. Rewrite it in place to one byte per character,
+ * with a question mark for each the bitmap lacks.
+ */
+static void narrowForBitmapFont(XFontSet font_set, char *utf8, int *byteLength)
+{
+    CompatFontSet *set = GET_FONT_SET(font_set);
+    if (!set || !set->font || !compatFontDrawsBytes(set->font->fid))
+        return;
+    int out = 0;
+    for (int i = 0; i < *byteLength; i++) {
+        unsigned char byte = (unsigned char) utf8[i];
+        if (byte < 0x80)
+            utf8[out++] = (char) byte;
+        else if (byte >= 0xc0) /* The lead byte stands for its character. */
+            utf8[out++] = '?';
+    }
+    utf8[out] = '\0';
+    *byteLength = out;
+}
+
+static void drawFontSetString(Display *dpy,
+                              Drawable d,
+                              XFontSet font_set,
+                              GC gc,
+                              int x,
+                              int y,
+                              const char *text,
+                              int byteLength,
+                              size_t fixedCharCount)
+{
+    Font oldFont = None;
+    Bool changed = useFontSetFontForGC(gc, font_set, &oldFont);
+    compatFontDrawString(dpy, d, gc, x, y, text, byteLength, fixedCharCount);
+    if (changed)
+        restoreGCFontAfterFontSet(gc, oldFont);
+}
+
 void XwcDrawText(Display *dpy,
                  Drawable d,
                  GC gc,
@@ -1975,47 +2082,32 @@ void XwcDrawText(Display *dpy,
                  XwcTextItem *text_items,
                  int nitems)
 {
-    WARN_UNIMPLEMENTED;
-}
+    if (!text_items)
+        return;
 
-static char *wchar_to_utf8(_Xconst wchar_t *wide, int wide_len, int *out_len)
-{
-    if (!wide || wide_len <= 0) {
-        if (out_len)
-            *out_len = 0;
-        return NULL;
+    XFontSet font_set = NULL;
+    int64_t cursor = x;
+    for (int i = 0; i < nitems; i++) {
+        XwcTextItem *item = &text_items[i];
+        if (item->font_set)
+            font_set = item->font_set;
+        if (!font_set)
+            continue;
+        cursor += item->delta;
+
+        /* An item that cannot be converted contributes no escapement. */
+        int len, count;
+        char *utf8 = wchar_to_utf8(item->chars, item->nchars, &len, &count);
+        if (!utf8)
+            continue;
+        int width =
+            wideTextEscapement(GET_FONT_SET(font_set)->font, utf8, len, count);
+        narrowForBitmapFont(font_set, utf8, &len);
+        drawFontSetString(dpy, d, font_set, gc, clampInt64ToInt(cursor), y,
+                          utf8, len, count);
+        cursor += width;
+        free(utf8);
     }
-    size_t cap = (size_t) wide_len * 4 + 1;
-    char *buf = malloc(cap);
-    if (!buf) {
-        if (out_len)
-            *out_len = 0;
-        return NULL;
-    }
-    size_t pos = 0;
-    for (int i = 0; i < wide_len; i++) {
-        wchar_t wc = wide[i];
-        unsigned long cp = (unsigned long) wc;
-        if (cp < 0x80) {
-            buf[pos++] = (char) cp;
-        } else if (cp < 0x800) {
-            buf[pos++] = (char) (0xc0 | (cp >> 6));
-            buf[pos++] = (char) (0x80 | (cp & 0x3f));
-        } else if (cp < 0x10000) {
-            buf[pos++] = (char) (0xe0 | (cp >> 12));
-            buf[pos++] = (char) (0x80 | ((cp >> 6) & 0x3f));
-            buf[pos++] = (char) (0x80 | (cp & 0x3f));
-        } else if (cp <= 0x10ffff) {
-            buf[pos++] = (char) (0xf0 | (cp >> 18));
-            buf[pos++] = (char) (0x80 | ((cp >> 12) & 0x3f));
-            buf[pos++] = (char) (0x80 | ((cp >> 6) & 0x3f));
-            buf[pos++] = (char) (0x80 | (cp & 0x3f));
-        }
-    }
-    buf[pos] = '\0';
-    if (out_len)
-        *out_len = (int) pos;
-    return buf;
 }
 
 void XwcDrawString(Display *dpy,
@@ -2027,12 +2119,12 @@ void XwcDrawString(Display *dpy,
                    _Xconst wchar_t *text,
                    int text_len)
 {
-    (void) font_set;
-    int utf8_len = 0;
-    char *utf8 = wchar_to_utf8(text, text_len, &utf8_len);
+    int utf8_len, count;
+    char *utf8 = wchar_to_utf8(text, text_len, &utf8_len, &count);
     if (!utf8)
         return;
-    XDrawString(dpy, d, gc, x, y, utf8, utf8_len);
+    narrowForBitmapFont(font_set, utf8, &utf8_len);
+    drawFontSetString(dpy, d, font_set, gc, x, y, utf8, utf8_len, count);
     free(utf8);
 }
 
@@ -2045,12 +2137,16 @@ void XwcDrawImageString(Display *dpy,
                         _Xconst wchar_t *text,
                         int text_len)
 {
-    (void) font_set;
-    int utf8_len = 0;
-    char *utf8 = wchar_to_utf8(text, text_len, &utf8_len);
+    int utf8_len, count;
+    char *utf8 = wchar_to_utf8(text, text_len, &utf8_len, &count);
     if (!utf8)
         return;
-    XDrawImageString(dpy, d, gc, x, y, utf8, utf8_len);
+    Font oldFont = None;
+    Bool changed = useFontSetFontForGC(gc, font_set, &oldFont);
+    narrowForBitmapFont(font_set, utf8, &utf8_len);
+    compatFontDrawImageString(dpy, d, gc, x, y, utf8, utf8_len, count);
+    if (changed)
+        restoreGCFontAfterFontSet(gc, oldFont);
     free(utf8);
 }
 
@@ -2095,11 +2191,7 @@ void XmbDrawString(Display *dpy,
                    _Xconst char *text,
                    int text_len)
 {
-    Font oldFont = None;
-    Bool changed = useFontSetFontForGC(gc, font_set, &oldFont);
-    XDrawString(dpy, d, gc, x, y, text, text_len);
-    if (changed)
-        restoreGCFontAfterFontSet(gc, oldFont);
+    drawFontSetString(dpy, d, font_set, gc, x, y, text, text_len, text_len);
 }
 
 void XmbDrawImageString(Display *dpy,
@@ -4189,10 +4281,39 @@ XFontSetExtents *XExtentsOfFontSet(XFontSet font_set)
     return set ? &set->extents : NULL;
 }
 
+static XRectangle fontSetTextRect(const XFontStruct *font, int width)
+{
+    int ascent = font ? font->ascent : 0;
+    int descent = font ? font->descent : 0;
+    return (XRectangle) {0, (short) -ascent, (unsigned short) width,
+                         (unsigned short) (ascent + descent)};
+}
+
+static int wideTextExtents(XFontStruct *font,
+                           const char *utf8,
+                           int byteLength,
+                           int glyphCount,
+                           XRectangle *ink,
+                           XRectangle *logical)
+{
+    int width =
+        font ? wideTextEscapement(font, utf8, byteLength, glyphCount) : 0;
+    XRectangle rect = fontSetTextRect(font, width);
+    if (ink)
+        *ink = rect;
+    if (logical)
+        *logical = rect;
+    return width;
+}
+
 int XwcTextEscapement(XFontSet font_set, _Xconst wchar_t *text, int text_len)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    CompatFontSet *set = GET_FONT_SET(font_set);
+    int len, count;
+    char *utf8 = wchar_to_utf8(text, text_len, &len, &count);
+    int width = wideTextEscapement(set ? set->font : NULL, utf8, len, count);
+    free(utf8);
+    return width;
 }
 
 int XwcTextExtents(XFontSet font_set,
@@ -4201,12 +4322,15 @@ int XwcTextExtents(XFontSet font_set,
                    XRectangle *overall_ink_extents,
                    XRectangle *overall_logical_extents)
 {
-    WARN_UNIMPLEMENTED;
-    if (overall_ink_extents)
-        memset(overall_ink_extents, 0, sizeof(*overall_ink_extents));
-    if (overall_logical_extents)
-        memset(overall_logical_extents, 0, sizeof(*overall_logical_extents));
-    return 0;
+    CompatFontSet *set = GET_FONT_SET(font_set);
+    int len, count;
+    char *utf8 = wchar_to_utf8(text, text_len, &len, &count);
+    /* A missing conversion buffer has no extents. */
+    int width =
+        wideTextExtents(utf8 && set ? set->font : NULL, utf8, len, count,
+                        overall_ink_extents, overall_logical_extents);
+    free(utf8);
+    return width;
 }
 
 Status XwcTextPerCharExtents(XFontSet font_set,
@@ -4216,17 +4340,41 @@ Status XwcTextPerCharExtents(XFontSet font_set,
                              XRectangle *logical_extents_buffer,
                              int buffer_size,
                              int *num_chars,
-                             XRectangle *max_ink_extents,
-                             XRectangle *max_logical_extents)
+                             XRectangle *overall_ink_extents,
+                             XRectangle *overall_logical_extents)
 {
-    WARN_UNIMPLEMENTED;
+    CompatFontSet *set = GET_FONT_SET(font_set);
+    XFontStruct *font = set ? set->font : NULL;
+    int count = text && text_len > 0 ? text_len : 0;
     if (num_chars)
-        *num_chars = 0;
-    if (max_ink_extents)
-        memset(max_ink_extents, 0, sizeof(*max_ink_extents));
-    if (max_logical_extents)
-        memset(max_logical_extents, 0, sizeof(*max_logical_extents));
-    return 0;
+        *num_chars = count;
+    int64_t x = 0;
+    for (int i = 0; i < count && i < buffer_size; i++) {
+        char utf8[5];
+        int len = encode_wide_char(text[i], utf8);
+        utf8[len] = '\0';
+        XRectangle rect;
+        int width = wideTextExtents(font, utf8, len, len > 0, &rect, NULL);
+        rect.x = compatFontClampMetric(clampInt64ToInt(x));
+        if (ink_extents_buffer)
+            ink_extents_buffer[i] = rect;
+        if (logical_extents_buffer)
+            logical_extents_buffer[i] = rect;
+        x += width;
+    }
+    if (buffer_size < count)
+        return False;
+
+    if (overall_ink_extents || overall_logical_extents) {
+        int len, glyphs;
+        char *utf8 = wchar_to_utf8(text, count, &len, &glyphs);
+        if (count && !utf8)
+            return False;
+        wideTextExtents(count ? font : NULL, utf8, len, glyphs,
+                        overall_ink_extents, overall_logical_extents);
+        free(utf8);
+    }
+    return True;
 }
 
 int XmbTextExtents(XFontSet font_set,
@@ -4244,19 +4392,11 @@ int XmbTextExtents(XFontSet font_set,
         "-> w=%d h=%d\n",
         (void *) set, set ? (void *) set->font : NULL, text_len,
         text && text_len > 0 ? text : "(empty)", width, height);
-    int ascent = set && set->font ? set->font->ascent : 0;
-    if (overall_ink_extents) {
-        overall_ink_extents->x = 0;
-        overall_ink_extents->y = (short) -ascent;
-        overall_ink_extents->width = (unsigned short) width;
-        overall_ink_extents->height = (unsigned short) height;
-    }
-    if (overall_logical_extents) {
-        overall_logical_extents->x = 0;
-        overall_logical_extents->y = (short) -ascent;
-        overall_logical_extents->width = (unsigned short) width;
-        overall_logical_extents->height = (unsigned short) height;
-    }
+    XRectangle rect = fontSetTextRect(set ? set->font : NULL, width);
+    if (overall_ink_extents)
+        *overall_ink_extents = rect;
+    if (overall_logical_extents)
+        *overall_logical_extents = rect;
     return width;
 }
 

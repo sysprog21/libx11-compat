@@ -118,12 +118,37 @@ int compatFontMaxAdvanceForIndex(TTF_Font *font,
                                  int index,
                                  int size);
 
+/* Keep the encoded length and the fixed-cell advance count separate. */
+int compatFontTextWidth(XFontStruct *font,
+                        const char *text,
+                        size_t byteLength,
+                        size_t fixedCharCount);
+int compatFontDrawString(Display *display,
+                         Drawable drawable,
+                         GC gc,
+                         int x,
+                         int y,
+                         const char *text,
+                         int byteLength,
+                         size_t fixedCharCount);
+int compatFontDrawImageString(Display *display,
+                              Drawable drawable,
+                              GC gc,
+                              int x,
+                              int y,
+                              const char *text,
+                              int byteLength,
+                              size_t fixedCharCount);
+
 /* Saturate a glyph metric into XCharStruct's short fields instead of letting
  * the cast wrap (a 40000-pixel advance must not become negative).
  */
 short compatFontClampMetric(long value);
 
 Bool compatFontIsClientUsable(Font fontXid);
+
+/* True when the font draws through the embedded bitmap, one glyph per byte. */
+Bool compatFontDrawsBytes(Font fontXid);
 XFontStruct *compatFontQueryRetained(Display *display, Font fontXid);
 
 /* Best-effort test instrumentation: a monotonic count of XFontStruct

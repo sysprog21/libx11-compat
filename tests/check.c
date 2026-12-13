@@ -10175,6 +10175,187 @@ static int test_windows(Display *display)
     return 1;
 }
 
+static int test_wide_text(Display *display)
+{
+    XFontSet small =
+        XCreateFontSet(display, "*medium*-r-*--14*", NULL, NULL, NULL);
+    XFontSet large =
+        XCreateFontSet(display, "*medium*-r-*--18*", NULL, NULL, NULL);
+    CHECK(small && large, "wide text font sets did not load");
+
+    /* U+00E9 occupies one cell even though it encodes to two UTF-8 bytes. */
+    enum { CELL = 7, LARGE_CELL = 9 };
+    CHECK(XwcTextEscapement(small, L"A", 1) == CELL &&
+              XwcTextEscapement(large, L"A", 1) == LARGE_CELL,
+          "wide text fixture fonts have unexpected cell widths");
+    wchar_t wide[] = L"\u00e9A";
+    const char utf8[] =
+        "\xc3\xa9"
+        "A";
+    XRectangle wcInk, wcLogical;
+    CHECK(XmbTextEscapement(small, utf8, 3) == 3 * CELL &&
+              Xutf8TextEscapement(small, utf8, 3) == 3 * CELL,
+          "byte-oriented font-set escapement changed");
+    CHECK(XwcTextEscapement(small, wide, 2) == 2 * CELL &&
+              XwcTextExtents(small, wide, 2, &wcInk, &wcLogical) == 2 * CELL &&
+              wcInk.width == 2 * CELL && wcLogical.width == 2 * CELL,
+          "wide metrics counted UTF-8 bytes as fixed cells");
+    CHECK(XwcTextEscapement(NULL, wide, 2) == 16,
+          "fontless wide escapement should use eight pixels per character");
+    CHECK(XwcTextEscapement(small, L"\u20ac\0A", 3) == 3 * CELL,
+          "wide metrics lost a three-byte character or a length-counted NUL");
+
+    XRectangle ink[2], logical[2];
+    XRectangle expectedInk = wcInk, expectedLogical = wcLogical;
+    XRectangle firstInk = expectedInk, firstLogical = expectedLogical;
+    firstInk.width = firstLogical.width = CELL;
+    XRectangle secondInk = firstInk, secondLogical = firstLogical;
+    secondInk.x = secondLogical.x = CELL;
+    int count = -1;
+    CHECK(XwcTextPerCharExtents(small, wide, 2, ink, logical, 2, &count, &wcInk,
+                                &wcLogical) &&
+              count == 2,
+          "wide per-character extents did not report two characters");
+    CHECK(!memcmp(&ink[0], &firstInk, sizeof(firstInk)) &&
+              !memcmp(&ink[1], &secondInk, sizeof(secondInk)) &&
+              !memcmp(&logical[0], &firstLogical, sizeof(firstLogical)) &&
+              !memcmp(&logical[1], &secondLogical, sizeof(secondLogical)) &&
+              !memcmp(&wcInk, &expectedInk, sizeof(wcInk)) &&
+              !memcmp(&wcLogical, &expectedLogical, sizeof(wcLogical)),
+          "wide per-character rectangles or overall extents differ");
+    ink[0].width = ink[1].width = wcInk.width = wcLogical.width = 999;
+    CHECK(
+        !XwcTextPerCharExtents(small, wide, 2, ink, NULL, 1, &count, &wcInk,
+                               &wcLogical) &&
+            count == 2 && ink[0].width == firstInk.width &&
+            ink[1].width == 999 && wcInk.width == 999 && wcLogical.width == 999,
+        "short per-character array lost required size or wrote past capacity");
+    CHECK(XwcTextPerCharExtents(small, L"", 0, NULL, NULL, 0, &count, &wcInk,
+                                &wcLogical) &&
+              count == 0 && wcInk.width == 0 && wcInk.height == 0 &&
+              wcLogical.width == 0 && wcLogical.height == 0,
+          "empty wide run has nonempty per-character extents");
+
+    enum { LONG_RUN = SHRT_MAX / CELL + 2 };
+    wchar_t longRun[LONG_RUN];
+    XRectangle longInk[LONG_RUN];
+    wmemset(longRun, L'A', LONG_RUN);
+    CHECK(XwcTextPerCharExtents(small, longRun, LONG_RUN, longInk, NULL,
+                                LONG_RUN, &count, NULL, NULL) &&
+              count == LONG_RUN && longInk[LONG_RUN - 1].x == SHRT_MAX,
+          "wide per-character x wrapped past the XRectangle coordinate range");
+
+#if WCHAR_MAX > 0x10ffff
+    const wchar_t skipped[] = {L'\u00e9', 0x110000, L'A'};
+    XRectangle skippedLogical[3];
+    CHECK(XwcTextEscapement(small, skipped, 3) == 2 * CELL &&
+              XwcTextPerCharExtents(small, skipped, 3, NULL, skippedLogical, 3,
+                                    &count, NULL, &wcLogical) &&
+              count == 3 && skippedLogical[1].width == 0 &&
+              skippedLogical[2].x == CELL && wcLogical.width == 2 * CELL,
+          "unencodable wide character should leave a zero-width entry");
+#endif
+
+    enum { W = 96, H = 64, GLYPH_X = 5, BASELINE = 24, REF_BASELINE = 54 };
+    enum { MARKER_X = GLYPH_X + CELL + 4 + 5, IMAGE_X = 52 };
+    int screen = DefaultScreen(display);
+    Window root = DefaultRootWindow(display);
+    Pixmap wc =
+        XCreatePixmap(display, root, W, H, DefaultDepth(display, screen));
+    GC gc = XCreateGC(display, wc, 0, NULL);
+    CHECK(wc && gc, "wide text pixmap setup failed");
+    unsigned long white = WhitePixel(display, screen);
+    unsigned long black = BlackPixel(display, screen);
+    XSetForeground(display, gc, white);
+    XFillRectangle(display, wc, gc, 0, 0, W, H);
+    XSetForeground(display, gc, black);
+
+    /* Ignore the leading fontless item. The empty item changes the font and
+     * advances the drawing origin for the inherited font in the last item.
+     */
+    XwcTextItem items[] = {{wide + 1, 1, 12, NULL},
+                           {wide, 1, 3, small},
+                           {NULL, 0, 4, large},
+                           {wide + 1, 1, 5, NULL}};
+    XwcDrawText(display, wc, gc, 2, BASELINE, items, 4);
+    XGCValues gcValues;
+    CHECK(XGetGCValues(display, gc, GCFont, &gcValues) && gcValues.font == None,
+          "wide item draw left its font in the GC");
+
+    XFontStruct **fonts;
+    CHECK(XFontsOfFontSet(large, &fonts, NULL) == 1,
+          "large font set did not expose its font");
+
+    /* Standalone wide drawing uses the font set's font, not the GC's, and
+     * leaves the GC font as it found it.
+     */
+    Font gcFont = fonts[0]->fid;
+    XSetFont(display, gc, gcFont);
+    XwcDrawString(display, wc, small, gc, GLYPH_X, REF_BASELINE, wide, 1);
+    XmbDrawString(display, wc, large, gc, MARKER_X, REF_BASELINE, "A", 1);
+    XSetForeground(display, gc, white);
+    XSetBackground(display, gc, black);
+    XwcDrawImageString(display, wc, small, gc, IMAGE_X, REF_BASELINE,
+                       L"\u00e9 ", 2);
+    CHECK(
+        XGetGCValues(display, gc, GCFont, &gcValues) && gcValues.font == gcFont,
+        "standalone wide draw did not restore the GC font");
+
+    /* The GC can hold the only reference to a font the client unloaded. */
+    Font unloaded = XLoadFont(display, "fixed");
+    CHECK(unloaded != None, "could not load a font to unload");
+    XSetFont(display, gc, unloaded);
+    XUnloadFont(display, unloaded);
+    Pixmap scratch =
+        XCreatePixmap(display, root, W, H, DefaultDepth(display, screen));
+    XwcDrawString(display, scratch, small, gc, GLYPH_X, BASELINE, wide, 1);
+    CHECK(XGetGCValues(display, gc, GCFont, &gcValues) &&
+              gcValues.font == unloaded,
+          "font set draw lost the GC's unloaded font");
+    XFreePixmap(display, scratch);
+    XSetFont(display, gc, gcFont);
+
+    XImage *image = XGetImage(display, wc, 0, 0, W, H, AllPlanes, ZPixmap);
+    CHECK(image, "wide text readback failed");
+    unsigned long blank = XGetPixel(image, 0, 0);
+    int glyphPixels = 0, markerPixels = 0, imageGlyphPixels = 0;
+    for (int y = 0; y < H / 2; y++) {
+        for (int x = 0; x < W; x++) {
+            unsigned long pixel = XGetPixel(image, x, y);
+            if (x >= GLYPH_X && x < GLYPH_X + CELL)
+                glyphPixels += pixel != blank;
+            else if (x >= MARKER_X && x < MARKER_X + LARGE_CELL)
+                markerPixels += pixel != blank;
+            else
+                CHECK(pixel == blank,
+                      "wide item ink outside its expected cell");
+            if (x < IMAGE_X && y + REF_BASELINE - BASELINE < H)
+                CHECK(pixel == XGetPixel(image, x, y + REF_BASELINE - BASELINE),
+                      "wide item pixels differ at the expected positions");
+        }
+    }
+    CHECK(glyphPixels > 0 && markerPixels > 0,
+          "wide item draw did not paint both glyphs");
+    for (int y = H / 2; y < H; y++)
+        for (int x = IMAGE_X; x < IMAGE_X + CELL; x++)
+            imageGlyphPixels += XGetPixel(image, x, y) !=
+                                XGetPixel(image, IMAGE_X + 2 * CELL - 1, y);
+    /* The blank cell has the GC background and ends exactly at two cells. */
+    CHECK((XGetPixel(image, IMAGE_X + 2 * CELL - 1, REF_BASELINE - 1) &
+           0xffffff) == black &&
+              XGetPixel(image, IMAGE_X + 2 * CELL, REF_BASELINE - 1) == blank,
+          "wide image string cleared the wrong number of cells");
+    CHECK(imageGlyphPixels > 0,
+          "wide image string did not paint its multibyte glyph");
+
+    XDestroyImage(image);
+    XFreeGC(display, gc);
+    XFreePixmap(display, wc);
+    XFreeFontSet(display, large);
+    XFreeFontSet(display, small);
+    return 1;
+}
+
 static int test_fonts(Display *display)
 {
     /* The names list passed to XFreeFontInfo must follow the same caller-owned,
@@ -16969,6 +17150,7 @@ int main(void)
     run_test("suppressed_show_echo_reports_no_event",
              test_suppressed_show_echo_reports_no_event);
     run_test("fonts", test_fonts);
+    run_test("wide_text", test_wide_text);
     run_test("contexts", test_contexts);
     run_test("extensions", test_extensions);
     run_test("selection", test_selection);

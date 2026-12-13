@@ -114,9 +114,9 @@ int main(void)
     n = 77;
     memset(&max_ink, 0x7f, sizeof(max_ink));
     memset(&max_logical, 0x7f, sizeof(max_logical));
-    XwcTextPerCharExtents(NULL, L"a", 1, NULL, NULL, 0, &n, &max_ink,
-                          &max_logical);
-    CHECK(n == 0 && max_ink.width == 0 && max_logical.height == 0);
+    CHECK(!XwcTextPerCharExtents(NULL, L"a", 1, NULL, NULL, 0, &n, &max_ink,
+                                 &max_logical));
+    CHECK(n == 1 && max_ink.width == 0x7f7f && max_logical.height == 0x7f7f);
 
     /* Xcms query stubs: failure return, but the result must be zeroed. */
     XcmsColor xc;

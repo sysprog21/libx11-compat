@@ -2060,6 +2060,14 @@ Bool compatFontIsClientUsable(Font fontXid)
            !resource->closePending;
 }
 
+Bool compatFontDrawsBytes(Font fontXid)
+{
+    if (fontXid == None || !IS_TYPE(fontXid, FONT))
+        return False;
+    CompatFont *resource = GET_FONT_RESOURCE(fontXid);
+    return resource && !resource->ttf && resource->useFixedBitmap;
+}
+
 Bool compatFontRetainForGC(Font fontXid)
 {
     if (fontXid == None || !IS_TYPE(fontXid, FONT))
@@ -2913,10 +2921,10 @@ static char *decodeString(const char *string, int count)
     return text;
 }
 
-static int getTextWidthForChars(XFontStruct *font_struct,
-                                const char *string,
-                                size_t fixedCharCount,
-                                size_t byteLength)
+int compatFontTextWidth(XFontStruct *font_struct,
+                        const char *string,
+                        size_t byteLength,
+                        size_t fixedCharCount)
 {
     if (!font_struct || !string)
         return 0;
@@ -2998,7 +3006,7 @@ static int getTextWidth(XFontStruct *font_struct, const char *string)
     if (!string)
         return 0;
     size_t length = strlen(string);
-    return getTextWidthForChars(font_struct, string, length, length);
+    return compatFontTextWidth(font_struct, string, length, length);
 }
 
 static size_t utf8LengthForCodepoint(unsigned int codepoint)
@@ -3075,8 +3083,8 @@ int XTextWidth16(XFontStruct *font_struct, _Xconst XChar2b *string, int count)
             __func__);
         return font_struct->max_bounds.rbearing * count;
     }
-    int width = getTextWidthForChars(font_struct, text,
-                                     count > 0 ? (size_t) count : 0, length);
+    int width = compatFontTextWidth(font_struct, text, length,
+                                    count > 0 ? (size_t) count : 0);
     free(text);
     return width;
 }
@@ -3091,8 +3099,8 @@ int XTextWidth(XFontStruct *font_struct, _Xconst char *string, int count)
         return font_struct->max_bounds.rbearing * count;
     }
     int width =
-        getTextWidthForChars(font_struct, text, count > 0 ? (size_t) count : 0,
-                             count > 0 ? (size_t) count : 0);
+        compatFontTextWidth(font_struct, text, count > 0 ? (size_t) count : 0,
+                            count > 0 ? (size_t) count : 0);
     free(text);
     return width;
 }
@@ -3466,6 +3474,7 @@ static Bool renderText(Display *display,
                        int y,
                        const char *string,
                        size_t length,
+                       size_t fixedCharCount,
                        SDL_Rect *drawnBounds)
 {
     if (!string || length == 0)
@@ -3595,7 +3604,7 @@ static Bool renderText(Display *display,
     destR.x = x;
     if (fontResource && fontResource->hasCoreMetrics &&
         fontResource->coreWidth > 0) {
-        size_t textLen = length;
+        size_t textLen = fixedCharCount;
         if (textLen > (size_t) (INT_MAX / fontResource->coreWidth))
             textLen = (size_t) (INT_MAX / fontResource->coreWidth);
         destR.w = (int) textLen * fontResource->coreWidth;
@@ -3667,8 +3676,9 @@ static int drawImageString(Display *display,
                            GC gc,
                            int x,
                            int y,
-                           char *text,
-                           size_t length)
+                           const char *text,
+                           size_t length,
+                           size_t fixedCharCount)
 {
     TYPE_CHECK(drawable, DRAWABLE, display, 0);
     if (!gc) {
@@ -3710,7 +3720,7 @@ static int drawImageString(Display *display,
      */
     if (fontResource && fontResource->hasCoreMetrics &&
         fontResource->coreWidth > 0) {
-        size_t textLen = length;
+        size_t textLen = fixedCharCount;
         if (textLen > (size_t) (INT_MAX / fontResource->coreWidth))
             textLen = (size_t) (INT_MAX / fontResource->coreWidth);
         width = (int) textLen * fontResource->coreWidth;
@@ -3726,7 +3736,14 @@ static int drawImageString(Display *display,
         TTF_Font *font = GET_FONT(gContext->font);
         if (!font || TTF_SizeUTF8(font, text, &width, &height) != 0) {
             XFontStruct *metrics = XQueryFont(display, gContext->font);
-            width = metrics ? getTextWidth(metrics, text) : 0;
+            width = 0;
+            if (metrics) {
+                /* Keep the legacy C-string fallback for byte-sized drawing. */
+                width = fixedCharCount == length
+                            ? getTextWidth(metrics, text)
+                            : compatFontTextWidth(metrics, text, length,
+                                                  fixedCharCount);
+            }
             ascent = metrics ? metrics->ascent : 0;
             descent = metrics ? metrics->descent : 0;
             freeFontStruct(metrics);
@@ -3755,10 +3772,8 @@ static int drawImageString(Display *display,
     clearRendererClip(renderer);
     shapeGuardEnd(&sg);
     SDL_Rect damage = {0, 0, 0, 0};
-    int result =
-        renderText(display, drawable, renderer, gc, x, y, text, length, &damage)
-            ? 1
-            : 0;
+    int result = renderText(display, drawable, renderer, gc, x, y, text, length,
+                            fixedCharCount, &damage);
     if (result) {
         /* The background fill above paints across the entire text width x font
          * height rectangle, which can extend past the glyph damage on both
@@ -3780,6 +3795,22 @@ static int drawImageString(Display *display,
     return result;
 }
 
+int compatFontDrawImageString(Display *display,
+                              Drawable drawable,
+                              GC gc,
+                              int x,
+                              int y,
+                              const char *text,
+                              int byteLength,
+                              size_t fixedCharCount)
+{
+    SET_X_SERVER_REQUEST(display, X_ImageText8);
+    if (byteLength <= 0)
+        return 1;
+    return drawImageString(display, drawable, gc, x, y, text,
+                           (size_t) byteLength, fixedCharCount);
+}
+
 int XDrawImageString(Display *display,
                      Drawable drawable,
                      GC gc,
@@ -3797,8 +3828,8 @@ int XDrawImageString(Display *display,
         handleError(0, display, drawable, 0, BadAlloc, 0);
         return 0;
     }
-    int result =
-        drawImageString(display, drawable, gc, x, y, text, (size_t) length);
+    int result = drawImageString(display, drawable, gc, x, y, text,
+                                 (size_t) length, (size_t) length);
     free(text);
     return result;
 }
@@ -3826,7 +3857,8 @@ int XDrawImageString16(Display *display,
         handleError(0, display, drawable, 0, BadAlloc, 0);
         return 0;
     }
-    int result = drawImageString(display, drawable, gc, x, y, text, size);
+    /* The core 16-bit draw path uses its historical encoded-width layout. */
+    int result = drawImageString(display, drawable, gc, x, y, text, size, size);
     free(text);
     return result;
 }
@@ -3866,7 +3898,8 @@ int XDrawString16(Display *display,
         return 0;
     }
     SDL_Rect damage = {0, 0, 0, 0};
-    if (renderText(display, drawable, renderer, gc, x, y, text, size,
+    /* Match the historical encoded-width layout of XDrawImageString16. */
+    if (renderText(display, drawable, renderer, gc, x, y, text, size, size,
                    &damage)) {
         free(text);
         finishTextDamage(display, drawable, &damage);
@@ -3880,7 +3913,7 @@ int XDrawString16(Display *display,
     if (fallback) {
         SDL_Rect fallbackDamage = {0, 0, 0, 0};
         if (renderText(display, drawable, renderer, gc, x, y, fallback,
-                       (size_t) length, &fallbackDamage)) {
+                       (size_t) length, (size_t) length, &fallbackDamage)) {
             free(fallback);
             free(text);
             finishTextDamage(display, drawable, &fallbackDamage);
@@ -3895,15 +3928,15 @@ int XDrawString16(Display *display,
     return 0;
 }
 
-int XDrawString(Display *display,
-                Drawable drawable,
-                GC gc,
-                int x,
-                int y,
-                _Xconst char *string,
-                int length)
+int compatFontDrawString(Display *display,
+                         Drawable drawable,
+                         GC gc,
+                         int x,
+                         int y,
+                         const char *string,
+                         int byteLength,
+                         size_t fixedCharCount)
 {
-    // https://tronche.com/gui/x/xlib/graphics/drawing-text/XDrawString.html
     SET_X_SERVER_REQUEST(display, X_PolyText8);
     LOG("%s: Drawing on %lu\n", __func__, drawable);
     TYPE_CHECK(drawable, DRAWABLE, display, 0);
@@ -3911,7 +3944,7 @@ int XDrawString(Display *display,
         handleError(0, display, None, 0, BadGC, 0);
         return 0;
     }
-    if (length <= 0 || !string)
+    if (byteLength <= 0 || !string)
         return 1;
     SDL_Renderer *renderer;
     GET_RENDERER(drawable, renderer);
@@ -3920,7 +3953,7 @@ int XDrawString(Display *display,
         handleError(0, display, None, 0, BadDrawable, 0);
         return 0;
     }
-    char *text = decodeString(string, length);
+    char *text = decodeString(string, byteLength);
     if (!text) {
         LOG("Out of memory: Failed to allocate decoded string in XDrawString, "
             "raising BadMatch error.\n");
@@ -3930,7 +3963,7 @@ int XDrawString(Display *display,
     int res = 1;
     SDL_Rect damage = {0, 0, 0, 0};
     if (!renderText(display, drawable, renderer, gc, x, y, text,
-                    (size_t) length, &damage)) {
+                    (size_t) byteLength, fixedCharCount, &damage)) {
         LOG("Rendering the text failed in %s: %s\n", __func__, SDL_GetError());
         handleError(0, display, drawable, 0, BadMatch, 0);
         res = 0;
@@ -3939,4 +3972,16 @@ int XDrawString(Display *display,
     if (res)
         finishTextDamage(display, drawable, &damage);
     return res;
+}
+
+int XDrawString(Display *display,
+                Drawable drawable,
+                GC gc,
+                int x,
+                int y,
+                _Xconst char *string,
+                int length)
+{
+    return compatFontDrawString(display, drawable, gc, x, y, string, length,
+                                length);
 }
