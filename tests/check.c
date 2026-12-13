@@ -13948,10 +13948,12 @@ static int test_input_methods(Display *display)
         /* The same rule on SDL's live queue, read by XNextEvent one event at a
          * time: Option keyup, a plain key and its commit are queued behind the
          * Option keydown, and that commit belongs to the plain key. A batch
-         * converted before leaves no tail behind for a lone keydown.
+         * converted before leaves no tail behind for a lone keydown. XNextEvent
+         * returns whatever is first, so nothing of any type may be left over
+         * from earlier checks, converted or not.
          */
-        while (XCheckTypedEvent(display, KeyPress, &batched))
-            ;
+        while (XPending(display))
+            XNextEvent(display, &batched);
         SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
         SDL_PushEvent(&keyEvent);
         SDL_Event optionUp = keyEvent;
@@ -13964,9 +13966,9 @@ static int test_input_methods(Display *display)
         CHECK(batched.type == KeyPress && batched.xkey.keycode == SDLK_l &&
                   (batched.xkey.state & Mod1Mask),
               "XNextEvent lost the Option chord to the commit of a later key");
+        while (XPending(display))
+            XNextEvent(display, &batched);
         SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
-        while (XCheckTypedEvent(display, KeyPress, &batched))
-            ;
         SDL_PushEvent(&keyEvent);
         XNextEvent(display, &batched);
         CHECK(batched.type == KeyPress && batched.xkey.keycode == SDLK_l &&
