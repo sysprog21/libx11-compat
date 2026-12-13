@@ -646,6 +646,7 @@ XwcDrawText
 XwcFreeStringList
 XwcLookupString
 XwcResetIC
+Xutf8ResetIC
 XwcTextEscapement
 XwcTextExtents
 XwcTextListToTextProperty

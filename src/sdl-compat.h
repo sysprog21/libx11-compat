@@ -648,6 +648,12 @@ static inline void xc_StopTextInput(void)
         SDL_StopTextInput(w);
 }
 
+/* SDL3 leaves queued text events in place when input stops. */
+static inline void xc_StopTextInputKeepingQueue(void)
+{
+    xc_StopTextInput();
+}
+
 static inline void xc_StartTextInput(void)
 {
     SDL_Window *w = SDL_GetKeyboardFocus();
@@ -660,6 +666,27 @@ static inline void xc_SetTextInputRect(const SDL_Rect *rect)
     SDL_Window *w = SDL_GetKeyboardFocus();
     if (w)
         SDL_SetTextInputArea(w, rect, 0);
+}
+
+static inline void xc_ClearComposition(void)
+{
+    SDL_Window *window = SDL_GetKeyboardFocus();
+    if (!window)
+        return;
+
+    SDL_ClearComposition(window);
+
+    /* SDL 3.2 drivers without a ClearComposition hook can reset through their
+     * text-input lifecycle. SDL3 leaves queued text events in place.
+     */
+    const char *driver = SDL_GetCurrentVideoDriver();
+    if (driver &&
+        (!strcmp(driver, "x11") || !strcmp(driver, "wayland") ||
+         !strcmp(driver, "cocoa")) &&
+        SDL_TextInputActive(window)) {
+        SDL_StopTextInput(window);
+        SDL_StartTextInput(window);
+    }
 }
 
 /* SDL3 xdg_popup-backed window: positioned by an (x,y) offset relative to a
@@ -884,6 +911,24 @@ static inline int xc_BlitScaledMode(SDL_Surface *src,
     (void) mode;
     return SDL_BlitScaled(src, srcrect, dst, dstrect);
 }
+#endif
+
+#ifdef __EMSCRIPTEN__
+static inline void xc_ClearComposition(void)
+{
+#if SDL_VERSION_ATLEAST(2, 0, 22)
+    SDL_ClearComposition();
+#endif
+}
+static inline void xc_StopTextInputKeepingQueue(void)
+{
+    /* Stopping flushes queued text, so leave input running while some waits. */
+    if (!SDL_HasEvent(SDL_TEXTINPUT))
+        SDL_StopTextInput();
+}
+#else
+void xc_ClearComposition(void);
+void xc_StopTextInputKeepingQueue(void);
 #endif
 
 #endif /* LIBX11_COMPAT_SDL3 */

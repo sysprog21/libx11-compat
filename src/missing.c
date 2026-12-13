@@ -931,24 +931,6 @@ char *XDisplayName(_Xconst char *display)
     return ((char *) "");
 }
 
-Display *XDisplayOfIM(XIM im)
-{
-    WARN_UNIMPLEMENTED;
-    return NULL;
-}
-
-char *XLocaleOfIM(XIM im)
-{
-    WARN_UNIMPLEMENTED;
-    return NULL;
-}
-
-char *XmbResetIC(XIC ic)
-{
-    WARN_UNIMPLEMENTED;
-    return NULL;
-}
-
 int XPending(Display *dpy)
 {
     return XEventsQueued(dpy, QueuedAfterFlush);
@@ -2272,12 +2254,6 @@ int Xutf8TextEscapement(XFontSet font_set, _Xconst char *text, int text_len)
     return clampInt64ToInt((int64_t) text_len * 8);
 }
 
-XIM XIMOfIC(XIC ic)
-{
-    WARN_UNIMPLEMENTED;
-    return NULL;
-}
-
 /* Count UTF-8 codepoints in [text, text + byteLen), clamped to INT_MAX. */
 static int wcharCountUtf8(const char *text, size_t byteLen)
 {
@@ -2327,7 +2303,7 @@ int XwcLookupString(XIC ic,
          * over-long commit could overrun.
          */
         unsigned long commitId = (unsigned long) ev->subwindow;
-        char *pendingText = inputMethodPendingText(commitId);
+        const char *pendingText = inputMethodPendingTextForIC(commitId, ic);
         if (!pendingText) {
             if (status)
                 *status = XLookupNone;
@@ -4223,8 +4199,17 @@ XModifierKeymap *XNewModifiermap(int keyspermodifier)
 
 wchar_t *XwcResetIC(XIC ic)
 {
-    WARN_UNIMPLEMENTED;
-    return NULL;
+    char *text = XmbResetIC(ic);
+    if (!text)
+        return NULL;
+
+    size_t bytes = strlen(text);
+    int count = wcharCountUtf8(text, bytes);
+    wchar_t *wide = calloc((size_t) count + 1, sizeof(*wide));
+    if (wide)
+        wcharFillUtf8(text, bytes, wide, count);
+    free(text);
+    return wide;
 }
 
 const char *XDefaultString(void)

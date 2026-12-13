@@ -705,7 +705,7 @@ int XLookupString(XKeyEvent *event_struct,
      */
     if (event_struct->keycode == 0) {
         unsigned long commitId = (unsigned long) event_struct->subwindow;
-        char *pendingText = inputMethodPendingText(commitId);
+        const char *pendingText = inputMethodPendingText(commitId);
         if (!pendingText) {
             if (keysym_return)
                 *keysym_return = NoSymbol;

@@ -1402,14 +1402,120 @@ static int countPutBackEvents(Display *display)
  * see each other's batch. Every retrieval path converts its drained batch
  * through here.
  */
+typedef struct DrainedEventTail {
+    SDL_Event *events;
+    int count;
+    struct DrainedEventTail *previous;
+} DrainedEventTail;
+
+static COMPAT_THREAD_LOCAL DrainedEventTail *drainedEventTail;
+
 static int convertDrainedEvent(Display *display,
                                SDL_Event *batch,
                                int count,
                                int index,
                                XEvent *converted)
 {
-    return convertEventBehind(display, &batch[index], converted, True,
-                              batch + index + 1, count - index - 1);
+    if (batch[index].type == SDL_FIRSTEVENT)
+        return -1;
+    DrainedEventTail tail = {batch + index + 1, count - index - 1,
+                             drainedEventTail};
+    drainedEventTail = &tail;
+    int result = convertEventBehind(display, &batch[index], converted, True,
+                                    tail.events, tail.count);
+    drainedEventTail = tail.previous;
+    return result;
+}
+
+static void discardPreeditEvent(SDL_Event *event)
+{
+#if !defined(LIBX11_COMPAT_SDL3) && SDL_VERSION_ATLEAST(2, 0, 22)
+    if (event->type == SDL_TEXTEDITING_EXT) {
+        SDL_free(event->editExt.text);
+        event->type = SDL_FIRSTEVENT;
+    }
+#endif
+    if (event->type == SDL_TEXTEDITING)
+        event->type = SDL_FIRSTEVENT;
+}
+
+static void discardQueuedEditingType(Uint32 type)
+{
+    SDL_EventFilter filter = NULL;
+    void *userdata = NULL;
+    SDL_GetEventFilter(&filter, &userdata);
+    SDL_Event events[16];
+    int count;
+    while ((count = sdlPeepEventsForXlibDrain(events, SDL_arraysize(events),
+                                              SDL_GETEVENT, type, type)) > 0) {
+        for (int i = 0; i < count; i++) {
+            libx11CompatSideQueueEventRemoved(filter, userdata);
+            discardPreeditEvent(&events[i]);
+        }
+    }
+}
+
+static void noteCompositionEvent(const SDL_Event *event,
+                                 XIM method,
+                                 Bool *cleared,
+                                 Bool *committed)
+{
+    /* Text still queued for another method says nothing about this one. */
+    XIM owner = inputMethodTextOwner(event);
+    if (owner && owner != method)
+        return;
+    if (event->type == SDL_TEXTINPUT)
+        *committed = True;
+    else if (event->type == SDL_TEXTEDITING && !event->edit.text[0])
+        *cleared = True;
+}
+
+Bool inputMethodQueuedCommitEndsPreedit(XIM method)
+{
+    /* A commit arrives as an emptied composition plus its text. With both still
+     * queued, the preedit the IC holds is already part of that text. A reset
+     * from a preedit callback finds them in the drained batch tail.
+     */
+    Bool cleared = False, committed = False;
+    for (DrainedEventTail *tail = drainedEventTail; tail; tail = tail->previous)
+        for (int i = 0; i < tail->count; i++)
+            noteCompositionEvent(&tail->events[i], method, &cleared,
+                                 &committed);
+    /* Read every queued text event: the commit can sit behind many updates. */
+    SDL_Event fixed[64], *events = fixed;
+    int capacity = SDL_arraysize(fixed);
+    int queued =
+        SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_TEXTEDITING, SDL_TEXTINPUT);
+    if (queued > capacity) {
+        SDL_Event *all = calloc((size_t) queued, sizeof(*all));
+        if (all) {
+            events = all;
+            capacity = queued;
+        }
+    }
+    int count = SDL_PeepEvents(events, capacity, SDL_PEEKEVENT, SDL_TEXTEDITING,
+                               SDL_TEXTINPUT);
+    for (int i = 0; i < count; i++)
+        noteCompositionEvent(&events[i], method, &cleared, &committed);
+    if (events != fixed)
+        free(events);
+    return cleared && committed;
+}
+
+void inputMethodDiscardQueuedPreedit(void)
+{
+    /* Reset may run from a callback while an event batch is being converted.
+     * Cancel stale editing updates there as well as in SDL's live queue.
+     */
+    for (DrainedEventTail *tail = drainedEventTail; tail;
+         tail = tail->previous) {
+        for (int i = 0; i < tail->count; i++)
+            discardPreeditEvent(&tail->events[i]);
+    }
+    discardQueuedEditingType(SDL_TEXTEDITING);
+#if !defined(LIBX11_COMPAT_SDL3) && SDL_VERSION_ATLEAST(2, 0, 22)
+    discardQueuedEditingType(SDL_TEXTEDITING_EXT);
+#endif
 }
 
 static int drainSdlEventsToPutBack(Display *display)
@@ -3356,8 +3462,7 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
      * queued the chord is delivered as before.
      */
     if (optionPolicyApplies() && textKey && (modifiers & KMOD_ALT) &&
-        !(modifiers & (KMOD_CTRL | KMOD_GUI)) &&
-        inputMethodHasActiveTextInput()) {
+        !(modifiers & (KMOD_CTRL | KMOD_GUI)) && inputMethodTextOwner(event)) {
         if (optionKeyActsAsMeta(modifiers))
             altChordTextPending = True;
         else if (textCommitIsQueued(behind, behindCount))
@@ -3375,11 +3480,16 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
 #endif
     if (!(modifiers & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) && textKey) {
         char committedAscii = asciiTextForKeydown(display, event);
-        if (popMatchingCommittedAsciiChar(committedAscii))
+        /* A commit left over from an IC that lost focus must not take a later
+         * key, which no method is waiting for.
+         */
+        if (!inputMethodTextOwner(event))
+            clearCommittedAsciiRing();
+        else if (popMatchingCommittedAsciiChar(committedAscii))
             return True;
     }
 
-    if (!inputMethodHasActiveTextInput() ||
+    if (!inputMethodTextOwner(event) ||
         (modifiers & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) || !textKey)
         return False;
     if (keycode < XK_space || keycode > XK_asciitilde)
@@ -3809,7 +3919,7 @@ static Bool convertTextInputEvent(Display *display,
     Window eventWindow = *eventWindowOut;
     LOG("SDL_TEXTINPUT\n");
     {
-        if (!inputMethodHasActiveTextInput())
+        if (!inputMethodTextOwner(sdlEvent))
             return False;
         const char *incomingText = XC_TEXT_EVENT_TEXT(sdlEvent);
 #ifdef __EMSCRIPTEN__
@@ -3831,26 +3941,31 @@ static Bool convertTextInputEvent(Display *display,
         type = KeyPress;
         FILL_STANDARD_VALUES(xkey);
 
-        /* Route the commit like a real key: an active keyboard grab wins over
-         * the focus window so IM text composed during a modal grab still
-         * reaches the grab holder.
-         */
-        Window imGrabWindow = getGrabbedKeyboardWindow();
-        eventWindow = imGrabWindow != None ? imGrabWindow : getKeyboardFocus();
-        if (eventWindow == None)
-            eventWindow = SCREEN_WINDOW;
         char *text = strdup(incomingText);
         if (!text)
             return False;
-        inputMethodHandlePreedit("", 0);
-        unsigned long commitId = inputMethodSetCurrentText(text);
+        /* Route the commit like a real key: an active keyboard grab wins over
+         * the focus window so IM text composed during a modal grab still
+         * reaches the grab holder. Chosen before the commit, whose preedit
+         * callback may move focus on to the next field.
+         */
+        Window imGrabWindow = getGrabbedKeyboardWindow();
+        eventWindow = imGrabWindow != None ? imGrabWindow : getKeyboardFocus();
+        unsigned long commitId =
+            inputMethodCommitText(text, inputMethodTextOwner(sdlEvent));
 
-        /* No id means the commit was not queued (OOM, or a preedit-done
-         * callback above cleared focus), so do not deliver a phantom IM
-         * KeyPress that would look up as XLookupNone.
+        /* A preedit-done callback may close the owner before we can deliver the
+         * event. Only publish a synthetic KeyPress for a live commit.
          */
         if (commitId == 0)
             return False;
+
+        /* That callback may also have destroyed the window. */
+        if (eventWindow != None && eventWindow != SCREEN_WINDOW &&
+            !IS_TYPE(eventWindow, WINDOW))
+            eventWindow = getKeyboardFocus();
+        if (eventWindow == None)
+            eventWindow = SCREEN_WINDOW;
 
         xEvent->xkey.root = SCREEN_WINDOW;
         xEvent->xkey.window = eventWindow;

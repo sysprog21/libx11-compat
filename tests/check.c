@@ -29,6 +29,7 @@
 #include "mac-live-resize.h"
 #include "image.h"
 #include "input.h"
+#include "input-method.h"
 #include "main-dispatch.h"
 #include "net-atoms.h"
 #include "path/compose.h"
@@ -39,6 +40,7 @@
 #include "state-snapshot.h"
 #include "timeline.h"
 #include "util.h"
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sys/shm.h>
 
@@ -117,6 +119,29 @@ static void set_text_input_event(SDL_Event *event, const char *text)
     event->type = SDL_TEXTINPUT;
     XC_SET_TEXT_EVENT(*event, text);
 }
+
+#if defined(__linux__) && !defined(LIBX11_COMPAT_SDL3)
+/* Queue an event the way a video backend does, inside SDL itself. An
+ * application push of a text event lands in the wrapper's side queue, which
+ * stopping text input does not flush. sdl2-compat (patch 50 and up) cannot take
+ * this push, so report failure there.
+ */
+static Bool push_native_sdl_event(SDL_Event *event)
+{
+    SDL_version version;
+    SDL_GetVersion(&version);
+    void *sdl = version.patch < 50
+                    ? dlopen("libSDL2-2.0.so.0", RTLD_NOW | RTLD_NOLOAD)
+                    : NULL;
+    if (!sdl)
+        return False;
+    int (*push)(SDL_Event *);
+    *(void **) &push = dlsym(sdl, "SDL_PushEvent");
+    Bool queued = push && push(event) > 0;
+    dlclose(sdl);
+    return queued;
+}
+#endif
 
 static Bool anyKeyPressPredicate(Display *display, XEvent *event, XPointer arg)
 {
@@ -12777,6 +12802,409 @@ static int test_event_serials_advance(Display *display)
     return 1;
 }
 
+static void test_reset_in_preedit_start(XIM context,
+                                        XPointer client_data,
+                                        XPointer call_data)
+{
+    (void) call_data;
+    *(char **) client_data = XmbResetIC((XIC) context);
+}
+
+static void test_destroy_ic_in_preedit_done(XIM context,
+                                            XPointer client_data,
+                                            XPointer call_data)
+{
+    (void) call_data;
+    (*(int *) client_data)++;
+    XDestroyIC((XIC) context);
+}
+
+static int test_im_reset(Display *display)
+{
+    CHECK(!XDisplayOfIM(NULL) && !XLocaleOfIM(NULL) && !XIMOfIC(NULL) &&
+              !XmbResetIC(NULL) && !XwcResetIC(NULL) && !Xutf8ResetIC(NULL),
+          "IM accessors or reset rejected null input");
+
+    char *savedLocale = strdup(setlocale(LC_CTYPE, NULL));
+    CHECK(savedLocale, "could not save LC_CTYPE");
+    setlocale(LC_CTYPE, "C");
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    const char *locale = setlocale(LC_CTYPE, "C.UTF-8");
+    if (!locale)
+        locale = setlocale(LC_CTYPE, "en_US.UTF-8");
+    if (!locale)
+        locale = setlocale(LC_CTYPE, NULL);
+    XIM other = XOpenIM(display, NULL, NULL, NULL);
+    Bool otherLocaleMatches =
+        other && XLocaleOfIM(other) && !strcmp(XLocaleOfIM(other), locale);
+    Bool localeRestored = setlocale(LC_CTYPE, savedLocale) != NULL;
+    free(savedLocale);
+    CHECK(localeRestored, "could not restore LC_CTYPE");
+    CHECK(im && other && im != other && otherLocaleMatches &&
+              XDisplayOfIM(im) == display && XDisplayOfIM(other) == display &&
+              XLocaleOfIM(im) && !strcmp(XLocaleOfIM(im), "C"),
+          "IM did not keep its opening locale and display");
+
+    int done = 0;
+    XIMCallback doneCb = {(XPointer) &done, test_preedit_start_done_callback};
+    XVaNestedList attributes =
+        XVaCreateNestedList(0, XNPreeditDoneCallback, &doneCb, NULL);
+    CHECK(attributes, "could not allocate reset callback attributes");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditCallbacks | XIMStatusNothing,
+                       XNPreeditAttributes, attributes, NULL);
+    XIC otherIC = XCreateIC(other, XNInputStyle,
+                            XIMPreeditNothing | XIMStatusNothing, NULL);
+    XFree(attributes);
+    CHECK(ic && otherIC && XIMOfIC(ic) == im && XIMOfIC(otherIC) == other,
+          "IC did not keep its owning IM");
+    XSetICFocus(ic);
+
+    SDL_Event committed;
+    set_text_input_event(&committed, "\xc3\xa9");
+    XEvent event;
+    CHECK(convertEvent(display, &committed, &event, True) == 0 &&
+              event.type == KeyPress && event.xkey.keycode == 0,
+          "reset test could not queue committed IM text");
+
+    const char pending[] = "\xe4\xbd\xa0\xe5\xa5\xbd";
+    SDL_Event editing;
+    SDL_zero(editing);
+    editing.type = SDL_TEXTEDITING;
+    XC_SET_EDITING_EVENT(editing, pending);
+    XEvent ignored;
+    CHECK(convertEvent(display, &editing, &ignored, True) == -1,
+          "reset test could not set preedit");
+
+    /* Keep both a converted commit and one still in SDL's queue across reset,
+     * while discarding a stale composition update in the same queue.
+     */
+    XSync(display, True);
+    CHECK(SDL_PushEvent(&editing) > 0, "could not queue stale preedit");
+    set_text_input_event(&committed, "\xc3\xb1");
+    CHECK(SDL_PushEvent(&committed) > 0, "could not queue text before reset");
+    CHECK(!XmbResetIC(otherIC) && SDL_HasEvent(SDL_TEXTEDITING),
+          "reset of an unfocused IC touched the focused IC's preedit");
+
+    CHECK(XCloseIM(other), "XCloseIM reported failure");
+    CHECK(!XIMOfIC(otherIC) && XIMOfIC(ic) == im,
+          "closing an IM did not detach just its own IC");
+    XSetICFocus(otherIC);
+    XDestroyIC(otherIC);
+
+    char *mb = XmbResetIC(ic);
+    CHECK(mb && !strcmp(mb, pending) && done == 1,
+          "multibyte reset did not return and clear pending preedit");
+    XFree(mb);
+    CHECK(!XmbResetIC(ic) && !XwcResetIC(ic) && done == 1,
+          "empty reset repeated the prior preedit or done callback");
+    CHECK(inputMethodHasActiveTextInput(),
+          "reset disabled focused IC text input");
+
+    char committedText[4];
+    Status status;
+    CHECK(Xutf8LookupString(ic, &event.xkey, committedText,
+                            sizeof(committedText), NULL, &status) == 2 &&
+              status == XLookupChars && !memcmp(committedText, "\xc3\xa9", 2),
+          "reset or unrelated close discarded an existing IM commit");
+    CHECK(XCheckTypedEvent(display, KeyPress, &event) &&
+              XmbLookupString(ic, &event.xkey, committedText,
+                              sizeof(committedText), NULL, &status) == 2 &&
+              status == XLookupChars && !memcmp(committedText, "\xc3\xb1", 2) &&
+              done == 1,
+          "reset lost queued SDL text or revived stale preedit");
+
+    CHECK(convertEvent(display, &editing, &ignored, True) == -1,
+          "wide reset test could not set preedit");
+    wchar_t *wide = XwcResetIC(ic);
+    CHECK(wide && !wcscmp(wide, L"\u4f60\u597d") && done == 2,
+          "wide reset did not return and clear the Unicode preedit");
+    XFree(wide);
+
+    int doneBefore = done;
+
+    /* A commit already queued completes the composition, so reset must not
+     * return it a second time.
+     */
+    XSync(display, True);
+    CHECK(convertEvent(display, &editing, &ignored, True) == -1,
+          "queued-commit test could not set preedit");
+    SDL_Event cleared = editing;
+    XC_SET_EDITING_EVENT(cleared, "");
+    CHECK(SDL_PushEvent(&cleared) > 0 && SDL_PushEvent(&committed) > 0,
+          "could not queue a commit before reset");
+    CHECK(!XmbResetIC(ic), "reset returned a composition already committed");
+    CHECK(XCheckTypedEvent(display, KeyPress, &event) &&
+              Xutf8LookupString(ic, &event.xkey, committedText,
+                                sizeof(committedText), NULL, &status) == 2 &&
+              !memcmp(committedText, "\xc3\xb1", 2),
+          "reset lost the commit that completed the composition");
+
+#if defined(__linux__) && !defined(LIBX11_COMPAT_SDL3)
+    /* The commit can sit behind more updates than one peek used to read. */
+    XSync(display, True);
+    CHECK(convertEvent(display, &editing, &ignored, True) == -1,
+          "long-queue test could not set preedit");
+    if (push_native_sdl_event(&editing)) {
+        for (int i = 0; i < 70; i++)
+            CHECK(push_native_sdl_event(&editing), "could not queue an update");
+        CHECK(push_native_sdl_event(&cleared) &&
+                  push_native_sdl_event(&committed),
+              "could not queue a commit behind the updates");
+        CHECK(!XmbResetIC(ic),
+              "reset missed a commit queued behind many updates");
+        while (XCheckTypedEvent(display, KeyPress, &event))
+            ;
+    }
+#endif
+
+#if defined(__linux__) && !defined(LIBX11_COMPAT_SDL3)
+    /* Moving the focused IC to another window restarts host text input. */
+    Window client = XCreateSimpleWindow(display, DefaultRootWindow(display), 0,
+                                        0, 40, 40, 0, 0, 0);
+    CHECK(client && XMapWindow(display, client), "could not map IM client");
+    XSync(display, True);
+    if (push_native_sdl_event(&committed)) {
+        CHECK(!XSetICValues(ic, XNClientWindow, client, NULL),
+              "could not move the IC to another window");
+        CHECK(
+            XCheckTypedEvent(display, KeyPress, &event) &&
+                Xutf8LookupString(ic, &event.xkey, committedText,
+                                  sizeof(committedText), NULL, &status) == 2 &&
+                !memcmp(committedText, "\xc3\xb1", 2),
+            "moving the IC dropped queued text");
+    }
+    XDestroyWindow(display, client);
+
+    /* Losing focus stops host text input, which must not take along what was
+     * typed before.
+     */
+    XSync(display, True);
+    if (push_native_sdl_event(&committed)) {
+        XUnsetICFocus(ic);
+        CHECK(
+            XCheckTypedEvent(display, KeyPress, &event) &&
+                Xutf8LookupString(ic, &event.xkey, committedText,
+                                  sizeof(committedText), NULL, &status) == 2 &&
+                !memcmp(committedText, "\xc3\xb1", 2),
+            "unsetting IC focus dropped queued text");
+        XSetICFocus(ic);
+    }
+#endif
+
+    /* A key and its commit queued before focus left arrive once, as they would
+     * have with focus kept. Text queued afterwards is not the IC's.
+     */
+    XSync(display, True);
+    SDL_Event typedKey;
+    SDL_zero(typedKey);
+    typedKey.type = SDL_KEYDOWN;
+    XC_EVENT_SET_KEYSYM(&typedKey, SDLK_q);
+    XC_EVENT_SET_KEYMOD(&typedKey, 0);
+    XC_EVENT_SET_KEY_PRESSED(&typedKey, True);
+    SDL_Event typedText = committed;
+    XC_SET_TEXT_EVENT(typedText, "q");
+    CHECK(SDL_PushEvent(&typedKey) > 0 && SDL_PushEvent(&typedText) > 0,
+          "could not queue a key and its commit");
+    XUnsetICFocus(ic);
+    CHECK(XCheckTypedEvent(display, KeyPress, &event) &&
+              Xutf8LookupString(ic, &event.xkey, committedText,
+                                sizeof(committedText), NULL, &status) == 1 &&
+              committedText[0] == 'q',
+          "unsetting IC focus lost the queued commit of a key");
+    CHECK(!XCheckTypedEvent(display, KeyPress, &event),
+          "a key typed before focus left arrived twice");
+    SDL_Delay(2);
+    SDL_Event lateText = typedText;
+    lateText.common.timestamp = 0;
+    CHECK(SDL_PushEvent(&lateText) > 0, "could not queue late text");
+    CHECK(!XCheckTypedEvent(display, KeyPress, &event),
+          "text typed after focus left reached the input method");
+    XSetICFocus(ic);
+    done = doneBefore;
+
+    /* Reset from a preedit callback while another editing update is in the same
+     * drained batch. That stale update must never restart preedit.
+     */
+    char *reentered = NULL;
+    XIMCallback startCb = {(XPointer) &reentered, test_reset_in_preedit_start};
+    attributes = XVaCreateNestedList(0, XNPreeditStartCallback, &startCb, NULL);
+    CHECK(attributes, "could not allocate reentrant reset callbacks");
+    CHECK(!XSetICValues(ic, XNPreeditAttributes, attributes, NULL),
+          "could not install reentrant reset callbacks");
+    XFree(attributes);
+    CHECK(SDL_PushEvent(&editing) > 0 && SDL_PushEvent(&editing) > 0 &&
+              SDL_PushEvent(&committed) > 0,
+          "could not queue reentrant preedit updates and text");
+    CHECK(XCheckTypedEvent(display, KeyPress, &event) && reentered &&
+              !strcmp(reentered, pending) && done == 3,
+          "reentrant reset revived stale preedit or lost a batched commit");
+    CHECK(XLookupString(&event.xkey, committedText, sizeof(committedText), NULL,
+                        NULL) == 2 &&
+              !memcmp(committedText, "\xc3\xb1", 2),
+          "reentrant reset changed the batched commit");
+    XFree(reentered);
+    reentered = NULL;
+
+    /* The string returned by reset survives destruction in the done callback.
+     */
+    doneCb.callback = test_destroy_ic_in_preedit_done;
+    attributes = XVaCreateNestedList(0, XNPreeditDoneCallback, &doneCb, NULL);
+    CHECK(attributes, "could not allocate teardown callback attributes");
+    CHECK(!XSetICValues(ic, XNPreeditAttributes, attributes, NULL),
+          "could not install teardown callback");
+    XFree(attributes);
+    CHECK(convertEvent(display, &editing, &ignored, True) == -1 && reentered &&
+              !strcmp(reentered, pending) && done == 4,
+          "reentrant reset did not clear preedit before destroying its IC");
+    XFree(reentered);
+    XCloseIM(im);
+    return 1;
+}
+
+static void test_refocus_in_preedit_done(XIM context,
+                                         XPointer client_data,
+                                         XPointer call_data)
+{
+    (void) context;
+    (void) call_data;
+    XSetICFocus((XIC) client_data);
+}
+
+static int test_im_commit_ownership(Display *display)
+{
+    XIM first = XOpenIM(display, NULL, NULL, NULL);
+    XIM second = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(first && second, "could not open two IMs");
+    XIMStyle style = XIMPreeditNothing | XIMStatusNothing;
+    XIC sibling = XCreateIC(first, XNInputStyle, style, NULL);
+    XIC other = XCreateIC(second, XNInputStyle, style, NULL);
+    XIMCallback done = {(XPointer) other, test_refocus_in_preedit_done};
+    XVaNestedList attributes =
+        XVaCreateNestedList(0, XNPreeditDoneCallback, &done, NULL);
+    CHECK(attributes, "could not allocate focus-switch callback attributes");
+    XIC owner =
+        XCreateIC(first, XNInputStyle, XIMPreeditCallbacks | XIMStatusNothing,
+                  XNPreeditAttributes, attributes, NULL);
+    XFree(attributes);
+    CHECK(owner && sibling && other, "could not create ownership test ICs");
+    XSync(display, True);
+
+    /* Text queued before focus moves straight to another method's IC is still
+     * the first method's.
+     */
+    XSetICFocus(sibling);
+    SDL_Event early;
+    set_text_input_event(&early, "early");
+    CHECK(SDL_PushEvent(&early) > 0, "could not queue text before refocus");
+    SDL_Delay(2);
+    XSetICFocus(other);
+    SDL_Delay(2);
+    XSetICFocus(sibling);
+    XEvent earlyKey;
+    char earlyBytes[8];
+    Status earlyStatus;
+    CHECK(XCheckTypedEvent(display, KeyPress, &earlyKey) &&
+              Xutf8LookupString(sibling, &earlyKey.xkey, earlyBytes,
+                                sizeof(earlyBytes), NULL, &earlyStatus) == 5 &&
+              !memcmp(earlyBytes, "early", 5),
+          "refocus handed queued text to the next input method");
+    XSync(display, True);
+
+    /* A commit still queued for the first method does not complete what the
+     * second one is composing.
+     */
+    SDL_Event stale;
+    SDL_zero(stale);
+    stale.type = SDL_TEXTEDITING;
+    XC_SET_EDITING_EVENT(stale, "");
+    CHECK(SDL_PushEvent(&stale) > 0, "could not queue a stale clear");
+    set_text_input_event(&early, "stale");
+    CHECK(SDL_PushEvent(&early) > 0, "could not queue a stale commit");
+    SDL_Delay(2);
+    XSetICFocus(other);
+    SDL_Event composing = stale;
+    XC_SET_EDITING_EVENT(composing, "mine");
+    XEvent ignored;
+    CHECK(convertEvent(display, &composing, &ignored, True) == -1,
+          "could not set the second method's preedit");
+    char *mine = XmbResetIC(other);
+    CHECK(mine && !strcmp(mine, "mine"),
+          "another method's queued commit discarded this preedit");
+    XFree(mine);
+    XEvent leftover;
+    while (XCheckTypedEvent(display, KeyPress, &leftover))
+        ;
+    XSetICFocus(owner);
+
+    SDL_Event text;
+    set_text_input_event(&text, "purged");
+    CHECK(SDL_PushEvent(&text) > 0, "could not queue first IM's commit");
+    XEvent purged;
+    CHECK(XCheckTypedEvent(display, KeyPress, &purged),
+          "first IM's commit did not produce a KeyPress");
+
+    SDL_Event editing;
+    SDL_zero(editing);
+    editing.type = SDL_TEXTEDITING;
+    XC_SET_EDITING_EVENT(editing, "preedit");
+    set_text_input_event(&text, "\xc3\xa9");
+    CHECK(SDL_PushEvent(&editing) > 0 && SDL_PushEvent(&text) > 0,
+          "could not queue preedit and commit for focus-switch callback");
+    XEvent switched;
+    CHECK(XCheckTypedEvent(display, KeyPress, &switched),
+          "commit with focus-switch callback did not produce a KeyPress");
+
+    char bytes[8];
+    wchar_t wide[8];
+    Status status;
+    CHECK(Xutf8LookupString(other, &switched.xkey, bytes, sizeof(bytes), NULL,
+                            &status) == 0 &&
+              status == XLookupNone &&
+              XmbLookupString(other, &switched.xkey, bytes, sizeof(bytes), NULL,
+                              &status) == 0 &&
+              status == XLookupNone &&
+              XwcLookupString(other, &switched.xkey, wide, ARRAY_LENGTH(wide),
+                              NULL, &status) == 0 &&
+              status == XLookupNone &&
+              Xutf8LookupString(NULL, &switched.xkey, bytes, sizeof(bytes),
+                                NULL, &status) == 0 &&
+              status == XLookupNone,
+          "a lookup without the commit's IM returned text");
+    CHECK(
+        XwcLookupString(sibling, &switched.xkey, wide, 0, NULL, &status) == 1 &&
+            status == XBufferOverflow &&
+            XwcLookupString(sibling, &switched.xkey, wide, ARRAY_LENGTH(wide),
+                            NULL, &status) == 1 &&
+            status == XLookupChars && wide[0] == L'\u00e9',
+        "same-IM lookup lost the commit across refocus or overflow");
+
+    /* The done callback focused the second IM. Its commit must survive closing
+     * the first IM, while even the legacy event-only lookup loses access to the
+     * purged first IM's commit.
+     */
+    set_text_input_event(&text, "kept");
+    CHECK(SDL_PushEvent(&text) > 0, "could not queue second IM's commit");
+    XEvent kept;
+    CHECK(XCheckTypedEvent(display, KeyPress, &kept),
+          "second IM's commit did not produce a KeyPress");
+    XCloseIM(first);
+    CHECK(XLookupString(&purged.xkey, bytes, sizeof(bytes), NULL, NULL) == 0 &&
+              XmbLookupString(owner, &kept.xkey, bytes, sizeof(bytes), NULL,
+                              &status) == 0 &&
+              status == XLookupNone,
+          "closed IM retained a commit or its orphan IC could look up text");
+    CHECK(Xutf8LookupString(other, &kept.xkey, bytes, sizeof(bytes), NULL,
+                            &status) == 4 &&
+              status == XLookupChars && !memcmp(bytes, "kept", 4),
+          "closing one IM erased another IM's commit");
+
+    XDestroyIC(owner);
+    XDestroyIC(sibling);
+    XDestroyIC(other);
+    XCloseIM(second);
+    return 1;
+}
+
 static int test_input_methods(Display *display)
 {
     XIM im = XOpenIM(display, NULL, NULL, NULL);
@@ -17184,6 +17612,8 @@ int main(void)
              test_preedit_preserves_client_content);
     run_test("event_serials_advance", test_event_serials_advance);
     run_test("input_methods", test_input_methods);
+    run_test("im_reset", test_im_reset);
+    run_test("im_commit_ownership", test_im_commit_ownership);
     run_test("defaults", test_defaults);
     run_test("shape_mask", test_shape_mask);
     run_test("shape_mask_intersection", test_shape_mask_intersection);

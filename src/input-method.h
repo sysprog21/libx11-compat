@@ -4,7 +4,12 @@
 #include "X11/Xlib.h"
 #include "window.h"
 
-typedef Display _XIM;
+struct _XIM {
+    Display *display;
+    char *locale;
+    XIC contexts;
+    Bool closing; /* Guards reentry from XCloseIM preedit callbacks. */
+};
 
 typedef struct CompatFontSet {
     Display *display;
@@ -27,12 +32,15 @@ typedef struct CompatFontSet {
  */
 typedef struct PendingCommit {
     unsigned long id;
+    XIM owner;
     char *text;
     struct PendingCommit *next;
 } PendingCommit;
 
-typedef struct {
+typedef struct _XIC {
     Display *display;
+    XIM im;
+    XIC next;
     XIMStyle style;
     Window client;
     Window focus;
@@ -52,6 +60,7 @@ typedef struct {
     Bool hasPreeditDoneCallback;
     Bool hasPreeditDrawCallback;
     Bool hasPreeditCaretCallback;
+    char *preeditText;
     Bool preeditActive;
     int preeditLength;
 
@@ -87,10 +96,16 @@ static const XIMStyles supportedStyles = {
     (XIMStyle *) &SUPPORTED_STYLES[0],
 };
 
-unsigned long inputMethodSetCurrentText(char *text);
+unsigned long inputMethodCommitText(char *text, XIM owner);
 void inputMethodReset(void);
 Bool inputMethodHasFocusedIC(void);
 Bool inputMethodHasActiveTextInput(void);
+
+/* The method the text in event, or the commit of its key, belongs to: that of
+ * the IC taking text, or of one focus left after the event was queued. NULL
+ * when no method is waiting for it.
+ */
+XIM inputMethodTextOwner(const SDL_Event *event);
 Bool inputMethodHasActivePreedit(void);
 void inputMethodNoteTextInputStopped(void);
 void inputMethodUnsetFocus(XIC inputConnection);
@@ -99,7 +114,10 @@ void inputMethodUnsetFocus(XIC inputConnection);
  * reported by SDL_TextEditingEvent.start. It is clamped to the preedit length.
  */
 void inputMethodHandlePreedit(const char *text, int caret);
-char *inputMethodPendingText(unsigned long commitId);
+Bool inputMethodQueuedCommitEndsPreedit(XIM method);
+void inputMethodDiscardQueuedPreedit(void);
+const char *inputMethodPendingText(unsigned long commitId);
+const char *inputMethodPendingTextForIC(unsigned long commitId, XIC ic);
 void inputMethodConsumePendingText(unsigned long commitId);
 KeySym getKeySymForChar(char c);
 
