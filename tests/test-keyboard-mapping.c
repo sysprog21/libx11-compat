@@ -6,6 +6,7 @@
 #include <X11/keysym.h>
 #include <limits.h>
 #include <stdio.h>
+#include <string.h>
 
 #define CHECK(c, m)                                             \
     do {                                                        \
@@ -83,6 +84,40 @@ int main(void)
     CHECK(XLookupString(&ev, buf, sizeof buf, &ks, NULL) == 1 &&
               buf[0] == '\r' && ks == XK_Return,
           "lookup shifted Return");
+
+    KeySym replacement[] = {XK_z, XK_Z};
+    CHECK(XChangeKeyboardMapping(d, a, 2, replacement, 1) == BadImplementation,
+          "keyboard mapping change must fail explicitly");
+    m = XGetKeyboardMapping(d, a, 1, &per);
+    CHECK(m && per == 2 && m[0] == XK_a && m[1] == XK_A,
+          "rejected keyboard mapping change altered the keymap");
+    XFree(m);
+
+    const unsigned char rebound[] = "z";
+    CHECK(XRebindKeysym(d, XK_a, NULL, 0, rebound, 1) == BadImplementation,
+          "keysym rebind must fail explicitly");
+    ev.keycode = a;
+    ev.state = 0;
+    CHECK(XLookupString(&ev, buf, sizeof buf, &ks, NULL) == 1 &&
+              buf[0] == 'a' && ks == XK_a,
+          "rejected keyboard changes altered lookup");
+
+    XModifierKeymap *modifiers = XGetModifierMapping(d);
+    CHECK(modifiers && modifiers->max_keypermod > 0, "modifier map");
+    KeyCode originalShift = modifiers->modifiermap[0];
+    modifiers->modifiermap[0] = a;
+    CHECK(XSetModifierMapping(d, modifiers) == MappingFailed,
+          "modifier map change must fail explicitly");
+    modifiers->modifiermap[0] = originalShift;
+    XModifierKeymap *after = XGetModifierMapping(d);
+    CHECK(after && after->max_keypermod == modifiers->max_keypermod &&
+              memcmp(after->modifiermap, modifiers->modifiermap,
+                     8 * (size_t) modifiers->max_keypermod * sizeof(KeyCode)) ==
+                  0,
+          "rejected modifier mapping change altered the modifier map");
+    XFreeModifiermap(after);
+    XFreeModifiermap(modifiers);
+
     XCloseDisplay(d);
     puts("test-keyboard-mapping: ok");
     return 0;

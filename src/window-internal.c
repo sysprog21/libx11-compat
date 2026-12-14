@@ -204,6 +204,7 @@ void initWindowStruct(WindowStruct *windowStruct,
     windowStruct->winGravity = NorthWestGravity;
     windowStruct->mapState = UnMapped;
     windowStruct->eventMask = NoEventMask;
+    windowStruct->doNotPropagateMask = NoEventMask;
     windowStruct->overrideRedirect = False;
     windowStruct->internal = False;
     windowStruct->shapeBoundingMask = NULL;

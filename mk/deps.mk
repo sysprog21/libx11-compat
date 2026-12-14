@@ -16,7 +16,8 @@ ifeq ($(WASM),1)
 # compat libs (Xext/Xft/Xinerama/Xi/ICE/SM) are not built here, so their depfiles
 # are omitted.
 ALL_DEPS += $(LIBXT_OBJS:.o=.d) $(LIBXPM_OBJS:.o=.d) $(LIBXAW_OBJS:.o=.d) \
-            $(XMU_UPSTREAM_OBJS:.o=.d) $(XMU_COMPAT_OBJ:.o=.d)
+            $(XMU_UPSTREAM_OBJS:.o=.d) $(XMU_COMPAT_OBJ:.o=.d) \
+            $(WASM_NOFONT_METRICS:.o=.d)
 else
 ALL_DEPS += $(OUT)/xext-compat.d \
             $(OUT)/xmu-compat.d \

@@ -92,6 +92,10 @@ TTF_WRAP(TTF_Font *,
          TTF_OpenFont,
          (const char *file, int ptsize),
          (file, ptsize))
+TTF_WRAP(TTF_Font *,
+         TTF_OpenFontIndex,
+         (const char *file, int ptsize, long index),
+         (file, ptsize, index))
 TTF_WRAP_VOID(TTF_Quit, (void), ())
 TTF_WRAP(SDL_Surface *,
          TTF_RenderUTF8_Blended,

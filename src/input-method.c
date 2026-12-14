@@ -28,9 +28,22 @@ static XIC focusedInputConnection = NULL;
 static XIC pendingFocusTarget = NULL;
 static Bool focusedTextInputActive = False;
 
+/* Text typed into an IC can still be queued when focus leaves it, and belongs
+ * to that IC's method. Focus can move several times before the text is
+ * converted, so keep each method it has left with the time it left, oldest
+ * first.
+ */
+static struct {
+    XIM method;
+    Uint32 atMs;
+} departures[4];
+static int departureCount = 0;
+static Bool handlingPreedit = False;
+static XIC deferredPreeditReset = NULL;
+
 /* Committed IM strings awaiting a lookup, keyed by a unique id the synthetic
- * KeyPress carries in xkey.subwindow. Global because there is a single keyboard
- * and one host IME; any IC can retrieve its commit by id. Bounded so a client
+ * KeyPress carries in xkey.subwindow. There is one host IME, but each commit
+ * belongs to the focused IC's XIM when the text arrives. Bounded so a client
  * that drops commit events without looking them up cannot grow this without
  * limit. These IM globals (this table plus focusedInputConnection) assume the
  * single-threaded host event loop the rest of the layer relies on; they are not
@@ -138,35 +151,34 @@ static int appendKeysymUtf8(KeySym keysym, char *buffer, int nbytes)
     return needed;
 }
 
-/* Evict the oldest commit when the table is full. Only reachable when a client
- * stops looking commits up; the evicted commit's KeyPress, if still in flight,
- * then looks up as XLookupNone. That is the deliberate bound, hence the log.
- */
-static void dropOldestCommit(void)
+static void removePendingCommit(PendingCommit **link)
 {
-    PendingCommit *head = pendingCommits;
-    if (!head)
-        return;
-    pendingCommits = head->next;
+    PendingCommit *node = *link;
+    *link = node->next;
     pendingCommitCount--;
-    LOG("InputMethod commit queue full; dropping unconsumed commit '%s'\n",
-        head->text ? head->text : "");
-    free(head->text);
-    free(head);
+    free(node->text);
+    free(node);
 }
 
-unsigned long inputMethodSetCurrentText(char *text)
+static PendingCommit *findPendingCommit(unsigned long commitId)
 {
-    /* A commit only makes sense while an IC owns focus; the caller takes
-     * ownership of text otherwise.
-     */
-    if (!focusedInputConnection) {
+    for (PendingCommit *node = pendingCommits; node; node = node->next) {
+        if (node->id == commitId)
+            return node;
+    }
+    return NULL;
+}
+
+unsigned long inputMethodCommitText(char *text, XIM owner)
+{
+    if (!owner || owner->closing) {
         free(text);
         return 0;
     }
     PendingCommit *node = malloc(sizeof(*node));
     if (!node) {
         free(text);
+        inputMethodHandlePreedit("", 0);
         return 0;
     }
 
@@ -176,27 +188,41 @@ unsigned long inputMethodSetCurrentText(char *text)
      */
     if (nextCommitId == 0)
         nextCommitId = 1;
-    node->id = nextCommitId++;
+    unsigned long id = nextCommitId++;
+    node->id = id;
+    node->owner = owner;
     node->text = text;
     node->next = NULL;
     PendingCommit **link = &pendingCommits;
     while (*link)
         link = &(*link)->next;
     *link = node;
-    if (++pendingCommitCount > MAX_PENDING_COMMITS)
-        dropOldestCommit();
-    return node->id;
+    if (++pendingCommitCount > MAX_PENDING_COMMITS) {
+        LOG("InputMethod commit queue full; dropping unconsumed commit '%s'\n",
+            pendingCommits->text);
+        removePendingCommit(&pendingCommits);
+    }
+
+    /* The done callback can change focus or close the original IM. Record
+     * ownership before calling it and publish the event only if the commit is
+     * still queued afterward.
+     */
+    if (XIMOfIC(focusedInputConnection) == owner)
+        inputMethodHandlePreedit("", 0);
+    return findPendingCommit(id) ? id : 0;
 }
 
-char *inputMethodPendingText(unsigned long commitId)
+const char *inputMethodPendingText(unsigned long commitId)
 {
-    if (commitId == 0)
-        return NULL;
-    for (PendingCommit *node = pendingCommits; node; node = node->next) {
-        if (node->id == commitId)
-            return node->text;
-    }
-    return NULL;
+    PendingCommit *node = findPendingCommit(commitId);
+    return node ? node->text : NULL;
+}
+
+const char *inputMethodPendingTextForIC(unsigned long commitId, XIC ic)
+{
+    XIM owner = XIMOfIC(ic);
+    PendingCommit *node = owner ? findPendingCommit(commitId) : NULL;
+    return node && node->owner == owner ? node->text : NULL;
 }
 
 void inputMethodConsumePendingText(unsigned long commitId)
@@ -205,15 +231,11 @@ void inputMethodConsumePendingText(unsigned long commitId)
         return;
     PendingCommit **link = &pendingCommits;
     while (*link) {
-        PendingCommit *node = *link;
-        if (node->id == commitId) {
-            *link = node->next;
-            pendingCommitCount--;
-            free(node->text);
-            free(node);
+        if ((*link)->id == commitId) {
+            removePendingCommit(link);
             return;
         }
-        link = &node->next;
+        link = &(*link)->next;
     }
 }
 
@@ -225,6 +247,22 @@ Bool inputMethodHasFocusedIC(void)
 Bool inputMethodHasActiveTextInput(void)
 {
     return focusedInputConnection && focusedTextInputActive;
+}
+
+XIM inputMethodTextOwner(const SDL_Event *event)
+{
+    /* An event without a timestamp cannot be placed before the departure. */
+    if (departureCount && event->common.timestamp) {
+        Uint32 queuedMs = XC_EVENT_TIME_MS(event->common.timestamp);
+        for (int i = 0; i < departureCount; i++)
+            if ((Sint32) (queuedMs - departures[i].atMs) < 0)
+                return departures[i].method;
+        if (!focusedInputConnection &&
+            queuedMs == departures[departureCount - 1].atMs)
+            return departures[departureCount - 1].method;
+    }
+    return inputMethodHasActiveTextInput() ? XIMOfIC(focusedInputConnection)
+                                           : NULL;
 }
 
 Bool inputMethodHasActivePreedit(void)
@@ -246,6 +284,41 @@ static void restartTextInputIfFocused(XIC inputConnection)
     }
 }
 
+static void discardPreedit(_XIC *ic)
+{
+    free(ic->preeditText);
+    ic->preeditText = NULL;
+    ic->preeditActive = False;
+    ic->preeditLength = 0;
+    if (deferredPreeditReset == (XIC) ic)
+        deferredPreeditReset = NULL;
+}
+
+/* Text already queued for this IC is still its method's once focus leaves. */
+static void noteDeparture(XIC inputConnection)
+{
+    if (!inputConnection || !focusedTextInputActive)
+        return;
+    XIM method = XIMOfIC(inputConnection);
+    int capacity = (int) (sizeof(departures) / sizeof(departures[0]));
+    if (!departureCount || departures[departureCount - 1].method != method) {
+        if (departureCount == capacity)
+            memmove(departures, departures + 1,
+                    (size_t) --departureCount * sizeof(departures[0]));
+        departures[departureCount++].method = method;
+    }
+    departures[departureCount - 1].atMs = XC_EVENT_TIME_MS(XC_NOW_EVENT_TS());
+}
+
+static void forgetDepartures(XIM method)
+{
+    int kept = 0;
+    for (int i = 0; i < departureCount; i++)
+        if (departures[i].method != method)
+            departures[kept++] = departures[i];
+    departureCount = kept;
+}
+
 void inputMethodUnsetFocus(XIC inputConnection)
 {
     if (inputConnection && focusedInputConnection != inputConnection)
@@ -264,10 +337,11 @@ void inputMethodUnsetFocus(XIC inputConnection)
      * stuck mid-preedit and skipping its start callback when focused again.
      */
     if (focusedInputConnection)
-        GET_XIC_STRUCT(focusedInputConnection)->preeditActive = False;
+        discardPreedit(GET_XIC_STRUCT(focusedInputConnection));
+    noteDeparture(focusedInputConnection);
     focusedInputConnection = NULL;
     focusedTextInputActive = False;
-    SDL_StopTextInput();
+    xc_StopTextInputKeepingQueue();
 }
 
 /* Drop the preedit window entirely, used when the IC goes away or retargets. */
@@ -465,6 +539,8 @@ static void handlePreeditImpl(const char *text, int caret)
     XIC self = focusedInputConnection;
     _XIC *ic = GET_XIC_STRUCT(self);
     const char *s = text ? text : "";
+    free(ic->preeditText);
+    ic->preeditText = *s ? strdup(s) : NULL;
     int len = (int) strlen(s);
     int charLen = countUtf8Chars(s);
 
@@ -557,12 +633,62 @@ void inputMethodHandlePreedit(const char *text, int caret)
      * would re-fire the callbacks and recurse. Run the body at most one level
      * deep; the nested clear is redundant because teardown already drops focus.
      */
-    static Bool reentered = False;
-    if (reentered)
+    if (handlingPreedit)
         return;
-    reentered = True;
+    handlingPreedit = True;
     handlePreeditImpl(text, caret);
-    reentered = False;
+    if (deferredPreeditReset &&
+        deferredPreeditReset == focusedInputConnection) {
+        deferredPreeditReset = NULL;
+        handlePreeditImpl("", 0);
+    }
+    deferredPreeditReset = NULL;
+    handlingPreedit = False;
+}
+
+char *XmbResetIC(XIC inputConnection)
+{
+    if (!inputConnection)
+        return NULL;
+    _XIC *ic = GET_XIC_STRUCT(inputConnection);
+
+    /* Transfer ownership before notifying callbacks, which can destroy the IC.
+     * Follow the UTF-8 convention of SDL preedit and XmbLookupString commits.
+     */
+    char *text = ic->preeditText;
+    ic->preeditText = NULL;
+    if (focusedInputConnection == inputConnection) {
+        Bool hadPreedit = text || ic->preeditActive;
+        if (inputMethodQueuedCommitEndsPreedit(XIMOfIC(inputConnection))) {
+            /* Returning it too would deliver the composition twice. */
+            free(text);
+            text = NULL;
+        }
+
+        /* Cancel even before an editing event has reached the IC. Do this
+         * before the preedit callbacks can transfer focus to another IC.
+         */
+        xc_ClearComposition();
+        if (focusedInputConnection != inputConnection)
+            return text;
+        applyTextInputRectForIC(ic);
+        if (focusedInputConnection != inputConnection)
+            return text;
+        inputMethodDiscardQueuedPreedit();
+        if (hadPreedit) {
+            if (handlingPreedit)
+                deferredPreeditReset = inputConnection;
+            else
+                inputMethodHandlePreedit("", 0);
+        }
+    }
+    return text;
+}
+
+/* Preedit text is held as UTF-8, the same as XmbResetIC returns it. */
+char *Xutf8ResetIC(XIC inputConnection)
+{
+    return XmbResetIC(inputConnection);
 }
 
 KeySym getKeySymForChar(char c)
@@ -601,31 +727,61 @@ KeySym getKeySymForChar(char c)
 
 void inputMethodReset(void)
 {
-    /* Drop focus and every queued commit. Called on XCloseIM and on the final
-     * XCloseDisplay so a stale focused IC or leftover commit cannot outlive the
-     * display it belongs to. Route through inputMethodUnsetFocus so an active
-     * preedit is cleared and host text input is stopped rather than left
-     * dangling.
+    /* Drop focus and all queued commits on final XCloseDisplay. Unsetting focus
+     * clears active preedit and stops host text input.
      */
     if (focusedInputConnection)
         inputMethodUnsetFocus(focusedInputConnection);
-    while (pendingCommits) {
-        PendingCommit *next = pendingCommits->next;
-        free(pendingCommits->text);
-        free(pendingCommits);
-        pendingCommits = next;
-    }
-    pendingCommitCount = 0;
+    departureCount = 0;
+    while (pendingCommits)
+        removePendingCommit(&pendingCommits);
 }
 
 Status XCloseIM(XIM inputMethod)
 {
-    /* Unlike full Xlib this does not auto-destroy ICs created under the IM; the
-     * driven toolkits (Xt/Motif) XDestroyIC explicitly. It only drops IM-global
-     * state shared across the single host keyboard.
-     */
-    inputMethodReset();
-    return 0;
+    if (!inputMethod || inputMethod->closing)
+        return 0;
+    inputMethod->closing = True;
+    if (XIMOfIC(focusedInputConnection) == inputMethod)
+        inputMethodUnsetFocus(focusedInputConnection);
+    forgetDepartures(inputMethod);
+
+    PendingCommit **link = &pendingCommits;
+    while (*link) {
+        if ((*link)->owner == inputMethod)
+            removePendingCommit(link);
+        else
+            link = &(*link)->next;
+    }
+
+    /* ICs can still be explicitly destroyed after their IM is closed. */
+    for (XIC context = inputMethod->contexts; context;) {
+        _XIC *ic = GET_XIC_STRUCT(context);
+        XIC next = ic->next;
+        if (pendingFocusTarget == context)
+            pendingFocusTarget = NULL;
+        ic->im = NULL;
+        ic->next = NULL;
+        context = next;
+    }
+    free(inputMethod->locale);
+    free(inputMethod);
+    return True;
+}
+
+Display *XDisplayOfIM(XIM inputMethod)
+{
+    return inputMethod ? inputMethod->display : NULL;
+}
+
+char *XLocaleOfIM(XIM inputMethod)
+{
+    return inputMethod ? inputMethod->locale : NULL;
+}
+
+XIM XIMOfIC(XIC inputConnection)
+{
+    return inputConnection ? GET_XIC_STRUCT(inputConnection)->im : NULL;
 }
 
 char *XSetLocaleModifiers(_Xconst char *modifier_list)
@@ -653,10 +809,26 @@ XIM XOpenIM(Display *display,
             char *res_name,
             char *res_class)
 {
+    if (!display)
+        return NULL;
+    const char *locale = setlocale(LC_CTYPE, NULL);
+    if (!locale)
+        return NULL;
+
+    XIM im = calloc(1, sizeof(*im));
+    if (!im)
+        return NULL;
+    im->locale = strdup(locale);
+    if (!im->locale) {
+        free(im);
+        return NULL;
+    }
+    im->display = display;
+
     char *envXModifiers = getenv("XMODIFIERS");
     if (envXModifiers)
         XSetLocaleModifiers(envXModifiers);
-    return (XIM) display;
+    return im;
 }
 
 void XDestroyIC(XIC inputConnection)
@@ -674,6 +846,13 @@ void XDestroyIC(XIC inputConnection)
     if (pendingFocusTarget == inputConnection)
         pendingFocusTarget = NULL;
     inputMethodUnsetFocus(inputConnection);
+    if (ic->im) {
+        XIC *link = &ic->im->contexts;
+        while (*link != inputConnection)
+            link = &GET_XIC_STRUCT(*link)->next;
+        *link = ic->next;
+    }
+    discardPreedit(ic);
     destroyInternalPreeditWindow(ic);
     free(ic->inputRect);
     if (ic->preeditFont)
@@ -965,7 +1144,7 @@ static char *setICListValues(XIC inputConnection,
                         applyTextInputRectForIC(
                             GET_XIC_STRUCT(inputConnection));
                     inputMethodNoteTextInputStopped();
-                    SDL_StopTextInput();
+                    xc_StopTextInputKeepingQueue();
                     restartTextInputIfFocused(inputConnection);
                 }
             }
@@ -1040,7 +1219,7 @@ static char *setICValues(XIC inputConnection,
                         applyTextInputRectForIC(
                             GET_XIC_STRUCT(inputConnection));
                     inputMethodNoteTextInputStopped();
-                    SDL_StopTextInput();
+                    xc_StopTextInputKeepingQueue();
                     restartTextInputIfFocused(inputConnection);
                 }
             }
@@ -1077,44 +1256,21 @@ static char *setICValues(XIC inputConnection,
 
 XIC XCreateIC(XIM inputMethod, ...)
 {
+    if (!inputMethod || inputMethod->closing)
+        return NULL;
     XIC inputConnection = malloc(sizeof(_XIC));
     if (!inputConnection) {
-        handleOutOfMemory(0, (Display *) inputMethod, 0, 0);
+        handleOutOfMemory(0, inputMethod->display, 0, 0);
         return NULL;
     }
-    GET_XIC_STRUCT(inputConnection)->display = (Display *) inputMethod;
-    GET_XIC_STRUCT(inputConnection)->style = XIMUndefined;
-    GET_XIC_STRUCT(inputConnection)->client = None;
-    GET_XIC_STRUCT(inputConnection)->focus = None;
-    GET_XIC_STRUCT(inputConnection)->fontSet = NULL;
-    GET_XIC_STRUCT(inputConnection)->inputRect = NULL;
-    GET_XIC_STRUCT(inputConnection)->eventFilter =
-        KeyPressMask | KeyReleaseMask;
-    GET_XIC_STRUCT(inputConnection)->preeditForeground = 0;
-    GET_XIC_STRUCT(inputConnection)->preeditBackground = 0;
-    GET_XIC_STRUCT(inputConnection)->hasPreeditBackground = False;
-    GET_XIC_STRUCT(inputConnection)->statusForeground = 0;
-    GET_XIC_STRUCT(inputConnection)->statusBackground = 0;
-    GET_XIC_STRUCT(inputConnection)->hasPreeditStartCallback = False;
-    GET_XIC_STRUCT(inputConnection)->hasPreeditDoneCallback = False;
-    GET_XIC_STRUCT(inputConnection)->hasPreeditDrawCallback = False;
-    GET_XIC_STRUCT(inputConnection)->hasPreeditCaretCallback = False;
-    GET_XIC_STRUCT(inputConnection)->preeditActive = False;
-    GET_XIC_STRUCT(inputConnection)->preeditLength = 0;
-    GET_XIC_STRUCT(inputConnection)->preeditWindow = None;
-    GET_XIC_STRUCT(inputConnection)->preeditParent = None;
-    GET_XIC_STRUCT(inputConnection)->preeditRect = (SDL_Rect) {0, 0, 0, 0};
-    GET_XIC_STRUCT(inputConnection)->preeditStartCallback =
-        (XIMCallback) {NULL, NULL};
-    GET_XIC_STRUCT(inputConnection)->preeditDoneCallback =
-        (XIMCallback) {NULL, NULL};
-    GET_XIC_STRUCT(inputConnection)->preeditDrawCallback =
-        (XIMCallback) {NULL, NULL};
-    GET_XIC_STRUCT(inputConnection)->preeditCaretCallback =
-        (XIMCallback) {NULL, NULL};
-    GET_XIC_STRUCT(inputConnection)->preeditFont = NULL;
-    GET_XIC_STRUCT(inputConnection)->preeditFontResolved = False;
-    GET_XIC_STRUCT(inputConnection)->destroying = False;
+    *inputConnection = (_XIC) {
+        .display = inputMethod->display,
+        .im = inputMethod,
+        .next = inputMethod->contexts,
+        .style = XIMUndefined,
+        .eventFilter = KeyPressMask | KeyReleaseMask,
+    };
+    inputMethod->contexts = inputConnection;
     va_list argumentList;
     va_start(argumentList, inputMethod);
     char *key;
@@ -1216,7 +1372,8 @@ void XSetICFocus(XIC inputConnection)
 {
     // http://www.x.org/archive/X11R7.6/doc/man/man3/XSetICFocus.3. Nothing to
     // do beyond enabling SDL's host IME while this IC owns focus.
-    if (!inputConnection)
+    XIM im = XIMOfIC(inputConnection);
+    if (!im || im->closing || GET_XIC_STRUCT(inputConnection)->destroying)
         return;
 
     /* Switching focus directly from another IC (no XUnsetICFocus in between)
@@ -1226,13 +1383,17 @@ void XSetICFocus(XIC inputConnection)
      * as the pending target so XDestroyIC nulls it and we bail instead of
      * dereferencing freed memory.
      */
-    if (focusedInputConnection && focusedInputConnection != inputConnection) {
+    XIC previous = focusedInputConnection;
+    if (previous && previous != inputConnection) {
+        noteDeparture(previous);
         pendingFocusTarget = inputConnection;
         inputMethodHandlePreedit("", 0);
         Bool targetAlive = pendingFocusTarget == inputConnection;
         pendingFocusTarget = NULL;
         if (!targetAlive)
             return;
+        if (focusedInputConnection == previous)
+            discardPreedit(GET_XIC_STRUCT(previous));
     }
     focusedInputConnection = inputConnection;
     applyTextInputRectForIC(GET_XIC_STRUCT(inputConnection));
@@ -1426,7 +1587,8 @@ int Xutf8LookupString(XIC inputConnection,
          * commit so out-of-order delivery cannot fetch the wrong one.
          */
         unsigned long commitId = (unsigned long) event->subwindow;
-        char *pendingText = inputMethodPendingText(commitId);
+        const char *pendingText =
+            inputMethodPendingTextForIC(commitId, inputConnection);
         if (!pendingText) {
             if (status_return)
                 *status_return = XLookupNone;

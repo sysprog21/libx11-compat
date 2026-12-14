@@ -7,6 +7,12 @@
 #include "resource-types.h"
 #include "util.h"
 
+#define DO_NOT_PROPAGATE_EVENT_MASK                                        \
+    (KeyPressMask | KeyReleaseMask | ButtonPressMask | ButtonReleaseMask | \
+     PointerMotionMask | ButtonMotionMask | Button1MotionMask |            \
+     Button2MotionMask | Button3MotionMask | Button4MotionMask |           \
+     Button5MotionMask)
+
 Window libx11CompatCreateWindowWithId(Display *display,
                                       Window window,
                                       Window parent,
@@ -273,6 +279,7 @@ typedef struct {
      */
     MapState mapState;
     long eventMask;
+    long doNotPropagateMask;
     Bool overrideRedirect;
     Bool internal;
     SDL_Surface *shapeBoundingMask;

@@ -159,7 +159,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            ${{ env.COMMON_BUILD_PKGS }} ${{ env.MOTIF_BUILD_PKGS }} \
+            ${{ env.COMMON_BUILD_PKGS }} ${{ env.MOTIF_BUILD_PKGS }} libfreetype-dev \
             ${{ env.DIFFERENTIAL_PKGS }}
 
       - name: Cache upstream tarballs and extracted source/headers
@@ -245,6 +245,7 @@ jobs:
           UI_REPLAY_XVFB: --xvfb
           UI_REPLAY_SCREENSHOT_COMMAND: import
           UI_REPLAY_DISPLAY: 121
+          LIBX11_COMPAT_REQUIRE_FREETYPE: "1"
         # XCB=1: the XCB shim is off by default (mk/config.mk), so ask for it
         # explicitly or its libraries, tests and ABI gate never build here.
         run: make XCB=1 check-unit
@@ -597,6 +598,9 @@ jobs:
 
       - name: Build Motif libXm and libMrm against compat stack
         run: make motif -j"$(nproc)"
+
+      - name: Run Motif link and XmString tests
+        run: make check-link-motif
 
       - name: Build Motif demos
         run: make motif-demos -j"$(nproc)"

@@ -48,13 +48,14 @@ jobs:
           ls -l "$RUNNER_TEMP/prefix/lib"
           ls "$RUNNER_TEMP/prefix/include/X11" | head
 
-      - name: Check Xft face metrics
+      - name: Check Xft face metrics and font discovery
         env:
           SDL_VIDEODRIVER: dummy
           LIBX11_COMPAT_REQUIRE_FREETYPE: "1"
         run: |
-          make SDL_BACKEND=sdl3 build/tests/test-xft-bounds
+          make SDL_BACKEND=sdl3 build/tests/test-xft-bounds build/tests/test-font-index
           build/tests/test-xft-bounds
+          build/tests/test-font-index
 
       - name: Link a downstream against the installed shim
         run: |

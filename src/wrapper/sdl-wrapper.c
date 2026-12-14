@@ -2,6 +2,9 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "dlwrap.h"
 
@@ -282,6 +285,7 @@ SDL_WRAP(SDL_Surface *, SDL_GetWindowSurface, (SDL_Window * window), (window))
 SDL_WRAP(const char *, SDL_GetWindowTitle, (SDL_Window * window), (window))
 SDL_WRAP(SDL_bool, SDL_HasClipboardText, (void), ())
 SDL_WRAP(int, SDL_Init, (Uint32 flags), (flags))
+SDL_WRAP(SDL_bool, SDL_IsTextInputActive, (void), ())
 SDL_WRAP(SDL_bool,
          SDL_IntersectRect,
          (const SDL_Rect *A, const SDL_Rect *B, SDL_Rect *result),
@@ -409,6 +413,8 @@ static int sideQueueTextPush(SDL_Event *event)
         return -1;
     SDL_EventFilter filter = NULL;
     void *filterUserdata = NULL;
+    /* SDL_PushEvent stamps what it queues; libX11 orders text by that time. */
+    event->common.timestamp = SDL_GetTicks();
     if (invokeRealEventFilter(event, &filter, &filterUserdata) == 0)
         return 0;
     int enqueued =
@@ -524,8 +530,144 @@ static bool sideQueueHasRange(Uint32 minType, Uint32 maxType)
     return found;
 }
 
+typedef int(
+    SDLCALL *NativePeepFunc)(SDL_Event *, int, SDL_eventaction, Uint32, Uint32);
+
+static NativePeepFunc nativePeepEvents(void)
+{
+    static NativePeepFunc realFunc;
+    CACHED_SYMBOL(NativePeepFunc, realFunc, realSdlSymbol("SDL_PeepEvents"));
+    return cached;
+}
+
+/* During an SDL2 text-input restart, save the whole native prefix so text
+ * commits retain their position relative to key and other queued events. These
+ * events have already passed SDL's filter and keep their wake bytes.
+ */
+static pthread_mutex_t nativeQueueMutex = PTHREAD_MUTEX_INITIALIZER;
+static SDL_Event *savedNativeEvents;
+static int savedNativeCount;
+/* Match SDL2's native queue limit across repeated resets before a drain. */
+enum { SAVED_NATIVE_EVENT_LIMIT = 65535 };
+
+static void releaseSavedNativePayload(SDL_Event *event)
+{
+    if (event->type == SDL_DROPFILE || event->type == SDL_DROPTEXT)
+        SDL_free(event->drop.file);
+#if SDL_VERSION_ATLEAST(2, 0, 22)
+    if (event->type == SDL_TEXTEDITING_EXT)
+        SDL_free(event->editExt.text);
+#endif
+}
+
+static int getSavedNativeEvents(SDL_Event *events,
+                                int limit,
+                                Uint32 minType,
+                                Uint32 maxType,
+                                bool remove)
+{
+    int taken = 0, kept = 0;
+    for (int i = 0; i < savedNativeCount; i++) {
+        SDL_Event *event = &savedNativeEvents[i];
+        if (taken < limit && event->type >= minType && event->type <= maxType) {
+            if (events)
+                events[taken] = *event;
+            taken++;
+            if (remove) {
+                if (!events)
+                    releaseSavedNativePayload(event);
+                continue;
+            }
+            if (taken == limit)
+                break;
+        }
+        if (remove) {
+            if (kept != i)
+                savedNativeEvents[kept] = *event;
+            kept++;
+        }
+    }
+    if (remove) {
+        savedNativeCount = kept;
+        if (!kept) {
+            free(savedNativeEvents);
+            savedNativeEvents = NULL;
+        }
+    }
+    return taken;
+}
+
+static int peepNativeEvents(SDL_Event *events,
+                            int count,
+                            bool remove,
+                            Uint32 minType,
+                            Uint32 maxType)
+{
+    NativePeepFunc peep = nativePeepEvents();
+    pthread_mutex_lock(&nativeQueueMutex);
+    int saved = getSavedNativeEvents(events, events ? count : INT_MAX, minType,
+                                     maxType, events && remove);
+    int native = 0;
+    if (!events || saved < count)
+        native =
+            peep(events ? events + saved : NULL, events ? count - saved : count,
+                 remove ? SDL_GETEVENT : SDL_PEEKEVENT, minType, maxType);
+    pthread_mutex_unlock(&nativeQueueMutex);
+    return native < 0 ? (saved ? saved : native) : saved + native;
+}
+
+static bool saveNativeInputQueue(void)
+{
+    NativePeepFunc peep = nativePeepEvents();
+    pthread_mutex_lock(&nativeQueueMutex);
+    bool saved = false;
+    int count = peep(NULL, 0, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT);
+    if (count == 0) {
+        saved = true;
+    } else if (count > 0 &&
+               count <= SAVED_NATIVE_EVENT_LIMIT - savedNativeCount &&
+               peep(NULL, 0, SDL_PEEKEVENT, SDL_SYSWMEVENT, SDL_SYSWMEVENT) ==
+                   0) {
+        /* SDL owns SYSWMEVENT's payload only until the next queue read. The
+         * shim never selects it, so only external SDL users can hit this.
+         */
+        size_t size = (size_t) (savedNativeCount + count);
+        SDL_Event *grown =
+            size <= SIZE_MAX / sizeof(*grown)
+                ? realloc(savedNativeEvents, size * sizeof(*grown))
+                : NULL;
+        if (grown) {
+            savedNativeEvents = grown;
+            int got = peep(grown + savedNativeCount, count, SDL_GETEVENT,
+                           SDL_FIRSTEVENT, SDL_LASTEVENT);
+            if (got >= 0) {
+                savedNativeCount += got;
+                saved = true;
+            }
+        }
+    }
+    pthread_mutex_unlock(&nativeQueueMutex);
+    return saved;
+}
+
+static void flushSavedNativeEvents(Uint32 minType, Uint32 maxType)
+{
+    pthread_mutex_lock(&nativeQueueMutex);
+    getSavedNativeEvents(NULL, INT_MAX, minType, maxType, true);
+    pthread_mutex_unlock(&nativeQueueMutex);
+}
+
+static bool hasSavedNativeEvents(Uint32 minType, Uint32 maxType)
+{
+    pthread_mutex_lock(&nativeQueueMutex);
+    bool found = getSavedNativeEvents(NULL, 1, minType, maxType, false) > 0;
+    pthread_mutex_unlock(&nativeQueueMutex);
+    return found;
+}
+
 void SDLCALL SDL_FlushEvent(Uint32 type)
 {
+    flushSavedNativeEvents(type, type);
     sideQueueRemoveRange(type, type);
     typedef void(SDLCALL * RealFunc)(Uint32);
     static RealFunc realFunc;
@@ -535,7 +677,7 @@ void SDLCALL SDL_FlushEvent(Uint32 type)
 
 SDL_bool SDLCALL SDL_HasEvent(Uint32 type)
 {
-    if (sideQueueHasRange(type, type))
+    if (hasSavedNativeEvents(type, type) || sideQueueHasRange(type, type))
         return SDL_TRUE;
     typedef SDL_bool(SDLCALL * RealFunc)(Uint32);
     static RealFunc realFunc;
@@ -548,6 +690,7 @@ SDL_bool SDLCALL SDL_HasEvent(Uint32 type)
  */
 void SDLCALL SDL_FlushEvents(Uint32 minType, Uint32 maxType)
 {
+    flushSavedNativeEvents(minType, maxType);
     sideQueueRemoveRange(minType, maxType);
     typedef void(SDLCALL * RealFunc)(Uint32, Uint32);
     static RealFunc realFunc;
@@ -557,7 +700,8 @@ void SDLCALL SDL_FlushEvents(Uint32 minType, Uint32 maxType)
 
 SDL_bool SDLCALL SDL_HasEvents(Uint32 minType, Uint32 maxType)
 {
-    if (sideQueueHasRange(minType, maxType))
+    if (hasSavedNativeEvents(minType, maxType) ||
+        sideQueueHasRange(minType, maxType))
         return SDL_TRUE;
     typedef SDL_bool(SDLCALL * RealFunc)(Uint32, Uint32);
     static RealFunc realFunc;
@@ -571,25 +715,22 @@ int SDLCALL SDL_PeepEvents(SDL_Event *events,
                            Uint32 minType,
                            Uint32 maxType)
 {
-    typedef int(SDLCALL * RealFunc)(SDL_Event *, int, SDL_eventaction, Uint32,
-                                    Uint32);
-    static RealFunc realFunc;
-    CACHED_SYMBOL(RealFunc, realFunc, realSdlSymbol("SDL_PeepEvents"));
     if (action == SDL_ADDEVENT) {
+        NativePeepFunc peep = nativePeepEvents();
         /* SDL_ADDEVENT is the queue's other enqueue door; route inline-text
          * events through the side queue so they never reach sdl2-compat's
          * crashing translation. SDL_ADDEVENT does not run the event filter, so
          * use the raw enqueue here (unlike the SDL_PushEvent path).
          */
         if (!events)
-            return cached(events, numevents, action, minType, maxType);
+            return peep(events, numevents, action, minType, maxType);
         int added = 0;
         for (int i = 0; i < numevents; i++) {
             int r;
             if (isTextEventType(events[i].type))
                 r = sideQueueRawEnqueue(&events[i], false, NULL, NULL);
             else
-                r = cached(&events[i], 1, SDL_ADDEVENT, minType, maxType);
+                r = peep(&events[i], 1, SDL_ADDEVENT, minType, maxType);
             if (r < 0)
                 return added > 0 ? added : r;
             added += r;
@@ -597,14 +738,15 @@ int SDLCALL SDL_PeepEvents(SDL_Event *events,
         return added;
     }
     if (action != SDL_GETEVENT && action != SDL_PEEKEVENT)
-        return cached(events, numevents, action, minType, maxType);
+        return nativePeepEvents()(events, numevents, action, minType, maxType);
 
     /* events == NULL is SDL's count form: count matching side entries without
      * removing them (sideQueueDrain forces PEEK when events is NULL), then add
      * the real queue's count. numevents is per-SDL ignored for counting, so cap
      * the side scan at the ring size.
      */
-    int got = cached(events, numevents, action, minType, maxType);
+    int got = peepNativeEvents(events, numevents, action == SDL_GETEVENT,
+                               minType, maxType);
     int realGot = got >= 0 ? got : 0;
     int sideMax = events ? numevents - realGot : TEXT_SIDEQ_CAP;
     bool reclaim = action == SDL_GETEVENT && sideQueueDrainShouldReclaim();
@@ -657,7 +799,14 @@ SDL_WRAP(int,
          SDL_QueryTexture,
          (SDL_Texture * texture, Uint32 *format, int *access, int *w, int *h),
          (texture, format, access, w, h))
-SDL_WRAP_VOID(SDL_Quit, (void), ())
+void SDLCALL SDL_Quit(void)
+{
+    flushSavedNativeEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+    typedef void(SDLCALL * QuitFunc)(void);
+    static QuitFunc realQuit;
+    CACHED_SYMBOL(QuitFunc, realQuit, realSdlSymbol("SDL_Quit"));
+    cached();
+}
 SDL_WRAP_VOID(SDL_RaiseWindow, (SDL_Window * window), (window))
 SDL_WRAP(SDL_RWops *,
          SDL_RWFromFile,
@@ -829,6 +978,48 @@ SDL_WRAP_VOID(SDL_SetWindowTitle,
 SDL_WRAP_VOID(SDL_ShowWindow, (SDL_Window * window), (window))
 SDL_WRAP_VOID(SDL_StartTextInput, (void), ())
 SDL_WRAP_VOID(SDL_StopTextInput, (void), ())
+
+void xc_StopTextInputKeepingQueue(void)
+{
+    /* SDL2 flushes queued text events when input stops. If they cannot be
+     * saved, leave input running: the queued text matters more, and libX11
+     * ignores text that no input context is waiting for.
+     */
+    if (saveNativeInputQueue())
+        SDL_StopTextInput();
+}
+
+void xc_ClearComposition(void)
+{
+    /* SDL_ClearComposition was added in 2.0.22. The runtime may be older than
+     * the headers used to compile the wrapper.
+     */
+    typedef void(SDLCALL * ClearFunc)(void);
+    static ClearFunc clearComposition;
+    CACHED_SYMBOL(ClearFunc, clearComposition,
+                  dlsym(realSdlHandle(), "SDL_ClearComposition"));
+    if (cached)
+        cached();
+
+    const char *driver = SDL_GetCurrentVideoDriver();
+    if (!driver || !SDL_IsTextInputActive())
+        return;
+    bool x11 = !strcmp(driver, "x11");
+    if (!x11 && strcmp(driver, "cocoa") && strcmp(driver, "wayland"))
+        return;
+
+    /* The stop hook clears the field editor, Wayland text input, or XIM. The
+     * Xlib caller discards saved editing updates with wake accounting. If
+     * saving fails, native SDL2's X11 start hook can still reset its XIM
+     * without flushing the queue. SDL2-compat needs the complete restart.
+     */
+    if (saveNativeInputQueue())
+        SDL_StopTextInput();
+    else if (!x11)
+        return;
+    SDL_StartTextInput();
+}
+
 SDL_WRAP(SDL_threadID, SDL_ThreadID, (void), ())
 SDL_WRAP(int, SDL_UnlockMutex, (SDL_mutex * mutex), (mutex))
 SDL_WRAP_VOID(SDL_UnlockSurface, (SDL_Surface * surface), (surface))
@@ -860,10 +1051,6 @@ SDL_WRAP(int,
          (src, srcrect, dst, dstrect))
 int SDLCALL SDL_WaitEvent(SDL_Event *event)
 {
-    typedef int(SDLCALL * PeepFunc)(SDL_Event *, int, SDL_eventaction, Uint32,
-                                    Uint32);
-    static PeepFunc realPeep;
-    CACHED_SYMBOL(PeepFunc, realPeep, realSdlSymbol("SDL_PeepEvents"));
     SDL_Event discard;
     SDL_Event *dst = event ? event : &discard;
     for (;;) {
@@ -877,7 +1064,7 @@ int SDLCALL SDL_WaitEvent(SDL_Event *event)
                            true) > 0)
             return 1;
         SDL_PumpEvents();
-        int got = cached(dst, 1, SDL_GETEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT);
+        int got = peepNativeEvents(dst, 1, true, SDL_FIRSTEVENT, SDL_LASTEVENT);
         if (got != 0)
             return got > 0 ? 1 : 0;
         SDL_Delay(1);

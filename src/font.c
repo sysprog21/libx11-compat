@@ -8,6 +8,8 @@
 #include <dirent.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
+#include <fontconfig/fontconfig.h>
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 
@@ -25,10 +27,14 @@
 #include "font.h"
 
 typedef struct {
-    char *filePath;
+    CompatFontFace face;
     char *XLFName;
-    Bool fixedWidth;
     Bool asciiMetrics;
+    Bool checkedAsciiMetrics;
+    Bool probeOnly;
+    Uint32 *probes; /* Sorted codepoint << 1 | provided. */
+    size_t probeCount;
+    size_t probeCapacity;
 } FontCacheEntry;
 
 typedef struct {
@@ -52,6 +58,9 @@ typedef struct {
     char *name;
     char *filePath;
     char *openedFilePath;
+    char *openedName; /* Listed name of the opened face, NULL if unindexed. */
+    int faceIndex;
+    int openedFaceIndex;
     int basePixelSize;
     int openedPixelSize;
 
@@ -70,7 +79,6 @@ typedef struct {
 #define GET_FONT_RESOURCE(fontXID) ((CompatFont *) GET_XID_VALUE(fontXID))
 #define GET_FONT(fontXID) \
     (GET_FONT_RESOURCE(fontXID) ? GET_FONT_RESOURCE(fontXID)->ttf : NULL)
-#define DEFAULT_FONT_SIZE 10
 #define MIN_FONT_SIZE 6
 #define MAX_FONT_SIZE 72
 #define ASCII_RENDER_PROBE_TEXT "Aa0 "
@@ -110,7 +118,6 @@ static void finishTextDamage(Display *display,
  * call XSetFontPath. Missing directories are filtered out at scan time.
  */
 static const char *DEFAULT_FONT_SEARCH_PATHS[] = {
-    "fonts",
 #if defined(__APPLE__)
     "/System/Library/Fonts",
     "/System/Library/Fonts/Supplemental",
@@ -121,19 +128,24 @@ static const char *DEFAULT_FONT_SEARCH_PATHS[] = {
 #endif
 };
 
-// This are the custom search paths for fonts can be set via XSetFontPath. Has
-// to be initialized via XSetFontPath(display, NULL, 0);
-static Array *fontSearchPaths = NULL;
-static Array *fontCache = NULL;
+static pthread_mutex_t fontIndexLock = PTHREAD_MUTEX_INITIALIZER;
+static Array defaultPaths;
+static Array fontIndex;
+static Array fontAliasNames;
+static Array *fontSearchPaths;
+static Array *fontCache;
+static size_t fontOverrideCount;
+static size_t fontPreferredCount;
 
 /* coreFontMetricsForName needs to consult loadFixedBitmapFont() (defined
  * further down) to decide whether to advertise the bitmap-font metrics.
  */
 static Bool loadFixedBitmapFont(void);
+static const char *const *fallbackProbePaths(CompatFallbackFamily family,
+                                             size_t *count);
 static Bool fillXCharStruct(TTF_Font *font,
                             unsigned int character,
                             XCharStruct *charStruct);
-static Array *fontAliasNames = NULL;
 
 // Check if the given path points to an existing directory
 static Bool checkFontPath(const char *path)
@@ -147,80 +159,44 @@ static Bool checkFontPath(const char *path)
     return err == 0 && S_ISDIR(s.st_mode);
 }
 
-static char *getFontXLFDName(TTF_Font *font)
+static char *getFontXLFDName(const CompatFontFace *face)
 {
-    /* FOUNDRY - FAMILY_NAME - WEIGHT_NAME - SLANT - SETWIDTH_NAME - ADD_STYLE -
-     * PIXEL_SIZE - POINT_SIZE - RESOLUTION_X - RESOLUTION_Y - SPACING -
-     * AVERAGE_WIDTH - CHARSET_REGISTRY - CHARSET_ENCODING
-     */
-    if (!font)
-        return NULL;
-    int fontStyle = TTF_GetFontStyle(font);
-    static const char *const emptyValue = "";
-    const char *foundry = emptyValue;
-    const char *familyName = TTF_FontFaceFamilyName(font);
-    if (!familyName)
-        familyName = emptyValue;
-    const char *weightName = fontStyle & TTF_STYLE_BOLD ? "bold" : "medium";
-    char slant = (char) (fontStyle & TTF_STYLE_ITALIC ? 'i' : 'r');
-    const char *setWidth = "normal";
-    int pointSize = 0;
-    char spacing = (char) (TTF_FontFaceIsFixedWidth(font) ? 'm' : 'p');
-    short averageWidth = 0;
-    const char *charset = "iso10646";  // Unicode
-    int charsetEncoding = 1;
-    size_t nameLength = 14 + strlen(foundry) + strlen(familyName) +
-                        strlen(weightName) + 1 + strlen(setWidth) + 1 + 6 + 1 +
-                        1 + 1 + 5 + strlen(charset) + 1;
-
-    char *name = malloc(sizeof(char) * nameLength);
-    if (name) {
-        /* Tk rejects the empty ADD_STYLE field form ("...-normal--0-...") for
-         * these generated names, so keep the compact `...-normal-0-...` variant
-         * while preserving charset registry/encoding fields.
-         */
-        snprintf(name, nameLength, "-%s-%s-%s-%c-%s-0-%d-0-0-%c-%hd-%s-%d",
-                 foundry, familyName, weightName, slant, setWidth, pointSize,
-                 spacing, averageWidth, charset, charsetEncoding);
-        LOG("Font name = '%s'\n", name);
-    }
+    const char *weight = face->weight >= FC_WEIGHT_BOLD     ? "bold"
+                         : face->weight < FC_WEIGHT_REGULAR ? "light"
+                                                            : "medium";
+    char slant = face->slant == FC_SLANT_ITALIC    ? 'i'
+                 : face->slant == FC_SLANT_OBLIQUE ? 'o'
+                                                   : 'r';
+    const char *width = face->width < FC_WIDTH_NORMAL   ? "condensed"
+                        : face->width > FC_WIDTH_NORMAL ? "expanded"
+                                                        : "normal";
+    char spacing = face->spacing >= FC_MONO ? 'm' : 'p';
+    /* Keep the compact ADD_STYLE form accepted by Tk. */
+    size_t length = strlen(face->family) + 64;
+    char *name = malloc(length);
+    if (name)
+        snprintf(name, length, "--%s-%s-%c-%s-0-0-0-0-%c-0-iso10646-1",
+                 face->family, weight, slant, width, spacing);
     return name;
-}
-
-static Bool fontCacheEntryFileNameCmp(void *entry, void *name)
-{
-    size_t nameLen = strlen(name);
-    size_t pathLen = strlen(((FontCacheEntry *) entry)->filePath);
-    if (nameLen > pathLen)
-        return False;
-    return !strcmp(&((FontCacheEntry *) entry)->filePath[pathLen - nameLen],
-                   name);
 }
 
 static Bool isSupportedFontFileName(const char *name)
 {
-    if (!name)
-        return False;
-    size_t len = strlen(name);
+    const char *ext = strrchr(name, '.');
     static const char *const extensions[] = {".ttf", ".ttc", ".otf", ".dfont",
                                              ".bdf"};
-    for (size_t i = 0; i < ARRAY_LENGTH(extensions); i++) {
-        size_t extLen = strlen(extensions[i]);
-        if (len <= extLen)
-            continue;
-        if (!strcasecmp(&name[len - extLen], extensions[i]))
-            return True;
+    if (ext) {
+        for (size_t i = 0; i < ARRAY_LENGTH(extensions); i++) {
+            if (!strcasecmp(ext, extensions[i]))
+                return True;
+        }
     }
     return False;
 }
 
 static Bool fontHasPositiveAdvanceForChar(TTF_Font *font, Uint16 ch)
 {
-    int minX;
-    int maxX;
-    int minY;
-    int maxY;
-    int advance;
+    int minX, maxX, minY, maxY, advance;
     return TTF_GlyphIsProvided(font, ch) &&
            TTF_GlyphMetrics(font, ch, &minX, &maxX, &minY, &maxY, &advance) !=
                -1 &&
@@ -229,12 +205,11 @@ static Bool fontHasPositiveAdvanceForChar(TTF_Font *font, Uint16 ch)
 
 static Bool fontHasAsciiTextMetrics(TTF_Font *font)
 {
-    if (!fontHasPositiveAdvanceForChar(font, (Uint16) ' ') ||
-        !fontHasPositiveAdvanceForChar(font, (Uint16) '0') ||
-        !fontHasPositiveAdvanceForChar(font, (Uint16) 'A') ||
-        !fontHasPositiveAdvanceForChar(font, (Uint16) 'a')) {
+    if (!fontHasPositiveAdvanceForChar(font, ' ') ||
+        !fontHasPositiveAdvanceForChar(font, '0') ||
+        !fontHasPositiveAdvanceForChar(font, 'A') ||
+        !fontHasPositiveAdvanceForChar(font, 'a'))
         return False;
-    }
 
     SDL_Color black = {0, 0, 0, 255};
     SDL_Surface *surface =
@@ -246,178 +221,505 @@ static Bool fontHasAsciiTextMetrics(TTF_Font *font)
     return renderable;
 }
 
-static Bool updateFontCache()
+static int compareCodepointToRange(const void *key, const void *element)
 {
-    size_t i;
-    size_t fontCacheIndex = 0;
-    DIR *fontDirectory;
-    struct dirent *entry;
-    char pathBuffer[512];
-    for (i = 0; i < fontSearchPaths->length; i++) {
-        char *fontDirPath = fontSearchPaths->array[i];
-        fontDirectory = opendir(fontDirPath);
-        if (!fontDirectory) {
-            free(removeArray(fontSearchPaths, i, False));
-            i--;
-            continue;
-        }
-        while ((entry = readdir(fontDirectory))) {
-            // We add all missing fonts to the cache, swapping their position to
-            // the front. We can be sure, that the fonts with an index lower
-            // than fontCacheIndex are valid.
-            if (isSupportedFontFileName(entry->d_name)) {
-                ssize_t index =
-                    findInArrayNCmp(fontCache, entry->d_name, fontCacheIndex,
-                                    &fontCacheEntryFileNameCmp);
+    Uint32 codepoint = *(const Uint32 *) key;
+    const CompatFontRange *range = element;
+    return (codepoint > range->last) - (codepoint < range->first);
+}
 
-                if (index == -1) {
-                    snprintf(pathBuffer, 512, "%s/%s", fontDirPath,
-                             entry->d_name);
-                    TTF_Font *font =
-                        TTF_OpenFont(pathBuffer, DEFAULT_FONT_SIZE);
-                    if (!font)
-                        continue;
-                    FontCacheEntry *fontCacheEntry =
-                        malloc(sizeof(FontCacheEntry));
-                    if (!fontCacheEntry) {
-                        TTF_CloseFont(font);
-                        closedir(fontDirectory);
-                        return False;
-                    }
-                    fontCacheEntry->filePath = strdup(pathBuffer);
-                    fontCacheEntry->XLFName = getFontXLFDName(font);
-                    fontCacheEntry->fixedWidth = TTF_FontFaceIsFixedWidth(font);
-                    fontCacheEntry->asciiMetrics =
-                        fontHasAsciiTextMetrics(font);
-                    TTF_CloseFont(font);
-                    if (!fontCacheEntry->filePath || !fontCacheEntry->XLFName) {
-                        if (fontCacheEntry->filePath)
-                            free(fontCacheEntry->filePath);
-                        if (fontCacheEntry->XLFName)
-                            free(fontCacheEntry->XLFName);
-                        free(fontCacheEntry);
-                        closedir(fontDirectory);
-                        return False;
-                    }
-                    if (!insertArray(fontCache, fontCacheEntry)) {
-                        free(fontCacheEntry->filePath);
-                        free(fontCacheEntry->XLFName);
-                        free(fontCacheEntry);
-                        closedir(fontDirectory);
-                        return False;
-                    }
-                    index = fontCache->length - 1;
-                }
-                if ((size_t) index != fontCacheIndex)
-                    swapArray(fontCache, (size_t) index, fontCacheIndex);
-                fontCacheIndex++;
-            }
-        }
-        closedir(fontDirectory);
+Bool compatFontFaceHasChar(const CompatFontFace *face, Uint32 codepoint)
+{
+    return face->rangeCount &&
+           bsearch(&codepoint, face->ranges, face->rangeCount,
+                   sizeof(*face->ranges), compareCodepointToRange);
+}
+
+static FontCacheEntry *findEntryByFace(const char *path, int index)
+{
+    for (size_t i = 0; i < fontCache->length; i++) {
+        FontCacheEntry *entry = fontCache->array[i];
+        if (entry->face.index == index && !strcmp(entry->face.filePath, path))
+            return entry;
     }
-    while (fontCache->length > fontCacheIndex) {
-        // Remove all invalid cache entries
-        FontCacheEntry *cacheEntry =
-            removeArray(fontCache, fontCache->length - 1, True);
-        free(cacheEntry->filePath);
-        free(cacheEntry->XLFName);
-        free(cacheEntry);
+    return NULL;
+}
+
+#define PROBE_CACHE_LIMIT 4096
+
+static size_t findProbe(const FontCacheEntry *entry, Uint32 codepoint)
+{
+    size_t low = 0, high = entry->probeCount;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (entry->probes[mid] >> 1 < codepoint)
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    return low;
+}
+
+Bool compatFontRecallProbe(const CompatFontFace *face,
+                           Uint32 codepoint,
+                           Bool *provided)
+{
+    /* The visited face is the first member of its cache entry. */
+    const FontCacheEntry *entry = (const FontCacheEntry *) face;
+    size_t at = findProbe(entry, codepoint);
+    if (at == entry->probeCount || entry->probes[at] >> 1 != codepoint)
+        return False;
+    *provided = entry->probes[at] & 1;
+    return True;
+}
+
+void compatFontRememberProbe(const CompatFontFace *face,
+                             Uint32 codepoint,
+                             Bool provided)
+{
+    FontCacheEntry *entry = (FontCacheEntry *) face;
+
+    /* A request can name every codepoint, on every face. Past the limit, later
+     * queries probe again.
+     */
+    if (entry->probeCount >= PROBE_CACHE_LIMIT)
+        return;
+    if (entry->probeCount == entry->probeCapacity) {
+        size_t capacity = entry->probeCapacity ? entry->probeCapacity * 2 : 16;
+        Uint32 *probes = realloc(entry->probes, capacity * sizeof(*probes));
+        if (!probes)
+            return; /* A later query probes again. */
+        entry->probes = probes;
+        entry->probeCapacity = capacity;
+    }
+    size_t at = findProbe(entry, codepoint);
+    memmove(entry->probes + at + 1, entry->probes + at,
+            (entry->probeCount - at) * sizeof(*entry->probes));
+    entry->probes[at] = codepoint << 1 | (provided != False);
+    entry->probeCount++;
+}
+
+static void freeFontEntry(FontCacheEntry *entry)
+{
+    free((void *) entry->face.filePath);
+    free((void *) entry->face.family);
+    free((void *) entry->face.style);
+    free((void *) entry->face.ranges);
+    free((void *) entry->face.pixelSizes);
+    free(entry->probes);
+    free(entry->XLFName);
+    free(entry);
+}
+
+static void *copyArray(const void *items, size_t count, size_t size)
+{
+    void *copy = count ? malloc(count * size) : NULL;
+    if (copy)
+        memcpy(copy, items, count * size);
+    return copy;
+}
+
+static Bool collectFontFace(const CompatFontFace *face, void *data)
+{
+    CompatFontSource source = *(const CompatFontSource *) data;
+    FontCacheEntry *entry = calloc(1, sizeof(*entry));
+    if (!entry)
+        return False;
+    entry->face = *face;
+    entry->face.source = source;
+    memset(entry->face.probeRank, UCHAR_MAX, sizeof(entry->face.probeRank));
+    entry->face.filePath = strdup(face->filePath);
+    entry->face.family = strdup(face->family);
+    entry->face.style = strdup(face->style);
+    entry->face.ranges =
+        copyArray(face->ranges, face->rangeCount, sizeof(*face->ranges));
+    entry->face.pixelSizes =
+        copyArray(face->pixelSizes, face->sizeCount, sizeof(*face->pixelSizes));
+    entry->XLFName = getFontXLFDName(face);
+    if (!entry->face.filePath || !entry->face.family || !entry->face.style ||
+        (face->rangeCount && !entry->face.ranges) ||
+        (face->sizeCount && !entry->face.pixelSizes) || !entry->XLFName ||
+        !insertArray(fontCache, entry)) {
+        freeFontEntry(entry);
+        return False;
     }
     return True;
 }
 
-
-Bool initFontStorage()
+/* The attributes SDL_ttf can report for an open face. */
+static CompatFontFace faceFromTtf(TTF_Font *font)
 {
-    size_t fontCount = 0;
-    DIR *fontDirectory;
-    struct dirent *entry;
-    fontSearchPaths = malloc(sizeof(Array));
+    const char *family = TTF_FontFaceFamilyName(font);
+    int style = TTF_GetFontStyle(font);
+    return (CompatFontFace) {
+        .family = family ? family : "",
+        .weight = style & TTF_STYLE_BOLD ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR,
+        .slant = style & TTF_STYLE_ITALIC ? FC_SLANT_ITALIC : FC_SLANT_ROMAN,
+        .width = FC_WIDTH_NORMAL,
+        .spacing = TTF_FontFaceIsFixedWidth(font) ? FC_MONO : FC_PROPORTIONAL,
+    };
+}
 
-    if (!fontSearchPaths)
-        return False;
-    if (!initArray(fontSearchPaths, ARRAY_LENGTH(DEFAULT_FONT_SEARCH_PATHS)))
-        return False;
+/* Retain font discovery on builds without usable FreeType headers/library. */
+static Bool collectSdlFont(const char *path, CompatFontSource source)
+{
+    TTF_Font *font = TTF_OpenFont(path, DEFAULT_FONT_SIZE);
+    if (!font)
+        return True;
+    int style = TTF_GetFontStyle(font);
+    const char *styleName = "Regular";
+    if (style & TTF_STYLE_BOLD)
+        styleName = style & TTF_STYLE_ITALIC ? "Bold Italic" : "Bold";
+    else if (style & TTF_STYLE_ITALIC)
+        styleName = "Italic";
+    CompatFontRange ranges[COMPAT_FONT_SAMPLE_LIMIT - COMPAT_FONT_SAMPLE_FIRST];
+    size_t rangeCount = 0;
+    for (Uint32 cp = COMPAT_FONT_SAMPLE_FIRST; cp < COMPAT_FONT_SAMPLE_LIMIT;
+         cp++) {
+        if (!xc_TTF_GlyphIsProvidedUcs4(font, cp))
+            continue;
+        if (rangeCount && cp == ranges[rangeCount - 1].last + 1)
+            ranges[rangeCount - 1].last = cp;
+        else
+            ranges[rangeCount++] = (CompatFontRange) {cp, cp};
+    }
+    CompatFontFace face = faceFromTtf(font);
+    face.filePath = path;
+    face.style = styleName;
+    face.scalable = True;
+    face.ranges = ranges;
+    face.rangeCount = rangeCount;
+    face.sampledCoverage = True;
+    Bool success = collectFontFace(&face, &source);
+    TTF_CloseFont(font);
+    return success;
+}
 
+static char *joinFontPath(const char *dir, size_t length, const char *suffix)
+{
+    size_t suffixLength = strlen(suffix);
+    char *path = malloc(length + suffixLength + 1);
+    if (path) {
+        memcpy(path, dir, length);
+        memcpy(path + length, suffix, suffixLength + 1);
+    }
+    return path;
+}
+
+static Bool stringArrayContains(const Array *array, const char *string)
+{
+    if (!array || !string)
+        return False;
+    for (size_t i = 0; i < array->length; i++) {
+        const char *entry = array->array[i];
+        if (entry && !strcmp(entry, string))
+            return True;
+    }
+    return False;
+}
+
+static Bool addFontPath(Array *paths,
+                        const char *dir,
+                        size_t length,
+                        const char *suffix)
+{
+    while (length > 1 && dir[length - 1] == '/')
+        length--;
+    if (!length)
+        return True;
+    if (length == 1 && *dir == '/' && *suffix == '/')
+        suffix++;
+    char *path = joinFontPath(dir, length, suffix);
+    if (!path)
+        return False;
+    if (!checkFontPath(path)) {
+        free(path);
+        return True;
+    }
+    if (stringArrayContains(paths, path)) {
+        free(path);
+        return True;
+    }
+    if (insertArray(paths, path))
+        return True;
+    free(path);
+    return False;
+}
+
+static Bool addFontPathList(Array *paths,
+                            const char *list,
+                            const char *suffix,
+                            Bool absolute)
+{
+    for (const char *part = list; part && *part;) {
+        const char *end = strchr(part, ':');
+        size_t length = end ? (size_t) (end - part) : strlen(part);
+        if ((!absolute || *part == '/') &&
+            !addFontPath(paths, part, length, suffix))
+            return False;
+        part = end ? end + 1 : NULL;
+    }
+    return True;
+}
+
+static Bool setDefaultFontPaths(Array *paths,
+                                size_t *overrideCount,
+                                size_t *preferredCount)
+{
+    if (!addFontPathList(paths, getenv("LIBX11_COMPAT_FONT_PATH"), "", False))
+        return False;
+    *overrideCount = paths->length;
+    if (!addFontPath(paths, "fonts", sizeof("fonts") - 1, ""))
+        return False;
+    *preferredCount = paths->length;
+#ifndef __APPLE__
+    const char *home = getenv("HOME");
+    const char *xdgHome = getenv("XDG_DATA_HOME");
+    if (xdgHome && *xdgHome == '/') {
+        if (!addFontPath(paths, xdgHome, strlen(xdgHome), "/fonts"))
+            return False;
+    }
+    if (home && *home &&
+        (!addFontPath(paths, home, strlen(home), "/.local/share/fonts") ||
+         !addFontPath(paths, home, strlen(home), "/.fonts")))
+        return False;
+    const char *xdgDirs = getenv("XDG_DATA_DIRS");
+    if (!xdgDirs || !*xdgDirs)
+        xdgDirs = "/usr/local/share:/usr/share";
+    if (!addFontPathList(paths, xdgDirs, "/fonts", True))
+        return False;
+#endif
     for (size_t i = 0; i < ARRAY_LENGTH(DEFAULT_FONT_SEARCH_PATHS); i++) {
         const char *path = DEFAULT_FONT_SEARCH_PATHS[i];
-        if (checkFontPath(path)) {
-            fontDirectory = opendir(path);
-            if (!fontDirectory)
-                continue;
-            path = strdup(path);
-            if (!path)
-                return False;
-            insertArray(fontSearchPaths, (char *) path);
-            // Count the font files in the directory
-            while ((entry = readdir(fontDirectory))) {
-                if (isSupportedFontFileName(entry->d_name))
-                    fontCount++;
-            }
-            closedir(fontDirectory);
-        }
+        if (!addFontPath(paths, path, strlen(path), ""))
+            return False;
     }
-
-    fontCache = malloc(sizeof(Array));
-    if (!fontCache)
-        return False;
-    if (!initArray(fontCache, fontCount))
-        return False;
-    fontAliasNames = malloc(sizeof(Array));
-    if (!fontAliasNames) {
-        freeArray(fontCache);
-        free(fontCache);
-        fontCache = NULL;
-        return False;
-    }
-    if (!initArray(fontAliasNames, 0)) {
-        free(fontAliasNames);
-        fontAliasNames = NULL;
-        freeArray(fontCache);
-        free(fontCache);
-        fontCache = NULL;
-        return False;
-    }
-    return updateFontCache();
+    return True;
 }
 
-void freeFontStorage()
+static void freeFontPaths(Array *paths)
 {
-    /* Drop cached text textures before any renderer or font goes away;
-     * destroyScreenWindow runs SDL_DestroyRenderer right after this call and
-     * any retained texture from the cache would dangle.
+    for (size_t i = 0; i < paths->length; i++)
+        free(paths->array[i]);
+    freeArray(paths);
+}
+
+static Bool ensureFontPaths(void)
+{
+    if (fontSearchPaths)
+        return True;
+    if (!setDefaultFontPaths(&defaultPaths, &fontOverrideCount,
+                             &fontPreferredCount)) {
+        freeFontPaths(&defaultPaths);
+        return False;
+    }
+    fontSearchPaths = &defaultPaths;
+    return True;
+}
+
+static int compareDirent(const struct dirent **a, const struct dirent **b)
+{
+    return strcmp((*a)->d_name, (*b)->d_name);
+}
+
+static Bool scanFontDirectory(const char *path,
+                              CompatFontSource source,
+                              CompatFontMetadata *metadata,
+                              Array *visited,
+                              unsigned int depth)
+{
+    /* Root path aliases are allowed; don't follow directory symlinks while
+     * descending. Deduplicate overlapping roots such as Apple's Supplemental
+     * directory and the default XDG/system directories.
      */
+    if (depth >= 64)
+        return True;
+    char *real = realpath(path, NULL);
+    if (!real)
+        return True;
+    if (stringArrayContains(visited, real)) {
+        free(real);
+        return True;
+    }
+    if (!insertArray(visited, real)) {
+        free(real);
+        return False;
+    }
+    struct dirent **entries;
+    int count = scandir(path, &entries, NULL, compareDirent);
+    if (count < 0)
+        return errno != ENOMEM;
+    Bool success = True;
+    for (int i = 0; i < count; i++) {
+        const char *name = entries[i]->d_name;
+        if (success && strcmp(name, ".") && strcmp(name, "..")) {
+            size_t pathLength = strlen(path);
+            size_t nameLength = strlen(name);
+            Bool separator = path[pathLength - 1] != '/';
+            char *child = malloc(pathLength + separator + nameLength + 1);
+            if (child) {
+                memcpy(child, path, pathLength);
+                if (separator)
+                    child[pathLength++] = '/';
+                memcpy(child + pathLength, name, nameLength + 1);
+            }
+            if (!child) {
+                success = False;
+            } else {
+                struct stat st;
+                if (lstat(child, &st) == 0) {
+                    if (S_ISDIR(st.st_mode)) {
+                        success = scanFontDirectory(child, source, metadata,
+                                                    visited, depth + 1);
+                    } else if (isSupportedFontFileName(name) &&
+                               (S_ISREG(st.st_mode) ||
+                                (S_ISLNK(st.st_mode) && stat(child, &st) == 0 &&
+                                 S_ISREG(st.st_mode)))) {
+                        success = metadata ? compatFontMetadataRead(
+                                                 metadata, child,
+                                                 collectFontFace, &source)
+                                           : collectSdlFont(child, source);
+                    }
+                }
+                free(child);
+            }
+        }
+        free(entries[i]);
+    }
+    free(entries);
+    return success;
+}
+
+static void clearFontIndex(void)
+{
+    if (!fontCache)
+        return;
+    for (size_t i = 0; i < fontCache->length; i++)
+        freeFontEntry(fontCache->array[i]);
+    freeArray(fontCache);
+    fontCache = NULL;
+}
+
+static void rankProbeFamilies(void)
+{
+    for (CompatFallbackFamily list = FALLBACK_MONOSPACE; list <= FALLBACK_SANS;
+         list++) {
+        size_t count;
+        const char *const *paths = fallbackProbePaths(list, &count);
+        /* Walk backwards so an earlier probe path overwrites a later one. */
+        while (count-- > 0) {
+            const char *family = NULL;
+            for (size_t i = 0; i < fontCache->length && !family; i++) {
+                FontCacheEntry *entry = fontCache->array[i];
+                if (!strcmp(entry->face.filePath, paths[count]))
+                    family = entry->face.family;
+            }
+            for (size_t i = 0; family && i < fontCache->length; i++) {
+                FontCacheEntry *entry = fontCache->array[i];
+                if (!strcasecmp(entry->face.family, family))
+                    entry->face.probeRank[list] = (unsigned char) count;
+            }
+        }
+    }
+}
+
+static Bool ensureFontIndex(void)
+{
+    if (fontCache)
+        return True;
+    if (!ensureFontPaths())
+        return False;
+    fontCache = &fontIndex;
+    CompatFontMetadata *metadata = compatFontMetadataOpen();
+    Bool sdl = !metadata && TTF_Init() == 0;
+    Array visited = {0};
+    Bool success = True;
+    for (size_t i = 0;
+         (metadata || sdl) && i < fontSearchPaths->length && success; i++) {
+        CompatFontSource source = i < fontOverrideCount ? COMPAT_FONT_OVERRIDE
+                                  : i < fontPreferredCount ? COMPAT_FONT_BUNDLED
+                                                           : COMPAT_FONT_HOST;
+        success = scanFontDirectory(fontSearchPaths->array[i], source, metadata,
+                                    &visited, 0);
+    }
+    freeFontPaths(&visited);
+    if (sdl)
+        TTF_Quit();
+    compatFontMetadataClose(metadata);
+    if (success)
+        rankProbeFamilies();
+    else
+        clearFontIndex();
+    return success;
+}
+
+static FontCacheEntry *findProbeEntry(const char *path);
+
+/* Visit the system fonts the font path leaves out. They back the aliases and a
+ * match the path cannot satisfy, as real fontconfig ignores XSetFontPath.
+ */
+static Bool visitProbeFaces(Bool (*visit)(const CompatFontFace *, void *),
+                            void *data)
+{
+    if (TTF_Init() != 0)
+        return True;
+    Bool success = True;
+    for (CompatFallbackFamily list = FALLBACK_MONOSPACE;
+         list <= FALLBACK_SANS && success; list++) {
+        size_t count;
+        const char *const *paths = fallbackProbePaths(list, &count);
+        for (size_t i = 0; i < count && success; i++) {
+            FontCacheEntry *entry = findProbeEntry(paths[i]);
+            if (entry && entry->probeOnly)
+                success = visit(&entry->face, data);
+        }
+    }
+    TTF_Quit();
+    return success;
+}
+
+Bool compatFontVisitIndex(Bool (*visit)(const CompatFontFace *, void *),
+                          Bool (*wantsProbes)(void *),
+                          Bool (*finish)(void *),
+                          void *data)
+{
+    pthread_mutex_lock(&fontIndexLock);
+    Bool success = ensureFontIndex();
+    for (size_t i = 0; success && i < fontCache->length; i++) {
+        FontCacheEntry *entry = fontCache->array[i];
+        if (!entry->probeOnly)
+            success = visit(&entry->face, data);
+    }
+    if (success && wantsProbes && wantsProbes(data))
+        success = visitProbeFaces(visit, data);
+    if (success && finish)
+        success = finish(data);
+    pthread_mutex_unlock(&fontIndexLock);
+    return success;
+}
+
+Bool initFontStorage(void)
+{
+    pthread_mutex_lock(&fontIndexLock);
+    Bool success = ensureFontPaths();
+    pthread_mutex_unlock(&fontIndexLock);
+    return success;
+}
+
+void freeFontStorage(void)
+{
+    /* Drop cached text textures before their renderers are destroyed. */
     freeTextCache();
     freeTextStamps();
+    pthread_mutex_lock(&fontIndexLock);
+    clearFontIndex();
     if (fontSearchPaths) {
-        // Clear the array and free the data
-        while (fontSearchPaths->length > 0)
-            free(removeArray(fontSearchPaths, 0, False));
-        freeArray(fontSearchPaths);
-        free(fontSearchPaths);
+        freeFontPaths(fontSearchPaths);
         fontSearchPaths = NULL;
     }
-    if (fontCache) {
-        // Clear the array and free the data
-        while (fontCache->length > 0) {
-            FontCacheEntry *entry = removeArray(fontCache, 0, False);
-            free(entry->filePath);
-            free(entry->XLFName);
-            free(entry);
-        }
-        freeArray(fontCache);
-        free(fontCache);
-        fontCache = NULL;
-    }
-    if (fontAliasNames) {
-        while (fontAliasNames->length > 0)
-            free(removeArray(fontAliasNames, 0, False));
-        freeArray(fontAliasNames);
-        free(fontAliasNames);
-        fontAliasNames = NULL;
-    }
+    freeFontPaths(&fontAliasNames);
+    pthread_mutex_unlock(&fontIndexLock);
 }
-
 static int requestedFontSize(const char *name);
 
 static Bool containsIgnoreCase(const char *text, const char *needle)
@@ -852,7 +1154,8 @@ static Bool wantsMonospaceFallback(const char *name)
            containsIgnoreCase(name, "-jis-fixed-") ||
            containsIgnoreCase(name, "courier") ||
            containsIgnoreCase(name, "typewriter") ||
-           containsIgnoreCase(name, "monospace") || spacing == 'm' ||
+           containsIgnoreCase(name, "monospace") ||
+           !strcasecmp(name ? name : "", "fixed") || spacing == 'm' ||
            spacing == 'c';
 }
 
@@ -862,19 +1165,10 @@ static Bool wantsSerifFallback(const char *name)
 {
     return containsIgnoreCase(name, "times") ||
            containsIgnoreCase(name, "adobe-times") ||
-           containsIgnoreCase(name, "schoolbook");
+           containsIgnoreCase(name, "schoolbook") ||
+           (containsIgnoreCase(name, "serif") &&
+            !containsIgnoreCase(name, "sans"));
 }
-
-/* The fallback face families, in the pitch/style order the probe chains prefer.
- * Single classification shared by the core alias resolver and both Xft openers
- * so a family maps to the same face everywhere.
- */
-typedef enum {
-    FALLBACK_MONOSPACE,
-    FALLBACK_SERIF,
-    FALLBACK_SANS_BOLD,
-    FALLBACK_SANS,
-} FallbackFamily;
 
 /* Longest chain fallbackChain can emit: a bold serif degrades through SERIF,
  * SANS_BOLD, SANS, then the MONOSPACE net. Callers size their chain buffer with
@@ -882,7 +1176,7 @@ typedef enum {
  */
 #define FALLBACK_CHAIN_MAX 4
 
-static FallbackFamily classifyFallbackFamily(const char *name)
+CompatFallbackFamily compatFontClassifyFallback(const char *name)
 {
     if (wantsMonospaceFallback(name))
         return FALLBACK_MONOSPACE;
@@ -893,7 +1187,7 @@ static FallbackFamily classifyFallbackFamily(const char *name)
     return FALLBACK_SANS;
 }
 
-static const char *const *fallbackProbePaths(FallbackFamily family,
+static const char *const *fallbackProbePaths(CompatFallbackFamily family,
                                              size_t *count)
 {
     switch (family) {
@@ -922,11 +1216,11 @@ static const char *const *fallbackProbePaths(FallbackFamily family,
  *
  * Returns the entry count, filling chain (needs room for FALLBACK_CHAIN_MAX).
  */
-static size_t fallbackChain(const char *name, FallbackFamily *chain)
+static size_t fallbackChain(const char *name, CompatFallbackFamily *chain)
 {
     Bool bold = containsIgnoreCase(name, "bold");
     size_t n = 0;
-    switch (classifyFallbackFamily(name)) {
+    switch (compatFontClassifyFallback(name)) {
     case FALLBACK_MONOSPACE:
         chain[n++] = FALLBACK_MONOSPACE;
         break;
@@ -1183,72 +1477,82 @@ static Bool loadFixedBitmapFont(void)
     return True;
 }
 
-static FontCacheEntry *adoptProbePath(const char *path)
+static Bool fontEntryHasAsciiMetrics(FontCacheEntry *entry)
 {
-    for (size_t i = 0; i < fontCache->length; i++) {
-        FontCacheEntry *entry = fontCache->array[i];
-        if (!strcmp(entry->filePath, path))
-            return entry;
+    if (!entry->checkedAsciiMetrics) {
+        entry->checkedAsciiMetrics = True;
+        const CompatFontFace *face = &entry->face;
+        if (face->rangeCount && (!compatFontFaceHasChar(face, ' ') ||
+                                 !compatFontFaceHasChar(face, '0') ||
+                                 !compatFontFaceHasChar(face, 'A') ||
+                                 !compatFontFaceHasChar(face, 'a')))
+            return False;
+        TTF_Font *font = xc_TTF_OpenFontIndex(face->filePath, DEFAULT_FONT_SIZE,
+                                              face->index);
+        if (font) {
+            entry->asciiMetrics = fontHasAsciiTextMetrics(font);
+            TTF_CloseFont(font);
+        }
     }
+    return entry->asciiMetrics;
+}
 
-    TTF_Font *font = TTF_OpenFont(path, DEFAULT_FONT_SIZE);
-    if (!font)
+static FontCacheEntry *findProbeEntry(const char *path)
+{
+    FontCacheEntry *indexed = findEntryByFace(path, 0);
+    if (indexed)
+        return indexed;
+    /* XSetFontPath can omit a system probe that still backs a core alias. */
+    size_t previous = fontCache->length;
+    if (!collectSdlFont(path, COMPAT_FONT_HOST) ||
+        fontCache->length == previous)
         return NULL;
-    FontCacheEntry *entry = malloc(sizeof(FontCacheEntry));
-    if (!entry) {
-        TTF_CloseFont(font);
-        return NULL;
-    }
-    entry->filePath = strdup(path);
-    entry->XLFName = getFontXLFDName(font);
-    entry->fixedWidth = TTF_FontFaceIsFixedWidth(font);
-    entry->asciiMetrics = fontHasAsciiTextMetrics(font);
-    TTF_CloseFont(font);
-    if (!entry->filePath || !entry->XLFName || !insertArray(fontCache, entry)) {
-        free(entry->filePath);
-        free(entry->XLFName);
-        free(entry);
-        return NULL;
-    }
+    FontCacheEntry *entry = fontCache->array[previous];
+    entry->probeOnly = True;
     return entry;
 }
 
-static FontCacheEntry *findProbeFont(const char *const *paths, size_t count)
+static Bool matchesFallbackFamily(const FontCacheEntry *entry,
+                                  CompatFallbackFamily family)
 {
-    for (size_t i = 0; i < count; i++) {
-        FontCacheEntry *entry = adoptProbePath(paths[i]);
-        if (entry && entry->asciiMetrics)
-            return entry;
-    }
-    for (size_t i = 0; i < fontCache->length; i++) {
-        FontCacheEntry *entry = fontCache->array[i];
-        if (!entry->fixedWidth && entry->asciiMetrics)
-            return entry;
-    }
-    for (size_t i = 0; i < fontCache->length; i++) {
-        FontCacheEntry *entry = fontCache->array[i];
-        if (entry->asciiMetrics)
-            return entry;
-    }
-    return NULL;
+    if (family == FALLBACK_MONOSPACE)
+        return entry->face.spacing >= FC_MONO;
+    if (entry->face.spacing >= FC_MONO)
+        return False;
+    Bool serif = wantsSerifFallback(entry->face.family);
+    if (family == FALLBACK_SERIF)
+        return serif;
+    return !serif && (family != FALLBACK_SANS_BOLD ||
+                      entry->face.weight >= FC_WEIGHT_BOLD);
 }
 
-static FontCacheEntry *findAliasedFixedWidthFont(void)
+static FontCacheEntry *findAliasFace(CompatFallbackFamily family)
 {
-    for (size_t i = 0; i < ARRAY_LENGTH(MONOSPACE_PROBE_PATHS); i++) {
-        FontCacheEntry *entry = adoptProbePath(MONOSPACE_PROBE_PATHS[i]);
-        if (entry && entry->asciiMetrics)
-            return entry;
-    }
     for (size_t i = 0; i < fontCache->length; i++) {
         FontCacheEntry *entry = fontCache->array[i];
-        if (entry->fixedWidth && entry->asciiMetrics)
+        if (entry->face.source == COMPAT_FONT_HOST)
+            break;
+        if (matchesFallbackFamily(entry, family) &&
+            fontEntryHasAsciiMetrics(entry))
             return entry;
     }
-    for (size_t i = 0; i < fontCache->length; i++) {
-        FontCacheEntry *entry = fontCache->array[i];
-        if (entry->asciiMetrics)
+    size_t count;
+    const char *const *paths = fallbackProbePaths(family, &count);
+    for (size_t i = 0; i < count; i++) {
+        FontCacheEntry *entry = findProbeEntry(paths[i]);
+        if (entry &&
+            (family != FALLBACK_MONOSPACE || entry->face.spacing >= FC_MONO) &&
+            fontEntryHasAsciiMetrics(entry))
             return entry;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t i = 0; i < fontCache->length; i++) {
+            FontCacheEntry *entry = fontCache->array[i];
+            if ((pass || (entry->face.spacing >= FC_MONO) ==
+                             (family == FALLBACK_MONOSPACE)) &&
+                fontEntryHasAsciiMetrics(entry))
+                return entry;
+        }
     }
     return NULL;
 }
@@ -1256,7 +1560,7 @@ static FontCacheEntry *findAliasedFixedWidthFont(void)
 static FontCacheEntry *findAliasedFontForName(const char *name)
 {
     if (usesFixedFallbackFont(name))
-        return findAliasedFixedWidthFont();
+        return findAliasFace(FALLBACK_MONOSPACE);
 
     /* Core bitmap aliases (7x13, 8x13, 9x15, 12x24, ...) carry fixed-pitch
      * metrics from the table in coreFontMetricsForNameRaw, which reports a
@@ -1268,11 +1572,11 @@ static FontCacheEntry *findAliasedFontForName(const char *name)
     if (coreFontMetricsForNameRaw(name, &coreAscent, &coreDescent,
                                   &coreWidth) &&
         coreWidth > 0)
-        return findAliasedFixedWidthFont();
+        return findAliasFace(FALLBACK_MONOSPACE);
 
     /* Classify the family once, then map it to a face. Monospace is opt-in: a
      * known fixed-pitch family or an XLFD SPACING code of "m" (monospaced) or
-     * "c" (character cell), which classifyFallbackFamily tests first so
+     * "c" (character cell), which compatFontClassifyFallback tests first so
      * lucidatypewriter stays fixed rather than taking a "lucida" sans branch,
      * and which resolves to the core fixed bitmap. Every other family maps to
      * its TTF probe list: a generic or wildcarded
@@ -1283,12 +1587,7 @@ static FontCacheEntry *findAliasedFontForName(const char *name)
      * fixed-pitch while bold labels came out proportional, splitting one menu
      * across two fonts.
      */
-    FallbackFamily family = classifyFallbackFamily(name);
-    if (family == FALLBACK_MONOSPACE)
-        return findAliasedFixedWidthFont();
-    size_t count;
-    const char *const *paths = fallbackProbePaths(family, &count);
-    return findProbeFont(paths, count);
+    return findAliasFace(compatFontClassifyFallback(name));
 }
 
 static Bool fontCanRenderText(TTF_Font *font)
@@ -1318,47 +1617,47 @@ static TTF_Font *recordOpenedPath(TTF_Font *font,
     return NULL;
 }
 
-static TTF_Font *openRenderableProbeFont(const char *const *paths,
-                                         size_t count,
-                                         int size,
-                                         const char *skipPath,
-                                         char **openedPath)
+static Bool fallbackFontProvides(TTF_Font *font, Uint32 codepoint)
 {
-    for (size_t i = 0; i < count; i++) {
-        if (skipPath && !strcmp(paths[i], skipPath))
-            continue;
-        TTF_Font *font = TTF_OpenFont(paths[i], size);
-        if (!font)
-            continue;
-        if (fontCanRenderText(font))
-            return recordOpenedPath(font, paths[i], openedPath);
-        TTF_CloseFont(font);
-    }
-    return NULL;
+    return codepoint == UINT32_MAX
+               ? fontCanRenderText(font)
+               : xc_TTF_GlyphIsProvidedUcs4(font, codepoint);
 }
 
-static Bool fontProvidesCodepoint(TTF_Font *font, Uint32 codepoint)
+static TTF_Font *openIndexedFallback(int size,
+                                     const char *skipPath,
+                                     Uint32 codepoint,
+                                     char **openedPath,
+                                     int *openedIndex,
+                                     Bool preferredOnly,
+                                     CompatFallbackFamily family)
 {
-    if (!font)
-        return False;
-    return xc_TTF_GlyphIsProvidedUcs4(font, codepoint) ? True : False;
-}
-
-static TTF_Font *openRenderableProbeFontForChar(const char *const *paths,
-                                                size_t count,
-                                                int size,
-                                                const char *skipPath,
-                                                Uint32 codepoint,
-                                                char **openedPath)
-{
-    for (size_t i = 0; i < count; i++) {
-        if (skipPath && !strcmp(paths[i], skipPath))
+    if (!ensureFontIndex())
+        return NULL;
+    for (size_t i = 0; i < fontCache->length; i++) {
+        FontCacheEntry *entry = fontCache->array[i];
+        const CompatFontFace *face = &entry->face;
+        if (preferredOnly && entry->face.source == COMPAT_FONT_HOST)
+            break;
+        if ((skipPath && !strcmp(face->filePath, skipPath)) ||
+            (preferredOnly && codepoint == UINT32_MAX &&
+             !matchesFallbackFamily(entry, family)) ||
+            (codepoint == UINT32_MAX && !fontEntryHasAsciiMetrics(entry)) ||
+            (codepoint != UINT32_MAX && face->rangeCount &&
+             (!face->sampledCoverage ||
+              (codepoint >= COMPAT_FONT_SAMPLE_FIRST &&
+               codepoint < COMPAT_FONT_SAMPLE_LIMIT)) &&
+             !compatFontFaceHasChar(face, codepoint)))
             continue;
-        TTF_Font *font = TTF_OpenFont(paths[i], size);
+        TTF_Font *font =
+            xc_TTF_OpenFontIndex(face->filePath, size, face->index);
         if (!font)
             continue;
-        if (fontCanRenderText(font) && fontProvidesCodepoint(font, codepoint))
-            return recordOpenedPath(font, paths[i], openedPath);
+        if (fallbackFontProvides(font, codepoint)) {
+            if (openedIndex)
+                *openedIndex = face->index;
+            return recordOpenedPath(font, face->filePath, openedPath);
+        }
         TTF_CloseFont(font);
     }
     return NULL;
@@ -1367,118 +1666,86 @@ static TTF_Font *openRenderableProbeFontForChar(const char *const *paths,
 static TTF_Font *openRenderableFallbackFont(const char *name,
                                             int size,
                                             const char *skipPath,
-                                            char **openedPath)
+                                            Uint32 codepoint,
+                                            char **openedPath,
+                                            int *openedIndex)
 {
-    /* Walk the classified probe chain (see fallbackChain): the preferred face
-     * first, degrading to sans and then the monospace net. Keeps core and Xft
-     * text on the same face for a request and probes the monospace paths once.
-     */
-    TTF_Font *font = NULL;
-    FallbackFamily chain[FALLBACK_CHAIN_MAX];
+    CompatFallbackFamily chain[FALLBACK_CHAIN_MAX];
     size_t stages = fallbackChain(name, chain);
-    for (size_t s = 0; s < stages; s++) {
+    pthread_mutex_lock(&fontIndexLock);
+    TTF_Font *font = openIndexedFallback(size, skipPath, codepoint, openedPath,
+                                         openedIndex, True, chain[0]);
+    pthread_mutex_unlock(&fontIndexLock);
+    if (font)
+        return font;
+    for (size_t stage = 0; stage < stages; stage++) {
         size_t count;
-        const char *const *paths = fallbackProbePaths(chain[s], &count);
-        font =
-            openRenderableProbeFont(paths, count, size, skipPath, openedPath);
-        if (font)
-            return font;
+        const char *const *paths = fallbackProbePaths(chain[stage], &count);
+        for (size_t i = 0; i < count; i++) {
+            if (skipPath && !strcmp(paths[i], skipPath))
+                continue;
+            font = TTF_OpenFont(paths[i], size);
+            if (!font)
+                continue;
+            if (fallbackFontProvides(font, codepoint)) {
+                if (openedIndex)
+                    *openedIndex = 0;
+                return recordOpenedPath(font, paths[i], openedPath);
+            }
+            TTF_CloseFont(font);
+        }
     }
-    if (!fontCache)
-        return NULL;
-    for (size_t i = 0; i < fontCache->length; i++) {
-        FontCacheEntry *entry = fontCache->array[i];
-        if (skipPath && !strcmp(entry->filePath, skipPath))
-            continue;
-        if (!entry->asciiMetrics)
-            continue;
-        font = TTF_OpenFont(entry->filePath, size);
-        if (!font)
-            continue;
-        if (fontCanRenderText(font))
-            return recordOpenedPath(font, entry->filePath, openedPath);
-        TTF_CloseFont(font);
-    }
-    return NULL;
+    pthread_mutex_lock(&fontIndexLock);
+    font = openIndexedFallback(size, skipPath, codepoint, openedPath,
+                               openedIndex, False, chain[0]);
+    pthread_mutex_unlock(&fontIndexLock);
+    return font;
 }
 
-static TTF_Font *openRenderableFallbackFontForChar(const char *name,
-                                                   int size,
-                                                   const char *skipPath,
-                                                   Uint32 codepoint,
-                                                   char **openedPath)
+TTF_Font *compatFontOpenFallbackFace(const char *familyHint,
+                                     int size,
+                                     const Uint32 *codepoint,
+                                     char **path,
+                                     int *index)
 {
-    /* Same classified probe chain as openRenderableFallbackFont, but each probe
-     * also requires the glyph for codepoint so a fallback face that lacks it is
-     * skipped rather than silently rendering tofu.
-     */
-    TTF_Font *font = NULL;
-    FallbackFamily chain[FALLBACK_CHAIN_MAX];
-    size_t stages = fallbackChain(name, chain);
-    for (size_t s = 0; s < stages; s++) {
-        size_t count;
-        const char *const *paths = fallbackProbePaths(chain[s], &count);
-        font = openRenderableProbeFontForChar(paths, count, size, skipPath,
-                                              codepoint, openedPath);
-        if (font)
-            return font;
-    }
-    if (!fontCache)
-        return NULL;
-    for (size_t i = 0; i < fontCache->length; i++) {
-        FontCacheEntry *entry = fontCache->array[i];
-        if (skipPath && !strcmp(entry->filePath, skipPath))
-            continue;
-        if (!entry->asciiMetrics)
-            continue;
-        font = TTF_OpenFont(entry->filePath, size);
-        if (!font)
-            continue;
-        if (fontCanRenderText(font) && fontProvidesCodepoint(font, codepoint))
-            return recordOpenedPath(font, entry->filePath, openedPath);
-        TTF_CloseFont(font);
-    }
-    return NULL;
+    if (path)
+        *path = NULL;
+    if (index)
+        *index = 0;
+    return openRenderableFallbackFont(
+        familyHint ? familyHint : "sans", clampFontSize(size), NULL,
+        codepoint ? *codepoint : UINT32_MAX, path, index);
 }
 
-/* Public entry point that mirrors the per-family probe chain used by
- * XLoadQueryFont fallbacks (sans / sans-bold / serif / monospace). The Xft shim
- * routes through this so anti-aliased text rendered by client code lands on the
- * same TTF file the core font path would have picked.
+/* XLFD names keep only coarse weight and width classes, so several faces can
+ * share one.
+ *
+ * Return the face nearest to what the name says: Bold rather than Black,
+ * Regular rather than SemiBold.
  */
-TTF_Font *compatFontOpenFamilyFallbackPath(const char *familyHint,
-                                           int size,
-                                           char **path)
+static FontCacheEntry *nearestNamedEntry(FontCacheEntry *match)
 {
-    const char *name = familyHint ? familyHint : "sans";
-    if (path)
-        *path = NULL;
-    return openRenderableFallbackFont(name, clampFontSize(size), NULL, path);
-}
-
-TTF_Font *compatFontOpenFamilyFallback(const char *familyHint, int size)
-{
-    return compatFontOpenFamilyFallbackPath(familyHint, size, NULL);
-}
-
-TTF_Font *compatFontOpenFamilyFallbackForCharPath(const char *familyHint,
-                                                  int size,
-                                                  Uint32 codepoint,
-                                                  char **path)
-{
-    const char *name = familyHint ? familyHint : "sans";
-    if (path)
-        *path = NULL;
-    return openRenderableFallbackFontForChar(name, clampFontSize(size), NULL,
-                                             codepoint, path);
-}
-
-TTF_Font *compatFontOpenFamilyFallbackForChar(const char *familyHint,
-                                              int size,
-                                              Uint32 codepoint)
-{
-    return compatFontOpenFamilyFallbackForCharPath(familyHint, size, codepoint,
-                                                   NULL);
+    FontCacheEntry *nearest = match;
+    int nearestScore = INT_MAX;
+    for (size_t i = 0; i < fontCache->length; i++) {
+        FontCacheEntry *entry = fontCache->array[i];
+        if (entry->probeOnly || strcasecmp(entry->XLFName, match->XLFName))
+            continue;
+        const CompatFontFace *face = &entry->face;
+        int weight = face->weight >= FC_WEIGHT_BOLD     ? FC_WEIGHT_BOLD
+                     : face->weight < FC_WEIGHT_REGULAR ? FC_WEIGHT_LIGHT
+                                                        : FC_WEIGHT_REGULAR;
+        int width = face->width < FC_WIDTH_NORMAL   ? FC_WIDTH_CONDENSED
+                    : face->width > FC_WIDTH_NORMAL ? FC_WIDTH_EXPANDED
+                                                    : FC_WIDTH_NORMAL;
+        int score = 1000 * (int) face->source + abs(face->weight - weight) +
+                    abs(face->width - width);
+        if (score < nearestScore) {
+            nearest = entry;
+            nearestScore = score;
+        }
+    }
+    return nearest;
 }
 
 static FontCacheEntry *findFontCacheEntryByName(const char *name)
@@ -1489,15 +1756,45 @@ static FontCacheEntry *findFontCacheEntryByName(const char *name)
      * without this guard the strcmp below dereferences NULL. Treat it as a miss
      * so XLoadQueryFont returns NULL and the caller tries the next candidate.
      */
-    if (!name)
+    if (!name || !ensureFontIndex())
         return NULL;
+    FontCacheEntry *family = NULL;
+    int familyScore = INT_MAX;
     for (size_t i = 0; i < fontCache->length; i++) {
         FontCacheEntry *entry = fontCache->array[i];
-        if (entry->XLFName && !strcmp(entry->XLFName, name))
-            return entry;
+        if (!strcasecmp(entry->XLFName, name))
+            return nearestNamedEntry(entry);
+
+        /* A fallback outside the font path answers only to its listed name,
+         * which XA_FONT reports, not to searches.
+         */
+        if (!entry->probeOnly && !strcasecmp(entry->face.family, name)) {
+            int score = 1000 * (int) entry->face.source +
+                        abs(entry->face.weight - FC_WEIGHT_REGULAR) +
+                        abs(entry->face.slant - FC_SLANT_ROMAN) +
+                        abs(entry->face.width - FC_WIDTH_NORMAL);
+            if (score < familyScore) {
+                family = entry;
+                familyScore = score;
+            }
+        }
     }
+    if (family)
+        return family;
     if (strchr(name, '*') || strchr(name, '?')) {
         Bool aliasRequest = isFontAlias(name);
+        for (size_t i = 0; i < fontCache->length; i++) {
+            FontCacheEntry *entry = fontCache->array[i];
+            if (entry->face.source == COMPAT_FONT_HOST)
+                break;
+            if (!entry->probeOnly && matchWildcard(name, entry->XLFName) &&
+                (!aliasRequest || fontEntryHasAsciiMetrics(entry))) {
+                FontCacheEntry *nearest = nearestNamedEntry(entry);
+                return !aliasRequest || fontEntryHasAsciiMetrics(nearest)
+                           ? nearest
+                           : entry;
+            }
+        }
         if (aliasRequest) {
             FontCacheEntry *fallback = findAliasedFontForName(name);
             if (fallback)
@@ -1505,10 +1802,13 @@ static FontCacheEntry *findFontCacheEntryByName(const char *name)
         }
         for (size_t i = 0; i < fontCache->length; i++) {
             FontCacheEntry *entry = fontCache->array[i];
-            if (aliasRequest && !entry->asciiMetrics)
-                continue;
-            if (matchWildcard(name, entry->XLFName))
-                return entry;
+            if (!entry->probeOnly && matchWildcard(name, entry->XLFName) &&
+                (!aliasRequest || fontEntryHasAsciiMetrics(entry))) {
+                FontCacheEntry *nearest = nearestNamedEntry(entry);
+                return !aliasRequest || fontEntryHasAsciiMetrics(nearest)
+                           ? nearest
+                           : entry;
+            }
         }
     }
     if (isFontAlias(name)) {
@@ -1517,6 +1817,23 @@ static FontCacheEntry *findFontCacheEntryByName(const char *name)
             return aliased;
     }
     return NULL;
+}
+
+/* The listed name of an indexed face, which reloads that face. The attributes
+ * SDL_ttf reports cannot express its weight, slant or width.
+ */
+static char *copyIndexedFontName(const char *path, int index)
+{
+    if (!path)
+        return NULL;
+    char *name = NULL;
+    pthread_mutex_lock(&fontIndexLock);
+    FontCacheEntry *entry =
+        ensureFontIndex() ? findEntryByFace(path, index) : NULL;
+    if (entry)
+        name = strdup(entry->XLFName);
+    pthread_mutex_unlock(&fontIndexLock);
+    return name;
 }
 
 /* Open (or reopen) the TTF face for a CompatFont at the current HiDPI scale.
@@ -1529,10 +1846,13 @@ static FontCacheEntry *findFontCacheEntryByName(const char *name)
 static Bool compatFontOpenFace(CompatFont *resource, const char *name)
 {
     if (!resource->filePath) {
+        pthread_mutex_lock(&fontIndexLock);
         FontCacheEntry *fontEntry = findFontCacheEntryByName(name);
-        if (!fontEntry)
-            return False;
-        resource->filePath = strdup(fontEntry->filePath);
+        if (fontEntry) {
+            resource->filePath = strdup(fontEntry->face.filePath);
+            resource->faceIndex = fontEntry->face.index;
+        }
+        pthread_mutex_unlock(&fontIndexLock);
         if (!resource->filePath)
             return False;
     }
@@ -1540,10 +1860,10 @@ static Bool compatFontOpenFace(CompatFont *resource, const char *name)
     int fontSize = hiDpiScaledPixelSize(baseSize);
     const char *openPath = resource->openedFilePath ? resource->openedFilePath
                                                     : resource->filePath;
-    TTF_Font *ttf = TTF_OpenFont(openPath, fontSize);
-    if (!ttf)
-        return False;
-    if (!fontCanRenderText(ttf)) {
+    int index = resource->openedFilePath ? resource->openedFaceIndex
+                                         : resource->faceIndex;
+    TTF_Font *ttf = xc_TTF_OpenFontIndex(openPath, fontSize, index);
+    if (!ttf || !fontCanRenderText(ttf)) {
         /* Search for a renderable substitute whenever the opened face cannot
          * render, including on a reopen at a new scale: a face that rendered at
          * the load size can become unrenderable at another size (a bitmap-only
@@ -1552,24 +1872,36 @@ static Bool compatFontOpenFace(CompatFont *resource, const char *name)
          * skips the failing face and not merely the original request.
          */
         char *fallbackPath = NULL;
+        int fallbackIndex;
         TTF_Font *fallback =
-            openRenderableFallbackFont(name, fontSize, openPath, &fallbackPath);
+            openRenderableFallbackFont(name, fontSize, openPath, UINT32_MAX,
+                                       &fallbackPath, &fallbackIndex);
         if (fallback) {
-            TTF_CloseFont(ttf);
+            if (ttf)
+                TTF_CloseFont(ttf);
             ttf = fallback;
             free(resource->openedFilePath);
             resource->openedFilePath = fallbackPath;
+            resource->openedFaceIndex = fallbackIndex;
+            free(resource->openedName);
+            resource->openedName = NULL;
         } else {
             free(fallbackPath);
         }
     }
+    if (!ttf)
+        return False;
     if (!resource->openedFilePath) {
         resource->openedFilePath = strdup(resource->filePath);
+        resource->openedFaceIndex = resource->faceIndex;
         if (!resource->openedFilePath) {
             TTF_CloseFont(ttf);
             return False;
         }
     }
+    if (!resource->openedName)
+        resource->openedName = copyIndexedFontName(resource->openedFilePath,
+                                                   resource->openedFaceIndex);
     if (resource->ttf)
         TTF_CloseFont(resource->ttf);
     resource->ttf = ttf;
@@ -1698,6 +2030,7 @@ Font XLoadFont(Display *display, _Xconst char *name)
         free(resource->name);
         free(resource->filePath);
         free(resource->openedFilePath);
+        free(resource->openedName);
         free(resource);
         FREE_XID(font);
         LOG("Failed to load font %s!\n", name ? name : "(null)");
@@ -1727,6 +2060,14 @@ Bool compatFontIsClientUsable(Font fontXid)
            !resource->closePending;
 }
 
+Bool compatFontDrawsBytes(Font fontXid)
+{
+    if (fontXid == None || !IS_TYPE(fontXid, FONT))
+        return False;
+    CompatFont *resource = GET_FONT_RESOURCE(fontXid);
+    return resource && !resource->ttf && resource->useFixedBitmap;
+}
+
 Bool compatFontRetainForGC(Font fontXid)
 {
     if (fontXid == None || !IS_TYPE(fontXid, FONT))
@@ -1753,6 +2094,7 @@ static void freeFontResource(Font fontXid, CompatFont *resource)
     free(resource->name);
     free(resource->filePath);
     free(resource->openedFilePath);
+    free(resource->openedName);
     free(resource);
     SET_XID_VALUE(fontXid, NULL);
     SET_XID_TYPE(fontXid, CLOSED_FONT);
@@ -1794,31 +2136,19 @@ int XFreeFontPath(char **list)
     return 1;
 }
 
-static Bool stringArrayContains(const Array *array, const char *string)
-{
-    if (!array || !string)
-        return False;
-    for (size_t i = 0; i < array->length; i++) {
-        const char *entry = array->array[i];
-        if (entry && !strcmp(entry, string))
-            return True;
-    }
-    return False;
-}
-
 static char *internAliasFontName(const char *name)
 {
-    if (!name || !fontAliasNames)
+    if (!name)
         return NULL;
-    for (size_t i = 0; i < fontAliasNames->length; i++) {
-        char *cached = fontAliasNames->array[i];
+    for (size_t i = 0; i < fontAliasNames.length; i++) {
+        char *cached = fontAliasNames.array[i];
         if (cached && !strcmp(cached, name))
             return cached;
     }
     char *copy = strdup(name);
     if (!copy)
         return NULL;
-    if (!insertArray(fontAliasNames, copy)) {
+    if (!insertArray(&fontAliasNames, copy)) {
         free(copy);
         return NULL;
     }
@@ -1892,54 +2222,71 @@ static Bool aliasPatternNeedsSyntheticName(const char *pattern)
 char **XGetFontPath(Display *display, int *npaths_return)
 {
     SET_X_SERVER_REQUEST(display, X_GetFontPath);
-    *npaths_return = fontSearchPaths->length;
-    char **list = malloc(sizeof(char *) * fontSearchPaths->length);
-    if (!list) {
-        handleOutOfMemory(0, display, 0, 0);
-        return NULL;
+    *npaths_return = 0;
+    pthread_mutex_lock(&fontIndexLock);
+    char **list = NULL;
+    if (ensureFontPaths()) {
+        size_t count = fontSearchPaths->length;
+        size_t bytes = (count + 1) * sizeof(char *);
+        for (size_t i = 0; i < count; i++)
+            bytes += strlen(fontSearchPaths->array[i]) + 1;
+        list = malloc(bytes);
+        if (list) {
+            char *path = (char *) (list + count + 1);
+            for (size_t i = 0; i < count; i++) {
+                size_t size = strlen(fontSearchPaths->array[i]) + 1;
+                list[i] = memcpy(path, fontSearchPaths->array[i], size);
+                path += size;
+            }
+            list[count] = NULL;
+            *npaths_return = (int) count;
+        }
     }
-    memcpy(list, fontSearchPaths->array,
-           sizeof(char *) * fontSearchPaths->length);
+    pthread_mutex_unlock(&fontIndexLock);
+    if (!list)
+        handleOutOfMemory(0, display, 0, 0);
     return list;
 }
 
 int XSetFontPath(Display *display, char **directories, int ndirs)
 {
     SET_X_SERVER_REQUEST(display, X_SetFontPath);
-    char *path;
-    size_t i;
-    while (fontSearchPaths->length > 0) {
-        // Clear the array and free the data
-        free(removeArray(fontSearchPaths, 0, False));
-    }
-    if (!directories || ndirs == 0) {
-        // Reset the search path to the default for the compiled platform
-        ndirs = ARRAY_LENGTH(DEFAULT_FONT_SEARCH_PATHS);
-        directories = (char **) DEFAULT_FONT_SEARCH_PATHS;
-    }
-    for (i = 0; i < (size_t) ndirs; i++) {
-        if (checkFontPath(directories[i])) {
-            path = strdup(directories[i]);
-            if (!path) {
-                handleOutOfMemory(0, display, 0, 0);
-            } else {
-                insertArray(fontSearchPaths, path);
-            }
+    if (ndirs < 0)
+        return 0;
+    Array next = {0};
+    size_t overrides = 0;
+    size_t preferred = 0;
+    Bool success = True;
+    if (!directories || !ndirs) {
+        success = setDefaultFontPaths(&next, &overrides, &preferred);
+    } else {
+        for (int i = 0; i < ndirs && success; i++) {
+            if (directories[i])
+                success = addFontPath(&next, directories[i],
+                                      strlen(directories[i]), "");
         }
     }
-    return updateFontCache() ? 1 : 0;
+    if (!success) {
+        freeFontPaths(&next);
+        handleOutOfMemory(0, display, 0, 0);
+        return 0;
+    }
+    pthread_mutex_lock(&fontIndexLock);
+    clearFontIndex();
+    freeFontPaths(&defaultPaths);
+    defaultPaths = next;
+    fontSearchPaths = &defaultPaths;
+    fontOverrideCount = overrides;
+    fontPreferredCount = preferred;
+    pthread_mutex_unlock(&fontIndexLock);
+    return 1;
 }
 
-char **XListFonts(Display *display,
-                  _Xconst char *pattern,
-                  int maxnames,
-                  int *actual_count_return)
+static char **listFontsLocked(const char *pattern,
+                              int maxnames,
+                              int *actual_count_return)
 {
-    // https://tronche.com/gui/x/xlib/graphics/font-metrics/XListFonts.html
-    SET_X_SERVER_REQUEST(display, X_ListFonts);
-    if (actual_count_return)
-        *actual_count_return = 0;
-    if (!actual_count_return || maxnames <= 0)
+    if (!ensureFontIndex())
         return NULL;
     Array names;
     initArray(&names, 0);
@@ -1965,12 +2312,10 @@ char **XListFonts(Display *display,
     size_t i;
     for (i = 0; i < fontCache->length && (int) names.length < maxnames; i++) {
         FontCacheEntry *entry = fontCache->array[i];
-        if (aliasPattern && !entry->asciiMetrics)
-            continue;
         char *name = entry->XLFName;
-        if (aliasPattern && stringArrayContains(&names, name))
-            continue;
-        if (matchWildcard(pattern, name))
+        if (!entry->probeOnly && matchWildcard(pattern, name) &&
+            (!aliasPattern || fontEntryHasAsciiMetrics(entry)) &&
+            !stringArrayContains(&names, name))
             insertArray(&names, name);
     }
 
@@ -1987,8 +2332,10 @@ char **XListFonts(Display *display,
             insertArray(&names, aliasName);
     }
     *actual_count_return = (int) names.length;
-    if (names.length == 0)
+    if (names.length == 0) {
+        freeArray(&names);
         return NULL;
+    }
 
     /* Copy names into caller-owned storage. Returning raw cache or alias-intern
      * pointers would dangle after XSetFontPath rebuilds the font cache, so each
@@ -2015,6 +2362,23 @@ char **XListFonts(Display *display,
     list[names.length] = NULL;
     freeArray(&names);
     return list;
+}
+
+char **XListFonts(Display *display,
+                  _Xconst char *pattern,
+                  int maxnames,
+                  int *actual_count_return)
+{
+    SET_X_SERVER_REQUEST(display, X_ListFonts);
+    if (!actual_count_return)
+        return NULL;
+    *actual_count_return = 0;
+    if (!pattern || maxnames <= 0)
+        return NULL;
+    pthread_mutex_lock(&fontIndexLock);
+    char **names = listFontsLocked(pattern, maxnames, actual_count_return);
+    pthread_mutex_unlock(&fontIndexLock);
+    return names;
 }
 
 int XFreeFontNames(char **list)
@@ -2078,8 +2442,16 @@ Bool XGetFontProperty(XFontStruct *font_struct,
     Bool res = False;
     char *name;
     switch (atom) {
-    case XA_FONT:
-        name = getFontXLFDName(GET_FONT(font_struct->fid));
+    case XA_FONT: {
+        TTF_Font *font = GET_FONT(font_struct->fid);
+        CompatFont *opened = GET_FONT_RESOURCE(font_struct->fid);
+        if (font && opened && opened->openedName)
+            name = strdup(opened->openedName);
+        else if (font) {
+            CompatFontFace face = faceFromTtf(font);
+            name = getFontXLFDName(&face);
+        } else
+            name = NULL;
         if (name) {
             *value_return = (unsigned long) internalInternAtom(name);
             free(name);
@@ -2093,6 +2465,7 @@ Bool XGetFontProperty(XFontStruct *font_struct,
             }
         }
         break;
+    }
     default:
         LOG("%s: Got unknown atom %lu!\n", __func__, atom);
     }
@@ -2360,11 +2733,15 @@ char **XListFontsWithInfo(Display *display,
     }
 
     for (int i = 0; i < *actual_count_return; i++) {
+        pthread_mutex_lock(&fontIndexLock);
         FontCacheEntry *entry = findFontCacheEntryByName(names[i]);
-        if (!entry)
-            continue;
-        TTF_Font *font = TTF_OpenFont(
-            entry->filePath, hiDpiScaledPixelSize(requestedFontSize(names[i])));
+        TTF_Font *font =
+            entry ? xc_TTF_OpenFontIndex(
+                        entry->face.filePath,
+                        hiDpiScaledPixelSize(requestedFontSize(names[i])),
+                        entry->face.index)
+                  : NULL;
+        pthread_mutex_unlock(&fontIndexLock);
         if (!font)
             continue;
         fillFontStructFromTTF(display, None, font, &infos[i]);
@@ -2400,15 +2777,19 @@ XFontStruct *XLoadQueryFont(Display *display, _Xconst char *name)
         return fontStruct;
     }
 #endif
-    FontCacheEntry *cacheHit = findFontCacheEntryByName(name);
-    if (!cacheHit) {
+    pthread_mutex_lock(&fontIndexLock);
+    FontCacheEntry *cacheEntry = findFontCacheEntryByName(name);
+    Bool cacheHit = cacheEntry != NULL;
+    if (cacheHit) {
+        LOG("XLoadQueryFont HIT: req='%s' -> XLF='%s' file='%s'\n", name,
+            cacheEntry->XLFName, cacheEntry->face.filePath);
+    } else {
         LOG("XLoadQueryFont MISS: %s\n", name ? name : "(null)");
-        return NULL;
     }
-    LOG("XLoadQueryFont HIT: req='%s' -> XLF='%s' file='%s'\n",
-        name ? name : "(null)",
-        cacheHit->XLFName ? cacheHit->XLFName : "(null)",
-        cacheHit->filePath ? cacheHit->filePath : "(null)");
+    pthread_mutex_unlock(&fontIndexLock);
+    if (!cacheHit)
+        return NULL;
+
     Font fontId = XLoadFont(display, name);
     if (fontId == None)
         return NULL;
@@ -2540,10 +2921,10 @@ static char *decodeString(const char *string, int count)
     return text;
 }
 
-static int getTextWidthForChars(XFontStruct *font_struct,
-                                const char *string,
-                                size_t fixedCharCount,
-                                size_t byteLength)
+int compatFontTextWidth(XFontStruct *font_struct,
+                        const char *string,
+                        size_t byteLength,
+                        size_t fixedCharCount)
 {
     if (!font_struct || !string)
         return 0;
@@ -2625,7 +3006,7 @@ static int getTextWidth(XFontStruct *font_struct, const char *string)
     if (!string)
         return 0;
     size_t length = strlen(string);
-    return getTextWidthForChars(font_struct, string, length, length);
+    return compatFontTextWidth(font_struct, string, length, length);
 }
 
 static size_t utf8LengthForCodepoint(unsigned int codepoint)
@@ -2702,8 +3083,8 @@ int XTextWidth16(XFontStruct *font_struct, _Xconst XChar2b *string, int count)
             __func__);
         return font_struct->max_bounds.rbearing * count;
     }
-    int width = getTextWidthForChars(font_struct, text,
-                                     count > 0 ? (size_t) count : 0, length);
+    int width = compatFontTextWidth(font_struct, text, length,
+                                    count > 0 ? (size_t) count : 0);
     free(text);
     return width;
 }
@@ -2718,8 +3099,8 @@ int XTextWidth(XFontStruct *font_struct, _Xconst char *string, int count)
         return font_struct->max_bounds.rbearing * count;
     }
     int width =
-        getTextWidthForChars(font_struct, text, count > 0 ? (size_t) count : 0,
-                             count > 0 ? (size_t) count : 0);
+        compatFontTextWidth(font_struct, text, count > 0 ? (size_t) count : 0,
+                            count > 0 ? (size_t) count : 0);
     free(text);
     return width;
 }
@@ -3093,6 +3474,7 @@ static Bool renderText(Display *display,
                        int y,
                        const char *string,
                        size_t length,
+                       size_t fixedCharCount,
                        SDL_Rect *drawnBounds)
 {
     if (!string || length == 0)
@@ -3222,7 +3604,7 @@ static Bool renderText(Display *display,
     destR.x = x;
     if (fontResource && fontResource->hasCoreMetrics &&
         fontResource->coreWidth > 0) {
-        size_t textLen = length;
+        size_t textLen = fixedCharCount;
         if (textLen > (size_t) (INT_MAX / fontResource->coreWidth))
             textLen = (size_t) (INT_MAX / fontResource->coreWidth);
         destR.w = (int) textLen * fontResource->coreWidth;
@@ -3294,8 +3676,9 @@ static int drawImageString(Display *display,
                            GC gc,
                            int x,
                            int y,
-                           char *text,
-                           size_t length)
+                           const char *text,
+                           size_t length,
+                           size_t fixedCharCount)
 {
     TYPE_CHECK(drawable, DRAWABLE, display, 0);
     if (!gc) {
@@ -3337,7 +3720,7 @@ static int drawImageString(Display *display,
      */
     if (fontResource && fontResource->hasCoreMetrics &&
         fontResource->coreWidth > 0) {
-        size_t textLen = length;
+        size_t textLen = fixedCharCount;
         if (textLen > (size_t) (INT_MAX / fontResource->coreWidth))
             textLen = (size_t) (INT_MAX / fontResource->coreWidth);
         width = (int) textLen * fontResource->coreWidth;
@@ -3353,7 +3736,14 @@ static int drawImageString(Display *display,
         TTF_Font *font = GET_FONT(gContext->font);
         if (!font || TTF_SizeUTF8(font, text, &width, &height) != 0) {
             XFontStruct *metrics = XQueryFont(display, gContext->font);
-            width = metrics ? getTextWidth(metrics, text) : 0;
+            width = 0;
+            if (metrics) {
+                /* Keep the legacy C-string fallback for byte-sized drawing. */
+                width = fixedCharCount == length
+                            ? getTextWidth(metrics, text)
+                            : compatFontTextWidth(metrics, text, length,
+                                                  fixedCharCount);
+            }
             ascent = metrics ? metrics->ascent : 0;
             descent = metrics ? metrics->descent : 0;
             freeFontStruct(metrics);
@@ -3382,10 +3772,8 @@ static int drawImageString(Display *display,
     clearRendererClip(renderer);
     shapeGuardEnd(&sg);
     SDL_Rect damage = {0, 0, 0, 0};
-    int result =
-        renderText(display, drawable, renderer, gc, x, y, text, length, &damage)
-            ? 1
-            : 0;
+    int result = renderText(display, drawable, renderer, gc, x, y, text, length,
+                            fixedCharCount, &damage);
     if (result) {
         /* The background fill above paints across the entire text width x font
          * height rectangle, which can extend past the glyph damage on both
@@ -3407,6 +3795,22 @@ static int drawImageString(Display *display,
     return result;
 }
 
+int compatFontDrawImageString(Display *display,
+                              Drawable drawable,
+                              GC gc,
+                              int x,
+                              int y,
+                              const char *text,
+                              int byteLength,
+                              size_t fixedCharCount)
+{
+    SET_X_SERVER_REQUEST(display, X_ImageText8);
+    if (byteLength <= 0)
+        return 1;
+    return drawImageString(display, drawable, gc, x, y, text,
+                           (size_t) byteLength, fixedCharCount);
+}
+
 int XDrawImageString(Display *display,
                      Drawable drawable,
                      GC gc,
@@ -3424,8 +3828,8 @@ int XDrawImageString(Display *display,
         handleError(0, display, drawable, 0, BadAlloc, 0);
         return 0;
     }
-    int result =
-        drawImageString(display, drawable, gc, x, y, text, (size_t) length);
+    int result = drawImageString(display, drawable, gc, x, y, text,
+                                 (size_t) length, (size_t) length);
     free(text);
     return result;
 }
@@ -3453,7 +3857,8 @@ int XDrawImageString16(Display *display,
         handleError(0, display, drawable, 0, BadAlloc, 0);
         return 0;
     }
-    int result = drawImageString(display, drawable, gc, x, y, text, size);
+    /* The core 16-bit draw path uses its historical encoded-width layout. */
+    int result = drawImageString(display, drawable, gc, x, y, text, size, size);
     free(text);
     return result;
 }
@@ -3493,7 +3898,8 @@ int XDrawString16(Display *display,
         return 0;
     }
     SDL_Rect damage = {0, 0, 0, 0};
-    if (renderText(display, drawable, renderer, gc, x, y, text, size,
+    /* Match the historical encoded-width layout of XDrawImageString16. */
+    if (renderText(display, drawable, renderer, gc, x, y, text, size, size,
                    &damage)) {
         free(text);
         finishTextDamage(display, drawable, &damage);
@@ -3507,7 +3913,7 @@ int XDrawString16(Display *display,
     if (fallback) {
         SDL_Rect fallbackDamage = {0, 0, 0, 0};
         if (renderText(display, drawable, renderer, gc, x, y, fallback,
-                       (size_t) length, &fallbackDamage)) {
+                       (size_t) length, (size_t) length, &fallbackDamage)) {
             free(fallback);
             free(text);
             finishTextDamage(display, drawable, &fallbackDamage);
@@ -3522,15 +3928,15 @@ int XDrawString16(Display *display,
     return 0;
 }
 
-int XDrawString(Display *display,
-                Drawable drawable,
-                GC gc,
-                int x,
-                int y,
-                _Xconst char *string,
-                int length)
+int compatFontDrawString(Display *display,
+                         Drawable drawable,
+                         GC gc,
+                         int x,
+                         int y,
+                         const char *string,
+                         int byteLength,
+                         size_t fixedCharCount)
 {
-    // https://tronche.com/gui/x/xlib/graphics/drawing-text/XDrawString.html
     SET_X_SERVER_REQUEST(display, X_PolyText8);
     LOG("%s: Drawing on %lu\n", __func__, drawable);
     TYPE_CHECK(drawable, DRAWABLE, display, 0);
@@ -3538,7 +3944,7 @@ int XDrawString(Display *display,
         handleError(0, display, None, 0, BadGC, 0);
         return 0;
     }
-    if (length <= 0 || !string)
+    if (byteLength <= 0 || !string)
         return 1;
     SDL_Renderer *renderer;
     GET_RENDERER(drawable, renderer);
@@ -3547,7 +3953,7 @@ int XDrawString(Display *display,
         handleError(0, display, None, 0, BadDrawable, 0);
         return 0;
     }
-    char *text = decodeString(string, length);
+    char *text = decodeString(string, byteLength);
     if (!text) {
         LOG("Out of memory: Failed to allocate decoded string in XDrawString, "
             "raising BadMatch error.\n");
@@ -3557,7 +3963,7 @@ int XDrawString(Display *display,
     int res = 1;
     SDL_Rect damage = {0, 0, 0, 0};
     if (!renderText(display, drawable, renderer, gc, x, y, text,
-                    (size_t) length, &damage)) {
+                    (size_t) byteLength, fixedCharCount, &damage)) {
         LOG("Rendering the text failed in %s: %s\n", __func__, SDL_GetError());
         handleError(0, display, drawable, 0, BadMatch, 0);
         res = 0;
@@ -3566,4 +3972,16 @@ int XDrawString(Display *display,
     if (res)
         finishTextDamage(display, drawable, &damage);
     return res;
+}
+
+int XDrawString(Display *display,
+                Drawable drawable,
+                GC gc,
+                int x,
+                int y,
+                _Xconst char *string,
+                int length)
+{
+    return compatFontDrawString(display, drawable, gc, x, y, string, length,
+                                length);
 }

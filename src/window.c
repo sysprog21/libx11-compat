@@ -1024,6 +1024,14 @@ static void releaseReservedWindowId(Window requestedID)
         FREE_XID(requestedID);
 }
 
+static Bool validDoNotPropagateMask(Display *display, long mask)
+{
+    if ((mask & ~DO_NOT_PROPAGATE_EVENT_MASK) == 0)
+        return True;
+    handleError(0, display, (XID) mask, 0, BadValue, 0);
+    return False;
+}
+
 static Window createWindowImpl(Display *display,
                                Window requestedID,
                                Window parent,
@@ -1048,6 +1056,11 @@ static Window createWindowImpl(Display *display,
     }
     if (valueMask != 0 && !attributes) {
         handleError(0, display, None, 0, BadValue, 0);
+        releaseReservedWindowId(requestedID);
+        return None;
+    }
+    if (HAS_VALUE(valueMask, CWDontPropagate) &&
+        !validDoNotPropagateMask(display, attributes->do_not_propagate_mask)) {
         releaseReservedWindowId(requestedID);
         return None;
     }
@@ -2282,7 +2295,8 @@ Status XGetWindowAttributes(Display *display,
     window_attributes_return->your_event_mask =
         GET_WINDOW_STRUCT(window)->eventMask;
     window_attributes_return->all_event_masks = windowStruct->eventMask;
-    window_attributes_return->do_not_propagate_mask = NoEventMask;
+    window_attributes_return->do_not_propagate_mask =
+        windowStruct->doNotPropagateMask;
     window_attributes_return->map_installed = True;
     window_attributes_return->screen = DefaultScreenOfDisplay(display);
     return 1;
@@ -2379,6 +2393,9 @@ int XChangeWindowAttributes(Display *display,
     // https://tronche.com/gui/x/xlib/window/XChangeWindowAttributes.html
     SET_X_SERVER_REQUEST(display, X_ChangeWindowAttributes);
     TYPE_CHECK(window, WINDOW, display, 0);
+    if (HAS_VALUE(valueMask, CWDontPropagate) &&
+        !validDoNotPropagateMask(display, attributes->do_not_propagate_mask))
+        return 0;
     if (window != SCREEN_WINDOW) {
         if (HAS_VALUE(valueMask, CWCursor)) {
             if (!XDefineCursor(display, window, attributes->cursor))
@@ -2410,6 +2427,9 @@ int XChangeWindowAttributes(Display *display,
         if (HAS_VALUE(valueMask, CWWinGravity))
             GET_WINDOW_STRUCT(window)->winGravity = attributes->win_gravity;
     }
+    if (HAS_VALUE(valueMask, CWDontPropagate))
+        GET_WINDOW_STRUCT(window)->doNotPropagateMask =
+            attributes->do_not_propagate_mask;
     return 1;
 }
 

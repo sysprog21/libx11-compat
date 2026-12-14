@@ -2,7 +2,7 @@ CHECK_BINS := $(OUT)/tests/check $(OUT)/tests/symbol-coverage \
               $(OUT)/tests/test-error-text \
               $(OUT)/tests/test-bitmap-file \
               $(OUT)/tests/test-keyboard-mapping \
-              $(OUT)/tests/test-stub6 \
+              $(OUT)/tests/test-stub6 $(OUT)/tests/test-cut-buffers \
               $(OUT)/tests/test-libxt-link $(OUT)/tests/test-libxt-micro \
               $(OUT)/tests/test-libxt-resources \
               $(OUT)/tests/test-xmu-link \
@@ -11,7 +11,7 @@ CHECK_BINS := $(OUT)/tests/check $(OUT)/tests/symbol-coverage \
               $(OUT)/tests/test-xi-link \
               $(OUT)/tests/test-libxpm-link \
               $(OUT)/tests/test-xft-link \
-              $(OUT)/tests/test-xft-bounds \
+              $(OUT)/tests/test-xft-bounds $(OUT)/tests/test-font-index \
               $(OUT)/tests/test-xlibint-link \
               $(OUT)/tests/test-xtest
 ifeq ($(XCB),1)
@@ -30,12 +30,9 @@ ifeq ($(GLX),1)
   CHECK_BINS += $(OUT)/tests/test-glx-link $(OUT)/tests/test-glx-provider \
                 $(OUT)/tests/test-glx-init-fail
 endif
-# The libXaw link test only runs in-process on Linux. The macOS dyld loader
-# hangs before main() while resolving the libXaw -> libXt -> libXmu chain
-# under SDL_VIDEODRIVER=dummy (see TODO.md "Athena widget stack" Tier 1).
-# Until that lockup has a fix, the test binary is still produced via
-# check-link-xaw so the build path is gated, but it is not auto-run on
-# Darwin.
+# check-link-xaw builds the libXaw link test separately. check-unit runs it
+# only on Linux because a macOS run previously hung before main() while
+# loading the libXaw -> libXt -> libXmu chain with SDL_VIDEODRIVER=dummy.
 ifeq ($(UNAME_S),Linux)
   CHECK_BINS += $(OUT)/tests/test-libxaw-link
 endif
@@ -164,6 +161,7 @@ $(eval $(call raster_reference,dashed-polyline,probe-polygon-reference,-DPROBE_D
 $(eval $(call raster_reference,wide-patterns,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_PATTERNS))
 $(eval $(call raster_reference,wide-dashed-groups,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_PATTERNS -DPROBE_WIDE_DASHED_GROUPS))
 $(eval $(call raster_reference,wide-joins,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_JOINS))
+$(eval $(call raster_reference,bitmap,test-bitmap-file))
 
 $(XCB_REFERENCE_BIN): tests/probe-system-xcb.c | $(OUT)
 	@mkdir -p $(dir $@)
@@ -204,6 +202,9 @@ check-unit: $(CHECK_BINS)
 		printf "$(BLUE)RUN$(RESET) %s\n" "$$test_bin"; \
 		$(TEST_RUNTIME_ENV) SDL_VIDEODRIVER=dummy LIBX11_COMPAT_STATE_SNAPSHOT_TIMEOUT_SEC=2 $$test_bin; \
 	done
+	@printf "$(BLUE)RUN$(RESET) %s (SDL-only coverage)\n" "$(OUT)/tests/test-font-index"
+	$(Q)env -u LIBX11_COMPAT_REQUIRE_FREETYPE $(TEST_RUNTIME_ENV) SDL_VIDEODRIVER=dummy \
+	    LIBX11_COMPAT_NO_FREETYPE=1 $(OUT)/tests/test-font-index
 	@printf "$(BLUE)RUN$(RESET) tests/check-api-symbols.py\n"
 	$(Q)LIBX11_COMPAT_GLX=$(GLX) $(PYTHON) tests/check-api-symbols.py $(TARGET) tests/api-symbols.txt
 	@printf "$(BLUE)RUN$(RESET) tests/check-host-link-audit.py\n"
@@ -380,7 +381,7 @@ $(OUT)/tests/test-xi-link: tests/test-xi-link.c $(XI_COMPAT_TARGET) $(TARGET)
 	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) $< \
 	    $(XI_COMPAT_TARGET) $(TARGET) $(LDLIBS) $(TEST_LDFLAGS) -o $@
 
-$(OUT)/tests/test-xft-link $(OUT)/tests/test-xft-bounds: $(OUT)/tests/%: tests/%.c $(XFT_COMPAT_TARGET) $(TARGET)
+$(OUT)/tests/test-xft-link $(OUT)/tests/test-xft-bounds $(OUT)/tests/test-font-index: $(OUT)/tests/%: tests/%.c $(XFT_COMPAT_TARGET) $(TARGET)
 	@mkdir -p $(dir $@)
 	@echo "  CC      $<"
 	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) $< \

@@ -39,7 +39,7 @@ $(UPSTREAM_SRCS): $(UPSTREAM_HEADERS_STAMP)
 # already defined. The matching -I$(OUT)/upstream/include is added by
 # mk/config.mk so the path order relative to system include dirs is
 # explicit there.
-$(OBJS): | $(UPSTREAM_HEADERS_STAMP)
+$(OBJS) $(WASM_NOFONT_METRICS): | $(UPSTREAM_HEADERS_STAMP)
 $(CHECK_BINS): | $(UPSTREAM_HEADERS_STAMP)
 $(EXAMPLE_BINS): | $(UPSTREAM_HEADERS_STAMP)
 

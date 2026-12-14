@@ -26,6 +26,9 @@
 #include "window.h"
 #include "atoms.h"
 
+/* A request accepted locally that needs no server-side action. */
+#define NOOP_SUCCESS(result) return result
+
 int _Xdebug;
 
 /* Saturating 64-bit multiply-add for geometry math. Real Xlib only ever deals
@@ -204,7 +207,10 @@ static Bool useFontSetFontForGC(GC gc, XFontSet font_set, Font *oldFontReturn)
         return False;
     if (!compatFontRetainForGC(newFont))
         return False;
-    compatFontReleaseForGC(oldFont);
+
+    /* The GC's reference to oldFont passes to the caller until the restore, so
+     * a font the client already unloaded survives the swap.
+     */
     gContext->font = newFont;
     GC_BUMP_GENERATION(gContext);
     if (oldFontReturn)
@@ -217,12 +223,7 @@ static void restoreGCFontAfterFontSet(GC gc, Font oldFont)
     if (!gc)
         return;
     GraphicContext *gContext = GET_GC(gc);
-    Font current = gContext->font;
-    if (current == oldFont)
-        return;
-    if (oldFont != None && !compatFontRetainForGC(oldFont))
-        return;
-    compatFontReleaseForGC(current);
+    compatFontReleaseForGC(gContext->font);
     gContext->font = oldFont;
     GC_BUMP_GENERATION(gContext);
 }
@@ -262,7 +263,7 @@ static void clearXcmsColor(XcmsColor *c)
 
 long XExtendedMaxRequestSize(Display *dpy)
 {
-    WARN_UNIMPLEMENTED;
+    /* There is no BIG-REQUESTS protocol extension in-process. */
     return 0;
 }
 
@@ -274,9 +275,7 @@ Status XAllocColorCells(register Display *dpy,
                         unsigned long *pixels /* LISTofCARD32 */ /* RETURN */,
                         unsigned int ncolors /* CARD16 */)
 {
-    WARN_UNIMPLEMENTED;
-    /* Failure: no cells allocated. Zero caller arrays for counts representable
-     * by the protocol's CARD16 fields; larger counts are invalid. */
+    /* TrueColor cells are read-only. Clear outputs for valid CARD16 counts. */
     if (masks && nplanes < 65536)
         memset(masks, 0, nplanes * sizeof(*masks));
     if (pixels && ncolors < 65536)
@@ -324,8 +323,7 @@ int XSetScreenSaver(register Display *dpy,
                     int prefer_blank,
                     int allow_exp)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 void XUnsetICFocus(XIC ic)
@@ -665,7 +663,6 @@ int XGetScreenSaver(register Display *dpy,
                     int *prefer_blanking,
                     int *allow_exp) /*boolean */
 {
-    WARN_UNIMPLEMENTED;
     /* No screen saver is managed: report it disabled. */
     if (timeout)
         *timeout = 0;
@@ -675,7 +672,7 @@ int XGetScreenSaver(register Display *dpy,
         *prefer_blanking = DontPreferBlanking;
     if (allow_exp)
         *allow_exp = DontAllowExposures;
-    return 0;
+    return 1;
 }
 
 Bool XkbSetDetectableAutoRepeat(Display *dpy, Bool detectable, Bool *supported)
@@ -687,20 +684,7 @@ Bool XkbSetDetectableAutoRepeat(Display *dpy, Bool detectable, Bool *supported)
     return True;
 }
 
-/* Synthetic XKB extension codes. libx11-compat does not implement a real XKB
- * protocol, but Motif / GTK / xfreerdp probe XkbUseExtension and
- * XkbQueryExtension before any keyboard work. Reporting "available" with
- * consistent base codes from both probes keeps the downstream dispatch logic
- * happy; the actual XKB requests are still WARN_UNIMPLEMENTED stubs.
- *
- * The opcode/event/error bases are chosen above the core-protocol ranges so a
- * caller doing event.type - eventBase math does not collide with X core events
- * (0..34).
- */
-#define XKB_SYNTHETIC_OPCODE 135
-#define XKB_SYNTHETIC_EVENT_BASE 85
-#define XKB_SYNTHETIC_ERROR_BASE 137
-
+/* Toolkits probe for XKB before using the shim's synthetic keyboard support. */
 Bool XkbUseExtension(Display *dpy, int *major_rtrn, int *minor_rtrn)
 {
     (void) dpy;
@@ -718,18 +702,10 @@ Bool XkbQueryExtension(Display *dpy,
                        int *majorRtrn,
                        int *minorRtrn)
 {
-    (void) dpy;
-    if (opcodeReturn)
-        *opcodeReturn = XKB_SYNTHETIC_OPCODE;
-    if (eventBaseReturn)
-        *eventBaseReturn = XKB_SYNTHETIC_EVENT_BASE;
-    if (errorBaseReturn)
-        *errorBaseReturn = XKB_SYNTHETIC_ERROR_BASE;
-    if (majorRtrn)
-        *majorRtrn = XkbMajorVersion;
-    if (minorRtrn)
-        *minorRtrn = XkbMinorVersion;
-    return True;
+    if (!XQueryExtension(dpy, XkbName, opcodeReturn, eventBaseReturn,
+                         errorBaseReturn))
+        return False;
+    return XkbUseExtension(dpy, majorRtrn, minorRtrn);
 }
 
 /* TkX11 (and other XKB-aware toolkits) open their connection through
@@ -802,7 +778,7 @@ int XkbTranslateKeySym(Display *dpy,
 
 int XStoreColor(register Display *dpy, Colormap cmap, XColor *def)
 {
-    WARN_UNIMPLEMENTED;
+    /* TrueColor cells are read-only. */
     return 0;
 }
 
@@ -955,24 +931,6 @@ char *XDisplayName(_Xconst char *display)
     return ((char *) "");
 }
 
-Display *XDisplayOfIM(XIM im)
-{
-    WARN_UNIMPLEMENTED;
-    return NULL;
-}
-
-char *XLocaleOfIM(XIM im)
-{
-    WARN_UNIMPLEMENTED;
-    return NULL;
-}
-
-char *XmbResetIC(XIC ic)
-{
-    WARN_UNIMPLEMENTED;
-    return NULL;
-}
-
 int XPending(Display *dpy)
 {
     return XEventsQueued(dpy, QueuedAfterFlush);
@@ -1105,7 +1063,8 @@ int XChangeKeyboardMapping(register Display *dpy,
                            int nkeycodes)
 {
     WARN_UNIMPLEMENTED;
-    return 0;
+    /* Report rejection directly because the SDL mapping is fixed. */
+    return BadImplementation;
 }
 
 static Window childAtIndex(Array *children, size_t index)
@@ -1390,7 +1349,7 @@ Status XQueryBestSize(register Display *dpy,
 
 void XFlushGC(Display *dpy, GC gc)
 {
-    WARN_UNIMPLEMENTED;
+    NOOP_SUCCESS();
 }
 
 Status XQueryBestTile(register Display *dpy,
@@ -1465,8 +1424,7 @@ Colormap XCopyColormapAndFree(register Display *dpy, Colormap src_cmap)
 
 int XRemoveHost(register Display *dpy, XHostAddress *host)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 int XRemoveHosts(register Display *dpy, XHostAddress *hosts, int n)
@@ -1477,14 +1435,12 @@ int XRemoveHosts(register Display *dpy, XHostAddress *hosts, int n)
 
 int XChangeSaveSet(register Display *dpy, Window win, int mode)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 int XAddToSaveSet(register Display *dpy, Window win)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    return XChangeSaveSet(dpy, win, SetModeInsert);
 }
 
 int XSetFillRule(register Display *dpy, register GC gc, int fill_rule)
@@ -1507,14 +1463,12 @@ Status XQueryBestStipple(register Display *dpy,
 
 int XKillClient(register Display *dpy, XID resource)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 int XActivateScreenSaver(register Display *dpy)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 int XDrawText16(register Display *dpy,
@@ -1574,14 +1528,12 @@ int XDrawText16(register Display *dpy,
 
 int XEnableAccessControl(register Display *dpy)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    return XSetAccessControl(dpy, EnableAccess);
 }
 
 int XSetAccessControl(register Display *dpy, int mode)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 /* Convert XcmsColor structures to another format
@@ -1659,7 +1611,7 @@ int XStoreNamedColor(register Display *dpy,
                      unsigned long pixel /* CARD32 */,
                      int flags /* DoRed, DoGreen, DoBlue */)
 {
-    WARN_UNIMPLEMENTED;
+    /* TrueColor cells are read-only. */
     return 0;
 }
 
@@ -1819,7 +1771,7 @@ int XStoreColors(register Display *dpy,
                  XColor *defs,
                  int ncolors)
 {
-    WARN_UNIMPLEMENTED;
+    /* TrueColor cells are read-only. */
     return 0;
 }
 
@@ -1859,7 +1811,7 @@ int XQueryKeymap(register Display *dpy, char keys[32])
 
 unsigned long XDisplayMotionBufferSize(Display *dpy)
 {
-    WARN_UNIMPLEMENTED;
+    /* No motion history is kept. */
     return 0;
 }
 
@@ -1867,14 +1819,13 @@ int XSetPointerMapping(register Display *dpy,
                        _Xconst unsigned char *map,
                        int nmaps)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    /* Accept requests without changing the fixed SDL button mapping. */
+    return MappingSuccess;
 }
 
 int XAddHost(register Display *dpy, XHostAddress *host)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 int XAddHosts(register Display *dpy, XHostAddress *hosts, int n)
@@ -1887,13 +1838,12 @@ int XSetModifierMapping(register Display *dpy,
                         register XModifierKeymap *modifier_map)
 {
     WARN_UNIMPLEMENTED;
-    return 0;
+    return MappingFailed;
 }
 
 int XRemoveFromSaveSet(register Display *dpy, Window win)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    return XChangeSaveSet(dpy, win, SetModeDelete);
 }
 
 int XAllowEvents(register Display *dpy, int mode, Time time)
@@ -1981,8 +1931,12 @@ int XGetPointerMapping(register Display *dpy,
                        unsigned char *map,
                        /* RETURN */ int nmaps)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    /* SDL events map to X buttons 1 through 5, including wheel events. */
+    if (map) {
+        for (int i = 0; i < nmaps && i < Button5; i++)
+            map[i] = i + 1;
+    }
+    return Button5;
 }
 
 Bool XContextDependentDrawing(XFontSet font_set)
@@ -1993,6 +1947,115 @@ Bool XContextDependentDrawing(XFontSet font_set)
 
 /* XUngrabKey is defined alongside XGrabKey in src/input.c. */
 
+static int encode_wide_char(wchar_t wide, char *utf8)
+{
+    unsigned long cp = (unsigned long) wide;
+    if (cp < 0x80) {
+        utf8[0] = (char) cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        utf8[0] = (char) (0xc0 | (cp >> 6));
+        utf8[1] = (char) (0x80 | (cp & 0x3f));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        utf8[0] = (char) (0xe0 | (cp >> 12));
+        utf8[1] = (char) (0x80 | ((cp >> 6) & 0x3f));
+        utf8[2] = (char) (0x80 | (cp & 0x3f));
+        return 3;
+    }
+    if (cp <= 0x10ffff) {
+        utf8[0] = (char) (0xf0 | (cp >> 18));
+        utf8[1] = (char) (0x80 | ((cp >> 12) & 0x3f));
+        utf8[2] = (char) (0x80 | ((cp >> 6) & 0x3f));
+        utf8[3] = (char) (0x80 | (cp & 0x3f));
+        return 4;
+    }
+    return 0;
+}
+
+static char *wchar_to_utf8(_Xconst wchar_t *wide,
+                           int wide_len,
+                           int *out_len,
+                           int *glyph_count)
+{
+    *out_len = 0;
+    *glyph_count = 0;
+    if (!wide || wide_len <= 0 || (size_t) wide_len > (SIZE_MAX - 1) / 4)
+        return NULL;
+    size_t cap = (size_t) wide_len * 4 + 1;
+    char *buf = malloc(cap);
+    if (!buf)
+        return NULL;
+
+    size_t pos = 0;
+    int count = 0;
+    for (int i = 0; i < wide_len; i++) {
+        int len = encode_wide_char(wide[i], buf + pos);
+        pos += len;
+        count += len > 0;
+    }
+    if (pos > INT_MAX) {
+        free(buf);
+        return NULL;
+    }
+    buf[pos] = '\0';
+    *out_len = (int) pos;
+    *glyph_count = count;
+    return buf;
+}
+
+static int wideTextEscapement(XFontStruct *font,
+                              const char *utf8,
+                              int byteLength,
+                              int glyphCount)
+{
+    if (!glyphCount)
+        return 0;
+    if (font)
+        return compatFontTextWidth(font, utf8, byteLength, glyphCount);
+    return clampInt64ToInt((int64_t) glyphCount * 8);
+}
+
+/* UTF-8 would spread one character over several cells of the embedded bitmap,
+ * which only has ASCII glyphs. Rewrite it in place to one byte per character,
+ * with a question mark for each the bitmap lacks.
+ */
+static void narrowForBitmapFont(XFontSet font_set, char *utf8, int *byteLength)
+{
+    CompatFontSet *set = GET_FONT_SET(font_set);
+    if (!set || !set->font || !compatFontDrawsBytes(set->font->fid))
+        return;
+    int out = 0;
+    for (int i = 0; i < *byteLength; i++) {
+        unsigned char byte = (unsigned char) utf8[i];
+        if (byte < 0x80)
+            utf8[out++] = (char) byte;
+        else if (byte >= 0xc0) /* The lead byte stands for its character. */
+            utf8[out++] = '?';
+    }
+    utf8[out] = '\0';
+    *byteLength = out;
+}
+
+static void drawFontSetString(Display *dpy,
+                              Drawable d,
+                              XFontSet font_set,
+                              GC gc,
+                              int x,
+                              int y,
+                              const char *text,
+                              int byteLength,
+                              size_t fixedCharCount)
+{
+    Font oldFont = None;
+    Bool changed = useFontSetFontForGC(gc, font_set, &oldFont);
+    compatFontDrawString(dpy, d, gc, x, y, text, byteLength, fixedCharCount);
+    if (changed)
+        restoreGCFontAfterFontSet(gc, oldFont);
+}
+
 void XwcDrawText(Display *dpy,
                  Drawable d,
                  GC gc,
@@ -2001,47 +2064,32 @@ void XwcDrawText(Display *dpy,
                  XwcTextItem *text_items,
                  int nitems)
 {
-    WARN_UNIMPLEMENTED;
-}
+    if (!text_items)
+        return;
 
-static char *wchar_to_utf8(_Xconst wchar_t *wide, int wide_len, int *out_len)
-{
-    if (!wide || wide_len <= 0) {
-        if (out_len)
-            *out_len = 0;
-        return NULL;
+    XFontSet font_set = NULL;
+    int64_t cursor = x;
+    for (int i = 0; i < nitems; i++) {
+        XwcTextItem *item = &text_items[i];
+        if (item->font_set)
+            font_set = item->font_set;
+        if (!font_set)
+            continue;
+        cursor += item->delta;
+
+        /* An item that cannot be converted contributes no escapement. */
+        int len, count;
+        char *utf8 = wchar_to_utf8(item->chars, item->nchars, &len, &count);
+        if (!utf8)
+            continue;
+        int width =
+            wideTextEscapement(GET_FONT_SET(font_set)->font, utf8, len, count);
+        narrowForBitmapFont(font_set, utf8, &len);
+        drawFontSetString(dpy, d, font_set, gc, clampInt64ToInt(cursor), y,
+                          utf8, len, count);
+        cursor += width;
+        free(utf8);
     }
-    size_t cap = (size_t) wide_len * 4 + 1;
-    char *buf = malloc(cap);
-    if (!buf) {
-        if (out_len)
-            *out_len = 0;
-        return NULL;
-    }
-    size_t pos = 0;
-    for (int i = 0; i < wide_len; i++) {
-        wchar_t wc = wide[i];
-        unsigned long cp = (unsigned long) wc;
-        if (cp < 0x80) {
-            buf[pos++] = (char) cp;
-        } else if (cp < 0x800) {
-            buf[pos++] = (char) (0xc0 | (cp >> 6));
-            buf[pos++] = (char) (0x80 | (cp & 0x3f));
-        } else if (cp < 0x10000) {
-            buf[pos++] = (char) (0xe0 | (cp >> 12));
-            buf[pos++] = (char) (0x80 | ((cp >> 6) & 0x3f));
-            buf[pos++] = (char) (0x80 | (cp & 0x3f));
-        } else if (cp <= 0x10ffff) {
-            buf[pos++] = (char) (0xf0 | (cp >> 18));
-            buf[pos++] = (char) (0x80 | ((cp >> 12) & 0x3f));
-            buf[pos++] = (char) (0x80 | ((cp >> 6) & 0x3f));
-            buf[pos++] = (char) (0x80 | (cp & 0x3f));
-        }
-    }
-    buf[pos] = '\0';
-    if (out_len)
-        *out_len = (int) pos;
-    return buf;
 }
 
 void XwcDrawString(Display *dpy,
@@ -2053,12 +2101,12 @@ void XwcDrawString(Display *dpy,
                    _Xconst wchar_t *text,
                    int text_len)
 {
-    (void) font_set;
-    int utf8_len = 0;
-    char *utf8 = wchar_to_utf8(text, text_len, &utf8_len);
+    int utf8_len, count;
+    char *utf8 = wchar_to_utf8(text, text_len, &utf8_len, &count);
     if (!utf8)
         return;
-    XDrawString(dpy, d, gc, x, y, utf8, utf8_len);
+    narrowForBitmapFont(font_set, utf8, &utf8_len);
+    drawFontSetString(dpy, d, font_set, gc, x, y, utf8, utf8_len, count);
     free(utf8);
 }
 
@@ -2071,12 +2119,16 @@ void XwcDrawImageString(Display *dpy,
                         _Xconst wchar_t *text,
                         int text_len)
 {
-    (void) font_set;
-    int utf8_len = 0;
-    char *utf8 = wchar_to_utf8(text, text_len, &utf8_len);
+    int utf8_len, count;
+    char *utf8 = wchar_to_utf8(text, text_len, &utf8_len, &count);
     if (!utf8)
         return;
-    XDrawImageString(dpy, d, gc, x, y, utf8, utf8_len);
+    Font oldFont = None;
+    Bool changed = useFontSetFontForGC(gc, font_set, &oldFont);
+    narrowForBitmapFont(font_set, utf8, &utf8_len);
+    compatFontDrawImageString(dpy, d, gc, x, y, utf8, utf8_len, count);
+    if (changed)
+        restoreGCFontAfterFontSet(gc, oldFont);
     free(utf8);
 }
 
@@ -2121,11 +2173,7 @@ void XmbDrawString(Display *dpy,
                    _Xconst char *text,
                    int text_len)
 {
-    Font oldFont = None;
-    Bool changed = useFontSetFontForGC(gc, font_set, &oldFont);
-    XDrawString(dpy, d, gc, x, y, text, text_len);
-    if (changed)
-        restoreGCFontAfterFontSet(gc, oldFont);
+    drawFontSetString(dpy, d, font_set, gc, x, y, text, text_len, text_len);
 }
 
 void XmbDrawImageString(Display *dpy,
@@ -2206,12 +2254,6 @@ int Xutf8TextEscapement(XFontSet font_set, _Xconst char *text, int text_len)
     return clampInt64ToInt((int64_t) text_len * 8);
 }
 
-XIM XIMOfIC(XIC ic)
-{
-    WARN_UNIMPLEMENTED;
-    return NULL;
-}
-
 /* Count UTF-8 codepoints in [text, text + byteLen), clamped to INT_MAX. */
 static int wcharCountUtf8(const char *text, size_t byteLen)
 {
@@ -2261,7 +2303,7 @@ int XwcLookupString(XIC ic,
          * over-long commit could overrun.
          */
         unsigned long commitId = (unsigned long) ev->subwindow;
-        char *pendingText = inputMethodPendingText(commitId);
+        const char *pendingText = inputMethodPendingTextForIC(commitId, ic);
         if (!pendingText) {
             if (status)
                 *status = XLookupNone;
@@ -2694,15 +2736,6 @@ Status XGetIconName(register Display *dpy, Window w, char **icon_name)
     return fetchLatin1NameProperty(dpy, w, XA_WM_ICON_NAME, icon_name);
 }
 
-int XStoreBuffer(register Display *dpy,
-                 _Xconst char *bytes,
-                 int nbytes,
-                 register int buffer)
-{
-    WARN_UNIMPLEMENTED;
-    return 0;
-}
-
 int XRebindKeysym(Display *dpy,
                   KeySym keysym,
                   KeySym *mlist,
@@ -2711,7 +2744,8 @@ int XRebindKeysym(Display *dpy,
                   int nbytes)
 {
     WARN_UNIMPLEMENTED;
-    return 0;
+    /* Report rejection directly because SDL lookup has no keysym overrides. */
+    return BadImplementation;
 }
 
 int XSetIconSizes(Display *dpy,
@@ -2719,8 +2753,7 @@ int XSetIconSizes(Display *dpy,
                   /* typically, root */ XIconSize *list,
                   int count) /* number of items on the list */
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    NOOP_SUCCESS(1);
 }
 
 int XWMGeometry(Display *dpy /* user's display connection */,
@@ -3235,7 +3268,7 @@ int XWriteBitmapFile(Display *display,
     return BitmapSuccess;
 }
 
-static int readBitmapHex(FILE *f, int *out)
+static int readBitmapHex(FILE *f, Bool isShort, uint16_t *out)
 {
     int c;
     /* skip whitespace and separators */
@@ -3252,8 +3285,9 @@ static int readBitmapHex(FILE *f, int *out)
             *out = 0;
             return 1;
         }
-        int value = 0;
-        int digits = 0;
+        uint16_t value = 0;
+        Bool gotDigits = False;
+        int byteDigits = 0;
         while ((c = fgetc(f)) != EOF) {
             int v = -1;
             if (c >= '0' && c <= '9')
@@ -3262,15 +3296,18 @@ static int readBitmapHex(FILE *f, int *out)
                 v = 10 + c - 'a';
             else if (c >= 'A' && c <= 'F')
                 v = 10 + c - 'A';
-            else
+            else {
+                if (isShort)
+                    ungetc(c, f);
                 break;
-            value = (value << 4) | v;
-            digits++;
-            if (digits >= 2)
+            }
+            value = (uint16_t) ((value << 4) | v);
+            gotDigits = True;
+            if (!isShort && ++byteDigits == 2)
                 break;
         }
         *out = value;
-        return digits > 0;
+        return gotDigits;
     }
     return 0;
 }
@@ -3322,6 +3359,7 @@ int XReadBitmapFileData(_Xconst char *filename,
     int xh = -1, yh = -1;
     char line[512];
     long bitsOffset = -1;
+    Bool isShort = False;
     while (fgets(line, sizeof(line), f)) {
         unsigned int v;
         char *p;
@@ -3337,6 +3375,10 @@ int XReadBitmapFileData(_Xconst char *filename,
                    sscanf(p, "y_hot %u", &v) == 1) {
             yh = (int) v;
         } else if (strstr(line, "_bits[]") || strstr(line, "bits[]")) {
+            char storage[16], type[16];
+            isShort = sscanf(line, "%15s %15s", storage, type) == 2 &&
+                      strcmp(storage, "static") == 0 &&
+                      strcmp(type, "short") == 0;
             char *brace = strchr(line, '{');
             if (brace) {
                 bitsOffset =
@@ -3367,23 +3409,25 @@ int XReadBitmapFileData(_Xconst char *filename,
         fclose(f);
         return BitmapNoMemory;
     }
-    size_t read = 0;
-    for (size_t i = 0; i < total; i++) {
-        int byte = 0;
-        if (!readBitmapHex(f, &byte))
-            break;
-        bits[i] = (unsigned char) byte;
-        read = i + 1;
+
+    /* X10 stores each row in 16-bit words, low byte first. If the packed row
+     * has an odd byte count, the last word's high byte is padding.
+     */
+    size_t bytesPerValue = isShort ? 2 : 1;
+    for (size_t offset = 0; offset < total; offset += bytesPerRow) {
+        for (size_t col = 0; col < bytesPerRow; col += bytesPerValue) {
+            uint16_t value;
+            if (!readBitmapHex(f, isShort, &value)) {
+                free(bits);
+                fclose(f);
+                return BitmapFileInvalid;
+            }
+            bits[offset + col] = (unsigned char) value;
+            if (isShort && col + 1 < bytesPerRow)
+                bits[offset + col + 1] = (unsigned char) (value >> 8);
+        }
     }
     fclose(f);
-    if (read < total) {
-        /* Short data: the file declared an X-by-Y bitmap but ran out of hex
-         * bytes before filling it. Reporting BitmapSuccess here would leave the
-         * caller drawing uninitialized regions.
-         */
-        free(bits);
-        return BitmapFileInvalid;
-    }
     *width = w;
     *height = h;
     *data = bits;
@@ -3520,12 +3564,6 @@ Status XGetRGBColormaps(Display *dpy,
     return 1;
 }
 
-int XStoreBytes(register Display *dpy, _Xconst char *bytes, int nbytes)
-{
-    WARN_UNIMPLEMENTED;
-    return 0;
-}
-
 Status XGetWMName(Display *dpy, Window w, XTextProperty *tp)
 {
     /* Deliberately wider than libX11, which reads XA_WM_NAME only: this library
@@ -3573,22 +3611,6 @@ char *XScreenResourceString(Screen *screen)
 }
 
 
-char *XFetchBuffer(register Display *dpy, int *nbytes, register int buffer)
-{
-    WARN_UNIMPLEMENTED;
-    if (nbytes)
-        *nbytes = 0;
-    return NULL;
-}
-
-char *XFetchBytes(register Display *dpy, int *nbytes)
-{
-    WARN_UNIMPLEMENTED;
-    if (nbytes)
-        *nbytes = 0;
-    return NULL;
-}
-
 char *XResourceManagerString(Display *dpy)
 {
     return dpy ? dpy->xdefaults : NULL;
@@ -3612,7 +3634,6 @@ XTimeCoord *XGetMotionEvents(register Display *dpy,
                              Time stop,
                              int *nEvents) /* RETURN */
 {
-    WARN_UNIMPLEMENTED;
     /* No motion history is kept. */
     if (nEvents)
         *nEvents = 0;
@@ -4105,12 +4126,6 @@ Status XcmsCIEXYZToCIEuvY(XcmsCCC ccc,
     return 0;
 }
 
-int XRotateBuffers(register Display *dpy, int rotate)
-{
-    WARN_UNIMPLEMENTED;
-    return 0;
-}
-
 Status XcmsCIELabWhiteShiftColors(XcmsCCC ccc,
                                   XcmsColor *pWhitePtFrom,
                                   XcmsColor *pWhitePtTo,
@@ -4184,8 +4199,17 @@ XModifierKeymap *XNewModifiermap(int keyspermodifier)
 
 wchar_t *XwcResetIC(XIC ic)
 {
-    WARN_UNIMPLEMENTED;
-    return NULL;
+    char *text = XmbResetIC(ic);
+    if (!text)
+        return NULL;
+
+    size_t bytes = strlen(text);
+    int count = wcharCountUtf8(text, bytes);
+    wchar_t *wide = calloc((size_t) count + 1, sizeof(*wide));
+    if (wide)
+        wcharFillUtf8(text, bytes, wide, count);
+    free(text);
+    return wide;
 }
 
 const char *XDefaultString(void)
@@ -4242,10 +4266,39 @@ XFontSetExtents *XExtentsOfFontSet(XFontSet font_set)
     return set ? &set->extents : NULL;
 }
 
+static XRectangle fontSetTextRect(const XFontStruct *font, int width)
+{
+    int ascent = font ? font->ascent : 0;
+    int descent = font ? font->descent : 0;
+    return (XRectangle) {0, (short) -ascent, (unsigned short) width,
+                         (unsigned short) (ascent + descent)};
+}
+
+static int wideTextExtents(XFontStruct *font,
+                           const char *utf8,
+                           int byteLength,
+                           int glyphCount,
+                           XRectangle *ink,
+                           XRectangle *logical)
+{
+    int width =
+        font ? wideTextEscapement(font, utf8, byteLength, glyphCount) : 0;
+    XRectangle rect = fontSetTextRect(font, width);
+    if (ink)
+        *ink = rect;
+    if (logical)
+        *logical = rect;
+    return width;
+}
+
 int XwcTextEscapement(XFontSet font_set, _Xconst wchar_t *text, int text_len)
 {
-    WARN_UNIMPLEMENTED;
-    return 0;
+    CompatFontSet *set = GET_FONT_SET(font_set);
+    int len, count;
+    char *utf8 = wchar_to_utf8(text, text_len, &len, &count);
+    int width = wideTextEscapement(set ? set->font : NULL, utf8, len, count);
+    free(utf8);
+    return width;
 }
 
 int XwcTextExtents(XFontSet font_set,
@@ -4254,12 +4307,15 @@ int XwcTextExtents(XFontSet font_set,
                    XRectangle *overall_ink_extents,
                    XRectangle *overall_logical_extents)
 {
-    WARN_UNIMPLEMENTED;
-    if (overall_ink_extents)
-        memset(overall_ink_extents, 0, sizeof(*overall_ink_extents));
-    if (overall_logical_extents)
-        memset(overall_logical_extents, 0, sizeof(*overall_logical_extents));
-    return 0;
+    CompatFontSet *set = GET_FONT_SET(font_set);
+    int len, count;
+    char *utf8 = wchar_to_utf8(text, text_len, &len, &count);
+    /* A missing conversion buffer has no extents. */
+    int width =
+        wideTextExtents(utf8 && set ? set->font : NULL, utf8, len, count,
+                        overall_ink_extents, overall_logical_extents);
+    free(utf8);
+    return width;
 }
 
 Status XwcTextPerCharExtents(XFontSet font_set,
@@ -4269,17 +4325,41 @@ Status XwcTextPerCharExtents(XFontSet font_set,
                              XRectangle *logical_extents_buffer,
                              int buffer_size,
                              int *num_chars,
-                             XRectangle *max_ink_extents,
-                             XRectangle *max_logical_extents)
+                             XRectangle *overall_ink_extents,
+                             XRectangle *overall_logical_extents)
 {
-    WARN_UNIMPLEMENTED;
+    CompatFontSet *set = GET_FONT_SET(font_set);
+    XFontStruct *font = set ? set->font : NULL;
+    int count = text && text_len > 0 ? text_len : 0;
     if (num_chars)
-        *num_chars = 0;
-    if (max_ink_extents)
-        memset(max_ink_extents, 0, sizeof(*max_ink_extents));
-    if (max_logical_extents)
-        memset(max_logical_extents, 0, sizeof(*max_logical_extents));
-    return 0;
+        *num_chars = count;
+    int64_t x = 0;
+    for (int i = 0; i < count && i < buffer_size; i++) {
+        char utf8[5];
+        int len = encode_wide_char(text[i], utf8);
+        utf8[len] = '\0';
+        XRectangle rect;
+        int width = wideTextExtents(font, utf8, len, len > 0, &rect, NULL);
+        rect.x = compatFontClampMetric(clampInt64ToInt(x));
+        if (ink_extents_buffer)
+            ink_extents_buffer[i] = rect;
+        if (logical_extents_buffer)
+            logical_extents_buffer[i] = rect;
+        x += width;
+    }
+    if (buffer_size < count)
+        return False;
+
+    if (overall_ink_extents || overall_logical_extents) {
+        int len, glyphs;
+        char *utf8 = wchar_to_utf8(text, count, &len, &glyphs);
+        if (count && !utf8)
+            return False;
+        wideTextExtents(count ? font : NULL, utf8, len, glyphs,
+                        overall_ink_extents, overall_logical_extents);
+        free(utf8);
+    }
+    return True;
 }
 
 int XmbTextExtents(XFontSet font_set,
@@ -4297,19 +4377,11 @@ int XmbTextExtents(XFontSet font_set,
         "-> w=%d h=%d\n",
         (void *) set, set ? (void *) set->font : NULL, text_len,
         text && text_len > 0 ? text : "(empty)", width, height);
-    int ascent = set && set->font ? set->font->ascent : 0;
-    if (overall_ink_extents) {
-        overall_ink_extents->x = 0;
-        overall_ink_extents->y = (short) -ascent;
-        overall_ink_extents->width = (unsigned short) width;
-        overall_ink_extents->height = (unsigned short) height;
-    }
-    if (overall_logical_extents) {
-        overall_logical_extents->x = 0;
-        overall_logical_extents->y = (short) -ascent;
-        overall_logical_extents->width = (unsigned short) width;
-        overall_logical_extents->height = (unsigned short) height;
-    }
+    XRectangle rect = fontSetTextRect(set ? set->font : NULL, width);
+    if (overall_ink_extents)
+        *overall_ink_extents = rect;
+    if (overall_logical_extents)
+        *overall_logical_extents = rect;
     return width;
 }
 

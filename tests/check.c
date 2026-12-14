@@ -29,6 +29,7 @@
 #include "mac-live-resize.h"
 #include "image.h"
 #include "input.h"
+#include "input-method.h"
 #include "main-dispatch.h"
 #include "net-atoms.h"
 #include "path/compose.h"
@@ -39,6 +40,7 @@
 #include "state-snapshot.h"
 #include "timeline.h"
 #include "util.h"
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sys/shm.h>
 
@@ -117,6 +119,29 @@ static void set_text_input_event(SDL_Event *event, const char *text)
     event->type = SDL_TEXTINPUT;
     XC_SET_TEXT_EVENT(*event, text);
 }
+
+#if defined(__linux__) && !defined(LIBX11_COMPAT_SDL3)
+/* Queue an event the way a video backend does, inside SDL itself. An
+ * application push of a text event lands in the wrapper's side queue, which
+ * stopping text input does not flush. sdl2-compat (patch 50 and up) cannot take
+ * this push, so report failure there.
+ */
+static Bool push_native_sdl_event(SDL_Event *event)
+{
+    SDL_version version;
+    SDL_GetVersion(&version);
+    void *sdl = version.patch < 50
+                    ? dlopen("libSDL2-2.0.so.0", RTLD_NOW | RTLD_NOLOAD)
+                    : NULL;
+    if (!sdl)
+        return False;
+    int (*push)(SDL_Event *);
+    *(void **) &push = dlsym(sdl, "SDL_PushEvent");
+    Bool queued = push && push(event) > 0;
+    dlclose(sdl);
+    return queued;
+}
+#endif
 
 static Bool anyKeyPressPredicate(Display *display, XEvent *event, XPointer arg)
 {
@@ -1508,6 +1533,26 @@ static int test_colors(Display *display)
     CHECK(XQueryColors(display, colormap, &query, 1), "XQueryColors failed");
     CHECK(query.red == 0xffff && query.green == 0 && query.blue == 0,
           "XQueryColors decoded ARGB pixels incorrectly");
+
+    CHECK(DefaultVisual(display, DefaultScreen(display))->CLASS_ATTRIBUTE ==
+              TrueColor,
+          "default visual should be TrueColor");
+    unsigned long plane = ~0UL, pixel = ~0UL;
+    CHECK(!XAllocColorCells(display, colormap, False, &plane, 1, &pixel, 1) &&
+              plane == 0 && pixel == 0,
+          "TrueColor unexpectedly allocated writable cells");
+    XColor green = {.green = 0xffff, .flags = DoRed | DoGreen | DoBlue};
+    CHECK(XAllocColor(display, colormap, &green),
+          "read-only color allocation failed");
+    green.pixel = exact.pixel;
+    CHECK(!XStoreColor(display, colormap, &green) &&
+              !XStoreColors(display, colormap, &green, 1) &&
+              !XStoreNamedColor(display, colormap, "green", green.pixel,
+                                green.flags),
+          "TrueColor accepted a write to a read-only cell");
+    CHECK(XQueryColors(display, colormap, &query, 1) && query.red == 0xffff &&
+              query.green == 0 && query.blue == 0,
+          "TrueColor changed a read-only cell");
 
     Window root = RootWindow(display, DefaultScreen(display));
     Pixmap pixmap = XCreatePixmap(
@@ -5724,6 +5769,83 @@ static int test_regions(Display *display)
     return 1;
 }
 
+static int test_send_event_propagation(Display *display)
+{
+    Window root = DefaultRootWindow(display);
+    Window ancestor = XCreateSimpleWindow(display, root, 0, 0, 32, 32, 0, 0, 0);
+    Window parent =
+        XCreateSimpleWindow(display, ancestor, 0, 0, 16, 16, 0, 0, 0);
+    Window child = XCreateSimpleWindow(display, parent, 0, 0, 8, 8, 0, 0, 0);
+    CHECK(ancestor != None && parent != None && child != None,
+          "could not create SendEvent propagation windows");
+
+    XSetWindowAttributes barrier = {.do_not_propagate_mask = ButtonPressMask};
+    XChangeWindowAttributes(display, child, CWDontPropagate, &barrier);
+    barrier.do_not_propagate_mask = ButtonReleaseMask;
+    XChangeWindowAttributes(display, parent, CWDontPropagate, &barrier);
+
+    /* ClientMessage has no intrinsic selection mask. The request supplies the
+     * filter, and its surviving bits carry across every hop.
+     */
+    const long buttons = ButtonPressMask | ButtonReleaseMask;
+    const struct {
+        const char *name;
+        Bool propagate;
+        long sendMask;
+        long childMask;
+        long parentMask;
+        long ancestorMask;
+        Bool delivered;
+    } cases[] = {
+        {"blocked caller mask", True, ButtonPressMask, 0, ButtonPressMask, 0,
+         False},
+        {"blocked bit cannot select parent", True, buttons, 0, ButtonPressMask,
+         0, False},
+        {"surviving bit selects parent before its barrier", True, buttons, 0,
+         ButtonReleaseMask, 0, True},
+        {"successive barriers exhaust the mask", True, buttons, 0, 0, buttons,
+         False},
+        {"unblocked bit reaches ancestor", True, buttons | KeyPressMask, 0, 0,
+         KeyPressMask, True},
+        {"destination selection precedes its barrier", True, ButtonPressMask,
+         ButtonPressMask, 0, 0, True},
+        {"ancestor selection requires propagation", False, ButtonReleaseMask, 0,
+         ButtonReleaseMask, 0, False},
+        {"zero mask reaches destination", True, NoEventMask, 0, 0, 0, True},
+    };
+    Atom message =
+        XInternAtom(display, "_LIBX11_COMPAT_TEST_SEND_EVENT", False);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        XSelectInput(display, child, cases[i].childMask);
+        XSelectInput(display, parent, cases[i].parentMask);
+        XSelectInput(display, ancestor, cases[i].ancestorMask);
+
+        XEvent event = make_event(ClientMessage, child);
+        event.xclient.message_type = message;
+        event.xclient.data.l[0] = (long) i + 1;
+        CHECK(XSendEvent(display, child, cases[i].propagate, cases[i].sendMask,
+                         &event),
+              "XSendEvent failed");
+        XSync(display, False);
+        XEvent received;
+        CHECK(XCheckTypedEvent(display, ClientMessage, &received) ==
+                  cases[i].delivered,
+              cases[i].name);
+        if (cases[i].delivered) {
+            CHECK(received.xclient.send_event &&
+                      received.xclient.window == child &&
+                      received.xclient.message_type == message &&
+                      received.xclient.format == 32 &&
+                      received.xclient.data.l[0] == (long) i + 1,
+                  "XSendEvent altered the ClientMessage payload");
+            CHECK(!XCheckTypedEvent(display, ClientMessage, &received),
+                  "XSendEvent queued a duplicate ClientMessage");
+        }
+    }
+    XDestroyWindow(display, ancestor);
+    return 1;
+}
+
 static int test_events(Display *display)
 {
     Window root = RootWindow(display, DefaultScreen(display));
@@ -6495,7 +6617,25 @@ static int test_events(Display *display)
           "offset SDL key did not target focused parent");
     CHECK(out.xkey.subwindow == offsetPointerChild,
           "offset SDL key did not report child under pointer as subwindow");
+    XSetWindowAttributes keyBarrier = {.do_not_propagate_mask = KeyPressMask};
+    CHECK(XChangeWindowAttributes(display, offsetPointerChild, CWDontPropagate,
+                                  &keyBarrier),
+          "could not set key propagation barrier");
+    CHECK(convertEvent(display, &keyEvent, &out, True) == 0 &&
+              out.xkey.window == offsetPointerParent &&
+              out.xkey.subwindow == None,
+          "explicit focus lost direct key delivery after propagation stopped");
     XSelectInput(display, offsetPointerParent, NoEventMask);
+    CHECK(convertEvent(display, &keyEvent, &out, True) < 0,
+          "unselected focus received a key after propagation stopped");
+    XSetInputFocus(display, PointerRoot, RevertToParent, CurrentTime);
+    CHECK(convertEvent(display, &keyEvent, &out, True) < 0,
+          "key propagated through an unselected child with PointerRoot focus");
+    XSetInputFocus(display, offsetPointerParent, RevertToParent, CurrentTime);
+    keyBarrier.do_not_propagate_mask = NoEventMask;
+    CHECK(XChangeWindowAttributes(display, offsetPointerChild, CWDontPropagate,
+                                  &keyBarrier),
+          "could not clear key propagation barrier");
 
     XSelectInput(display, offsetPointerChild, KeyPressMask);
     XSetInputFocus(display, offsetPointerChild, RevertToParent, CurrentTime);
@@ -6784,9 +6924,17 @@ static int test_events(Display *display)
     CHECK(convertEvent(display, &buttonEvent, &out, True) == 0,
           "SDL button release after probe did not convert");
 
-    Window pointerGrandchild =
-        XCreateSimpleWindow(display, pointerChild, 3, 4, 6, 7, 0, 0, 0);
+    XSetWindowAttributes pointerBarrier = {
+        .do_not_propagate_mask = ButtonPressMask | PointerMotionMask};
+    Window pointerGrandchild = XCreateWindow(
+        display, pointerChild, 3, 4, 6, 7, 0, CopyFromParent, InputOutput,
+        CopyFromParent, CWDontPropagate, &pointerBarrier);
     CHECK(pointerGrandchild != None, "pointer grandchild creation failed");
+    XWindowAttributes barrierAttrs;
+    CHECK(XGetWindowAttributes(display, pointerGrandchild, &barrierAttrs) &&
+              barrierAttrs.do_not_propagate_mask ==
+                  pointerBarrier.do_not_propagate_mask,
+          "create-time do-not-propagate mask did not round-trip");
     CHECK(XMapWindow(display, pointerGrandchild),
           "pointer grandchild map failed");
     SDL_zero(buttonEvent);
@@ -6796,6 +6944,46 @@ static int test_events(Display *display)
     buttonEvent.button.x = 16;
     buttonEvent.button.y = 19;
     buttonEvent.button.button = SDL_BUTTON_LEFT;
+    CHECK(convertEvent(display, &buttonEvent, &out, False) < 0,
+          "button propagated through an unselected grandchild");
+    XSelectInput(display, pointerGrandchild, ButtonPressMask);
+    CHECK(convertEvent(display, &buttonEvent, &out, False) == 0 &&
+              out.xbutton.window == pointerGrandchild,
+          "propagation barrier suppressed a locally selected button");
+    XSelectInput(display, pointerGrandchild, NoEventMask);
+    SDL_zero(hintMotion);
+    hintMotion.type = SDL_MOUSEMOTION;
+    hintMotion.motion.windowID = buttonEvent.button.windowID;
+    hintMotion.motion.x = buttonEvent.button.x;
+    hintMotion.motion.y = buttonEvent.button.y;
+    CHECK(convertEvent(display, &hintMotion, &out, False) < 0,
+          "motion propagated through an unselected grandchild");
+    XEvent sentButton = {0};
+    sentButton.xbutton.type = ButtonPress;
+    sentButton.xbutton.window = pointerGrandchild;
+    CHECK(XSendEvent(display, pointerGrandchild, True, ButtonPressMask,
+                     &sentButton) &&
+              !XCheckTypedWindowEvent(display, pointerGrandchild, ButtonPress,
+                                      &out),
+          "sent button propagated through an unselected grandchild");
+    pointerBarrier.do_not_propagate_mask = KeyPressMask;
+    CHECK(XChangeWindowAttributes(display, pointerGrandchild, CWDontPropagate,
+                                  &pointerBarrier),
+          "could not change the grandchild propagation mask");
+    CHECK(convertEvent(display, &buttonEvent, &out, False) == 0 &&
+              out.xbutton.window == pointerChild,
+          "unrelated key barrier suppressed a device button");
+    CHECK(XSendEvent(display, pointerGrandchild, True, ButtonPressMask,
+                     &sentButton) &&
+              XCheckTypedWindowEvent(display, pointerGrandchild, ButtonPress,
+                                     &out),
+          "unrelated key barrier suppressed a sent button");
+    pointerBarrier.do_not_propagate_mask = NoEventMask;
+    CHECK(XChangeWindowAttributes(display, pointerGrandchild, CWDontPropagate,
+                                  &pointerBarrier) &&
+              XGetWindowAttributes(display, pointerGrandchild, &barrierAttrs) &&
+              barrierAttrs.do_not_propagate_mask == NoEventMask,
+          "clearing do-not-propagate mask did not round-trip");
     CHECK(convertEvent(display, &buttonEvent, &out, True) == 0,
           "SDL nested-child button did not convert");
     CHECK(out.type == ButtonPress && out.xbutton.window == pointerChild,
@@ -6808,10 +6996,6 @@ static int test_events(Display *display)
     CHECK((out.xbutton.state & Button1Mask) == 0,
           "nested ButtonPress state included the newly pressed button");
 
-    SDL_zero(hintMotion);
-    hintMotion.type = SDL_MOUSEMOTION;
-    hintMotion.motion.windowID =
-        SDL_GetWindowID(GET_WINDOW_STRUCT(pointerParent)->sdlWindow);
     hintMotion.motion.x = 18;
     hintMotion.motion.y = 21;
     resetPointerResolveDescentCount();
@@ -6858,6 +7042,32 @@ static int test_events(Display *display)
           "SDL post-release motion did not convert");
     CHECK((out.xmotion.state & Button1Mask) == 0,
           "SDL motion kept Button1 state after release");
+
+    XSelectInput(display, pointerChild, Button1MotionMask);
+    pointerBarrier.do_not_propagate_mask = PointerMotionMask;
+    CHECK(XChangeWindowAttributes(display, pointerGrandchild, CWDontPropagate,
+                                  &pointerBarrier),
+          "could not set drag propagation barrier");
+    buttonEvent.type = SDL_MOUSEBUTTONDOWN;
+    buttonEvent.button.x = hintMotion.motion.x;
+    buttonEvent.button.y = hintMotion.motion.y;
+    CHECK(convertEvent(display, &buttonEvent, &out, True) < 0,
+          "unselected drag press started an implicit grab");
+    CHECK(convertEvent(display, &hintMotion, &out, True) < 0,
+          "PointerMotion barrier let a held-button motion propagate");
+    pointerBarrier.do_not_propagate_mask = NoEventMask;
+    CHECK(XChangeWindowAttributes(display, pointerGrandchild, CWDontPropagate,
+                                  &pointerBarrier) &&
+              convertEvent(display, &hintMotion, &out, True) == 0 &&
+              out.xmotion.window == pointerChild &&
+              (out.xmotion.state & Button1Mask),
+          "held-button motion did not propagate after clearing the barrier");
+    buttonEvent.type = SDL_MOUSEBUTTONUP;
+    CHECK(convertEvent(display, &buttonEvent, &out, True) < 0,
+          "unselected drag release converted");
+    XSelectInput(
+        display, pointerChild,
+        ButtonPressMask | ButtonReleaseMask | PointerMotionMask | KeyPressMask);
 
     Window stalePressWindow =
         XCreateSimpleWindow(display, root, 180, 0, 30, 30, 0, 0, 0);
@@ -10155,6 +10365,187 @@ static int test_windows(Display *display)
     return 1;
 }
 
+static int test_wide_text(Display *display)
+{
+    XFontSet small =
+        XCreateFontSet(display, "*medium*-r-*--14*", NULL, NULL, NULL);
+    XFontSet large =
+        XCreateFontSet(display, "*medium*-r-*--18*", NULL, NULL, NULL);
+    CHECK(small && large, "wide text font sets did not load");
+
+    /* U+00E9 occupies one cell even though it encodes to two UTF-8 bytes. */
+    enum { CELL = 7, LARGE_CELL = 9 };
+    CHECK(XwcTextEscapement(small, L"A", 1) == CELL &&
+              XwcTextEscapement(large, L"A", 1) == LARGE_CELL,
+          "wide text fixture fonts have unexpected cell widths");
+    wchar_t wide[] = L"\u00e9A";
+    const char utf8[] =
+        "\xc3\xa9"
+        "A";
+    XRectangle wcInk, wcLogical;
+    CHECK(XmbTextEscapement(small, utf8, 3) == 3 * CELL &&
+              Xutf8TextEscapement(small, utf8, 3) == 3 * CELL,
+          "byte-oriented font-set escapement changed");
+    CHECK(XwcTextEscapement(small, wide, 2) == 2 * CELL &&
+              XwcTextExtents(small, wide, 2, &wcInk, &wcLogical) == 2 * CELL &&
+              wcInk.width == 2 * CELL && wcLogical.width == 2 * CELL,
+          "wide metrics counted UTF-8 bytes as fixed cells");
+    CHECK(XwcTextEscapement(NULL, wide, 2) == 16,
+          "fontless wide escapement should use eight pixels per character");
+    CHECK(XwcTextEscapement(small, L"\u20ac\0A", 3) == 3 * CELL,
+          "wide metrics lost a three-byte character or a length-counted NUL");
+
+    XRectangle ink[2], logical[2];
+    XRectangle expectedInk = wcInk, expectedLogical = wcLogical;
+    XRectangle firstInk = expectedInk, firstLogical = expectedLogical;
+    firstInk.width = firstLogical.width = CELL;
+    XRectangle secondInk = firstInk, secondLogical = firstLogical;
+    secondInk.x = secondLogical.x = CELL;
+    int count = -1;
+    CHECK(XwcTextPerCharExtents(small, wide, 2, ink, logical, 2, &count, &wcInk,
+                                &wcLogical) &&
+              count == 2,
+          "wide per-character extents did not report two characters");
+    CHECK(!memcmp(&ink[0], &firstInk, sizeof(firstInk)) &&
+              !memcmp(&ink[1], &secondInk, sizeof(secondInk)) &&
+              !memcmp(&logical[0], &firstLogical, sizeof(firstLogical)) &&
+              !memcmp(&logical[1], &secondLogical, sizeof(secondLogical)) &&
+              !memcmp(&wcInk, &expectedInk, sizeof(wcInk)) &&
+              !memcmp(&wcLogical, &expectedLogical, sizeof(wcLogical)),
+          "wide per-character rectangles or overall extents differ");
+    ink[0].width = ink[1].width = wcInk.width = wcLogical.width = 999;
+    CHECK(
+        !XwcTextPerCharExtents(small, wide, 2, ink, NULL, 1, &count, &wcInk,
+                               &wcLogical) &&
+            count == 2 && ink[0].width == firstInk.width &&
+            ink[1].width == 999 && wcInk.width == 999 && wcLogical.width == 999,
+        "short per-character array lost required size or wrote past capacity");
+    CHECK(XwcTextPerCharExtents(small, L"", 0, NULL, NULL, 0, &count, &wcInk,
+                                &wcLogical) &&
+              count == 0 && wcInk.width == 0 && wcInk.height == 0 &&
+              wcLogical.width == 0 && wcLogical.height == 0,
+          "empty wide run has nonempty per-character extents");
+
+    enum { LONG_RUN = SHRT_MAX / CELL + 2 };
+    wchar_t longRun[LONG_RUN];
+    XRectangle longInk[LONG_RUN];
+    wmemset(longRun, L'A', LONG_RUN);
+    CHECK(XwcTextPerCharExtents(small, longRun, LONG_RUN, longInk, NULL,
+                                LONG_RUN, &count, NULL, NULL) &&
+              count == LONG_RUN && longInk[LONG_RUN - 1].x == SHRT_MAX,
+          "wide per-character x wrapped past the XRectangle coordinate range");
+
+#if WCHAR_MAX > 0x10ffff
+    const wchar_t skipped[] = {L'\u00e9', 0x110000, L'A'};
+    XRectangle skippedLogical[3];
+    CHECK(XwcTextEscapement(small, skipped, 3) == 2 * CELL &&
+              XwcTextPerCharExtents(small, skipped, 3, NULL, skippedLogical, 3,
+                                    &count, NULL, &wcLogical) &&
+              count == 3 && skippedLogical[1].width == 0 &&
+              skippedLogical[2].x == CELL && wcLogical.width == 2 * CELL,
+          "unencodable wide character should leave a zero-width entry");
+#endif
+
+    enum { W = 96, H = 64, GLYPH_X = 5, BASELINE = 24, REF_BASELINE = 54 };
+    enum { MARKER_X = GLYPH_X + CELL + 4 + 5, IMAGE_X = 52 };
+    int screen = DefaultScreen(display);
+    Window root = DefaultRootWindow(display);
+    Pixmap wc =
+        XCreatePixmap(display, root, W, H, DefaultDepth(display, screen));
+    GC gc = XCreateGC(display, wc, 0, NULL);
+    CHECK(wc && gc, "wide text pixmap setup failed");
+    unsigned long white = WhitePixel(display, screen);
+    unsigned long black = BlackPixel(display, screen);
+    XSetForeground(display, gc, white);
+    XFillRectangle(display, wc, gc, 0, 0, W, H);
+    XSetForeground(display, gc, black);
+
+    /* Ignore the leading fontless item. The empty item changes the font and
+     * advances the drawing origin for the inherited font in the last item.
+     */
+    XwcTextItem items[] = {{wide + 1, 1, 12, NULL},
+                           {wide, 1, 3, small},
+                           {NULL, 0, 4, large},
+                           {wide + 1, 1, 5, NULL}};
+    XwcDrawText(display, wc, gc, 2, BASELINE, items, 4);
+    XGCValues gcValues;
+    CHECK(XGetGCValues(display, gc, GCFont, &gcValues) && gcValues.font == None,
+          "wide item draw left its font in the GC");
+
+    XFontStruct **fonts;
+    CHECK(XFontsOfFontSet(large, &fonts, NULL) == 1,
+          "large font set did not expose its font");
+
+    /* Standalone wide drawing uses the font set's font, not the GC's, and
+     * leaves the GC font as it found it.
+     */
+    Font gcFont = fonts[0]->fid;
+    XSetFont(display, gc, gcFont);
+    XwcDrawString(display, wc, small, gc, GLYPH_X, REF_BASELINE, wide, 1);
+    XmbDrawString(display, wc, large, gc, MARKER_X, REF_BASELINE, "A", 1);
+    XSetForeground(display, gc, white);
+    XSetBackground(display, gc, black);
+    XwcDrawImageString(display, wc, small, gc, IMAGE_X, REF_BASELINE,
+                       L"\u00e9 ", 2);
+    CHECK(
+        XGetGCValues(display, gc, GCFont, &gcValues) && gcValues.font == gcFont,
+        "standalone wide draw did not restore the GC font");
+
+    /* The GC can hold the only reference to a font the client unloaded. */
+    Font unloaded = XLoadFont(display, "fixed");
+    CHECK(unloaded != None, "could not load a font to unload");
+    XSetFont(display, gc, unloaded);
+    XUnloadFont(display, unloaded);
+    Pixmap scratch =
+        XCreatePixmap(display, root, W, H, DefaultDepth(display, screen));
+    XwcDrawString(display, scratch, small, gc, GLYPH_X, BASELINE, wide, 1);
+    CHECK(XGetGCValues(display, gc, GCFont, &gcValues) &&
+              gcValues.font == unloaded,
+          "font set draw lost the GC's unloaded font");
+    XFreePixmap(display, scratch);
+    XSetFont(display, gc, gcFont);
+
+    XImage *image = XGetImage(display, wc, 0, 0, W, H, AllPlanes, ZPixmap);
+    CHECK(image, "wide text readback failed");
+    unsigned long blank = XGetPixel(image, 0, 0);
+    int glyphPixels = 0, markerPixels = 0, imageGlyphPixels = 0;
+    for (int y = 0; y < H / 2; y++) {
+        for (int x = 0; x < W; x++) {
+            unsigned long pixel = XGetPixel(image, x, y);
+            if (x >= GLYPH_X && x < GLYPH_X + CELL)
+                glyphPixels += pixel != blank;
+            else if (x >= MARKER_X && x < MARKER_X + LARGE_CELL)
+                markerPixels += pixel != blank;
+            else
+                CHECK(pixel == blank,
+                      "wide item ink outside its expected cell");
+            if (x < IMAGE_X && y + REF_BASELINE - BASELINE < H)
+                CHECK(pixel == XGetPixel(image, x, y + REF_BASELINE - BASELINE),
+                      "wide item pixels differ at the expected positions");
+        }
+    }
+    CHECK(glyphPixels > 0 && markerPixels > 0,
+          "wide item draw did not paint both glyphs");
+    for (int y = H / 2; y < H; y++)
+        for (int x = IMAGE_X; x < IMAGE_X + CELL; x++)
+            imageGlyphPixels += XGetPixel(image, x, y) !=
+                                XGetPixel(image, IMAGE_X + 2 * CELL - 1, y);
+    /* The blank cell has the GC background and ends exactly at two cells. */
+    CHECK((XGetPixel(image, IMAGE_X + 2 * CELL - 1, REF_BASELINE - 1) &
+           0xffffff) == black &&
+              XGetPixel(image, IMAGE_X + 2 * CELL, REF_BASELINE - 1) == blank,
+          "wide image string cleared the wrong number of cells");
+    CHECK(imageGlyphPixels > 0,
+          "wide image string did not paint its multibyte glyph");
+
+    XDestroyImage(image);
+    XFreeGC(display, gc);
+    XFreePixmap(display, wc);
+    XFreeFontSet(display, large);
+    XFreeFontSet(display, small);
+    return 1;
+}
+
 static int test_fonts(Display *display)
 {
     /* The names list passed to XFreeFontInfo must follow the same caller-owned,
@@ -10934,6 +11325,30 @@ static int test_extensions(Display *display)
     CHECK(XkbQueryExtension(display, &xkbOpcode, &xkbEvent, &xkbError,
                             &xkbMajor, &xkbMinor),
           "XkbQueryExtension must report supported");
+    CHECK(XQueryExtension(display, XkbName, &major, &event, &error) &&
+              major == xkbOpcode && event == xkbEvent && error == xkbError,
+          "Generic and dedicated XKB extension codes disagree");
+
+    const char *const expected[] = {SHAPENAME, "MIT-SHM", "XTEST", XkbName};
+    int count = 0;
+    char **names = XListExtensions(display, &count);
+    CHECK(names != NULL, "XListExtensions returned NULL");
+    CHECK(count == (int) ARRAY_LENGTH(expected) && names[count] == NULL,
+          "XListExtensions returned an incorrect count or terminator");
+    for (int i = 0; i < count; i++)
+        CHECK(names[i] != NULL &&
+                  XQueryExtension(display, names[i], NULL, NULL, NULL),
+              "A listed extension did not round-trip through XQueryExtension");
+
+    for (int i = 0; i < count; i++) {
+        int matches = 0;
+        for (int j = 0; j < count; j++)
+            matches += strcmp(expected[i], names[j]) == 0;
+        CHECK(matches == 1,
+              "Expected extension missing or listed more than once");
+    }
+    CHECK(XFreeExtensionList(names) == 1, "XFreeExtensionList failed");
+    CHECK(XFreeExtensionList(NULL) == 1, "XFreeExtensionList rejected NULL");
 
     /* MIT-SHM holds the highest built-in event base; derive the bound from it
      * rather than a literal so a reserve bump cannot silently invalidate this.
@@ -12552,6 +12967,409 @@ static int test_event_serials_advance(Display *display)
     return 1;
 }
 
+static void test_reset_in_preedit_start(XIM context,
+                                        XPointer client_data,
+                                        XPointer call_data)
+{
+    (void) call_data;
+    *(char **) client_data = XmbResetIC((XIC) context);
+}
+
+static void test_destroy_ic_in_preedit_done(XIM context,
+                                            XPointer client_data,
+                                            XPointer call_data)
+{
+    (void) call_data;
+    (*(int *) client_data)++;
+    XDestroyIC((XIC) context);
+}
+
+static int test_im_reset(Display *display)
+{
+    CHECK(!XDisplayOfIM(NULL) && !XLocaleOfIM(NULL) && !XIMOfIC(NULL) &&
+              !XmbResetIC(NULL) && !XwcResetIC(NULL) && !Xutf8ResetIC(NULL),
+          "IM accessors or reset rejected null input");
+
+    char *savedLocale = strdup(setlocale(LC_CTYPE, NULL));
+    CHECK(savedLocale, "could not save LC_CTYPE");
+    setlocale(LC_CTYPE, "C");
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    const char *locale = setlocale(LC_CTYPE, "C.UTF-8");
+    if (!locale)
+        locale = setlocale(LC_CTYPE, "en_US.UTF-8");
+    if (!locale)
+        locale = setlocale(LC_CTYPE, NULL);
+    XIM other = XOpenIM(display, NULL, NULL, NULL);
+    Bool otherLocaleMatches =
+        other && XLocaleOfIM(other) && !strcmp(XLocaleOfIM(other), locale);
+    Bool localeRestored = setlocale(LC_CTYPE, savedLocale) != NULL;
+    free(savedLocale);
+    CHECK(localeRestored, "could not restore LC_CTYPE");
+    CHECK(im && other && im != other && otherLocaleMatches &&
+              XDisplayOfIM(im) == display && XDisplayOfIM(other) == display &&
+              XLocaleOfIM(im) && !strcmp(XLocaleOfIM(im), "C"),
+          "IM did not keep its opening locale and display");
+
+    int done = 0;
+    XIMCallback doneCb = {(XPointer) &done, test_preedit_start_done_callback};
+    XVaNestedList attributes =
+        XVaCreateNestedList(0, XNPreeditDoneCallback, &doneCb, NULL);
+    CHECK(attributes, "could not allocate reset callback attributes");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditCallbacks | XIMStatusNothing,
+                       XNPreeditAttributes, attributes, NULL);
+    XIC otherIC = XCreateIC(other, XNInputStyle,
+                            XIMPreeditNothing | XIMStatusNothing, NULL);
+    XFree(attributes);
+    CHECK(ic && otherIC && XIMOfIC(ic) == im && XIMOfIC(otherIC) == other,
+          "IC did not keep its owning IM");
+    XSetICFocus(ic);
+
+    SDL_Event committed;
+    set_text_input_event(&committed, "\xc3\xa9");
+    XEvent event;
+    CHECK(convertEvent(display, &committed, &event, True) == 0 &&
+              event.type == KeyPress && event.xkey.keycode == 0,
+          "reset test could not queue committed IM text");
+
+    const char pending[] = "\xe4\xbd\xa0\xe5\xa5\xbd";
+    SDL_Event editing;
+    SDL_zero(editing);
+    editing.type = SDL_TEXTEDITING;
+    XC_SET_EDITING_EVENT(editing, pending);
+    XEvent ignored;
+    CHECK(convertEvent(display, &editing, &ignored, True) == -1,
+          "reset test could not set preedit");
+
+    /* Keep both a converted commit and one still in SDL's queue across reset,
+     * while discarding a stale composition update in the same queue.
+     */
+    XSync(display, True);
+    CHECK(SDL_PushEvent(&editing) > 0, "could not queue stale preedit");
+    set_text_input_event(&committed, "\xc3\xb1");
+    CHECK(SDL_PushEvent(&committed) > 0, "could not queue text before reset");
+    CHECK(!XmbResetIC(otherIC) && SDL_HasEvent(SDL_TEXTEDITING),
+          "reset of an unfocused IC touched the focused IC's preedit");
+
+    CHECK(XCloseIM(other), "XCloseIM reported failure");
+    CHECK(!XIMOfIC(otherIC) && XIMOfIC(ic) == im,
+          "closing an IM did not detach just its own IC");
+    XSetICFocus(otherIC);
+    XDestroyIC(otherIC);
+
+    char *mb = XmbResetIC(ic);
+    CHECK(mb && !strcmp(mb, pending) && done == 1,
+          "multibyte reset did not return and clear pending preedit");
+    XFree(mb);
+    CHECK(!XmbResetIC(ic) && !XwcResetIC(ic) && done == 1,
+          "empty reset repeated the prior preedit or done callback");
+    CHECK(inputMethodHasActiveTextInput(),
+          "reset disabled focused IC text input");
+
+    char committedText[4];
+    Status status;
+    CHECK(Xutf8LookupString(ic, &event.xkey, committedText,
+                            sizeof(committedText), NULL, &status) == 2 &&
+              status == XLookupChars && !memcmp(committedText, "\xc3\xa9", 2),
+          "reset or unrelated close discarded an existing IM commit");
+    CHECK(XCheckTypedEvent(display, KeyPress, &event) &&
+              XmbLookupString(ic, &event.xkey, committedText,
+                              sizeof(committedText), NULL, &status) == 2 &&
+              status == XLookupChars && !memcmp(committedText, "\xc3\xb1", 2) &&
+              done == 1,
+          "reset lost queued SDL text or revived stale preedit");
+
+    CHECK(convertEvent(display, &editing, &ignored, True) == -1,
+          "wide reset test could not set preedit");
+    wchar_t *wide = XwcResetIC(ic);
+    CHECK(wide && !wcscmp(wide, L"\u4f60\u597d") && done == 2,
+          "wide reset did not return and clear the Unicode preedit");
+    XFree(wide);
+
+    int doneBefore = done;
+
+    /* A commit already queued completes the composition, so reset must not
+     * return it a second time.
+     */
+    XSync(display, True);
+    CHECK(convertEvent(display, &editing, &ignored, True) == -1,
+          "queued-commit test could not set preedit");
+    SDL_Event cleared = editing;
+    XC_SET_EDITING_EVENT(cleared, "");
+    CHECK(SDL_PushEvent(&cleared) > 0 && SDL_PushEvent(&committed) > 0,
+          "could not queue a commit before reset");
+    CHECK(!XmbResetIC(ic), "reset returned a composition already committed");
+    CHECK(XCheckTypedEvent(display, KeyPress, &event) &&
+              Xutf8LookupString(ic, &event.xkey, committedText,
+                                sizeof(committedText), NULL, &status) == 2 &&
+              !memcmp(committedText, "\xc3\xb1", 2),
+          "reset lost the commit that completed the composition");
+
+#if defined(__linux__) && !defined(LIBX11_COMPAT_SDL3)
+    /* The commit can sit behind more updates than one peek used to read. */
+    XSync(display, True);
+    CHECK(convertEvent(display, &editing, &ignored, True) == -1,
+          "long-queue test could not set preedit");
+    if (push_native_sdl_event(&editing)) {
+        for (int i = 0; i < 70; i++)
+            CHECK(push_native_sdl_event(&editing), "could not queue an update");
+        CHECK(push_native_sdl_event(&cleared) &&
+                  push_native_sdl_event(&committed),
+              "could not queue a commit behind the updates");
+        CHECK(!XmbResetIC(ic),
+              "reset missed a commit queued behind many updates");
+        while (XCheckTypedEvent(display, KeyPress, &event))
+            ;
+    }
+#endif
+
+#if defined(__linux__) && !defined(LIBX11_COMPAT_SDL3)
+    /* Moving the focused IC to another window restarts host text input. */
+    Window client = XCreateSimpleWindow(display, DefaultRootWindow(display), 0,
+                                        0, 40, 40, 0, 0, 0);
+    CHECK(client && XMapWindow(display, client), "could not map IM client");
+    XSync(display, True);
+    if (push_native_sdl_event(&committed)) {
+        CHECK(!XSetICValues(ic, XNClientWindow, client, NULL),
+              "could not move the IC to another window");
+        CHECK(
+            XCheckTypedEvent(display, KeyPress, &event) &&
+                Xutf8LookupString(ic, &event.xkey, committedText,
+                                  sizeof(committedText), NULL, &status) == 2 &&
+                !memcmp(committedText, "\xc3\xb1", 2),
+            "moving the IC dropped queued text");
+    }
+    XDestroyWindow(display, client);
+
+    /* Losing focus stops host text input, which must not take along what was
+     * typed before.
+     */
+    XSync(display, True);
+    if (push_native_sdl_event(&committed)) {
+        XUnsetICFocus(ic);
+        CHECK(
+            XCheckTypedEvent(display, KeyPress, &event) &&
+                Xutf8LookupString(ic, &event.xkey, committedText,
+                                  sizeof(committedText), NULL, &status) == 2 &&
+                !memcmp(committedText, "\xc3\xb1", 2),
+            "unsetting IC focus dropped queued text");
+        XSetICFocus(ic);
+    }
+#endif
+
+    /* A key and its commit queued before focus left arrive once, as they would
+     * have with focus kept. Text queued afterwards is not the IC's.
+     */
+    XSync(display, True);
+    SDL_Event typedKey;
+    SDL_zero(typedKey);
+    typedKey.type = SDL_KEYDOWN;
+    XC_EVENT_SET_KEYSYM(&typedKey, SDLK_q);
+    XC_EVENT_SET_KEYMOD(&typedKey, 0);
+    XC_EVENT_SET_KEY_PRESSED(&typedKey, True);
+    SDL_Event typedText = committed;
+    XC_SET_TEXT_EVENT(typedText, "q");
+    CHECK(SDL_PushEvent(&typedKey) > 0 && SDL_PushEvent(&typedText) > 0,
+          "could not queue a key and its commit");
+    XUnsetICFocus(ic);
+    CHECK(XCheckTypedEvent(display, KeyPress, &event) &&
+              Xutf8LookupString(ic, &event.xkey, committedText,
+                                sizeof(committedText), NULL, &status) == 1 &&
+              committedText[0] == 'q',
+          "unsetting IC focus lost the queued commit of a key");
+    CHECK(!XCheckTypedEvent(display, KeyPress, &event),
+          "a key typed before focus left arrived twice");
+    SDL_Delay(2);
+    SDL_Event lateText = typedText;
+    lateText.common.timestamp = 0;
+    CHECK(SDL_PushEvent(&lateText) > 0, "could not queue late text");
+    CHECK(!XCheckTypedEvent(display, KeyPress, &event),
+          "text typed after focus left reached the input method");
+    XSetICFocus(ic);
+    done = doneBefore;
+
+    /* Reset from a preedit callback while another editing update is in the same
+     * drained batch. That stale update must never restart preedit.
+     */
+    char *reentered = NULL;
+    XIMCallback startCb = {(XPointer) &reentered, test_reset_in_preedit_start};
+    attributes = XVaCreateNestedList(0, XNPreeditStartCallback, &startCb, NULL);
+    CHECK(attributes, "could not allocate reentrant reset callbacks");
+    CHECK(!XSetICValues(ic, XNPreeditAttributes, attributes, NULL),
+          "could not install reentrant reset callbacks");
+    XFree(attributes);
+    CHECK(SDL_PushEvent(&editing) > 0 && SDL_PushEvent(&editing) > 0 &&
+              SDL_PushEvent(&committed) > 0,
+          "could not queue reentrant preedit updates and text");
+    CHECK(XCheckTypedEvent(display, KeyPress, &event) && reentered &&
+              !strcmp(reentered, pending) && done == 3,
+          "reentrant reset revived stale preedit or lost a batched commit");
+    CHECK(XLookupString(&event.xkey, committedText, sizeof(committedText), NULL,
+                        NULL) == 2 &&
+              !memcmp(committedText, "\xc3\xb1", 2),
+          "reentrant reset changed the batched commit");
+    XFree(reentered);
+    reentered = NULL;
+
+    /* The string returned by reset survives destruction in the done callback.
+     */
+    doneCb.callback = test_destroy_ic_in_preedit_done;
+    attributes = XVaCreateNestedList(0, XNPreeditDoneCallback, &doneCb, NULL);
+    CHECK(attributes, "could not allocate teardown callback attributes");
+    CHECK(!XSetICValues(ic, XNPreeditAttributes, attributes, NULL),
+          "could not install teardown callback");
+    XFree(attributes);
+    CHECK(convertEvent(display, &editing, &ignored, True) == -1 && reentered &&
+              !strcmp(reentered, pending) && done == 4,
+          "reentrant reset did not clear preedit before destroying its IC");
+    XFree(reentered);
+    XCloseIM(im);
+    return 1;
+}
+
+static void test_refocus_in_preedit_done(XIM context,
+                                         XPointer client_data,
+                                         XPointer call_data)
+{
+    (void) context;
+    (void) call_data;
+    XSetICFocus((XIC) client_data);
+}
+
+static int test_im_commit_ownership(Display *display)
+{
+    XIM first = XOpenIM(display, NULL, NULL, NULL);
+    XIM second = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(first && second, "could not open two IMs");
+    XIMStyle style = XIMPreeditNothing | XIMStatusNothing;
+    XIC sibling = XCreateIC(first, XNInputStyle, style, NULL);
+    XIC other = XCreateIC(second, XNInputStyle, style, NULL);
+    XIMCallback done = {(XPointer) other, test_refocus_in_preedit_done};
+    XVaNestedList attributes =
+        XVaCreateNestedList(0, XNPreeditDoneCallback, &done, NULL);
+    CHECK(attributes, "could not allocate focus-switch callback attributes");
+    XIC owner =
+        XCreateIC(first, XNInputStyle, XIMPreeditCallbacks | XIMStatusNothing,
+                  XNPreeditAttributes, attributes, NULL);
+    XFree(attributes);
+    CHECK(owner && sibling && other, "could not create ownership test ICs");
+    XSync(display, True);
+
+    /* Text queued before focus moves straight to another method's IC is still
+     * the first method's.
+     */
+    XSetICFocus(sibling);
+    SDL_Event early;
+    set_text_input_event(&early, "early");
+    CHECK(SDL_PushEvent(&early) > 0, "could not queue text before refocus");
+    SDL_Delay(2);
+    XSetICFocus(other);
+    SDL_Delay(2);
+    XSetICFocus(sibling);
+    XEvent earlyKey;
+    char earlyBytes[8];
+    Status earlyStatus;
+    CHECK(XCheckTypedEvent(display, KeyPress, &earlyKey) &&
+              Xutf8LookupString(sibling, &earlyKey.xkey, earlyBytes,
+                                sizeof(earlyBytes), NULL, &earlyStatus) == 5 &&
+              !memcmp(earlyBytes, "early", 5),
+          "refocus handed queued text to the next input method");
+    XSync(display, True);
+
+    /* A commit still queued for the first method does not complete what the
+     * second one is composing.
+     */
+    SDL_Event stale;
+    SDL_zero(stale);
+    stale.type = SDL_TEXTEDITING;
+    XC_SET_EDITING_EVENT(stale, "");
+    CHECK(SDL_PushEvent(&stale) > 0, "could not queue a stale clear");
+    set_text_input_event(&early, "stale");
+    CHECK(SDL_PushEvent(&early) > 0, "could not queue a stale commit");
+    SDL_Delay(2);
+    XSetICFocus(other);
+    SDL_Event composing = stale;
+    XC_SET_EDITING_EVENT(composing, "mine");
+    XEvent ignored;
+    CHECK(convertEvent(display, &composing, &ignored, True) == -1,
+          "could not set the second method's preedit");
+    char *mine = XmbResetIC(other);
+    CHECK(mine && !strcmp(mine, "mine"),
+          "another method's queued commit discarded this preedit");
+    XFree(mine);
+    XEvent leftover;
+    while (XCheckTypedEvent(display, KeyPress, &leftover))
+        ;
+    XSetICFocus(owner);
+
+    SDL_Event text;
+    set_text_input_event(&text, "purged");
+    CHECK(SDL_PushEvent(&text) > 0, "could not queue first IM's commit");
+    XEvent purged;
+    CHECK(XCheckTypedEvent(display, KeyPress, &purged),
+          "first IM's commit did not produce a KeyPress");
+
+    SDL_Event editing;
+    SDL_zero(editing);
+    editing.type = SDL_TEXTEDITING;
+    XC_SET_EDITING_EVENT(editing, "preedit");
+    set_text_input_event(&text, "\xc3\xa9");
+    CHECK(SDL_PushEvent(&editing) > 0 && SDL_PushEvent(&text) > 0,
+          "could not queue preedit and commit for focus-switch callback");
+    XEvent switched;
+    CHECK(XCheckTypedEvent(display, KeyPress, &switched),
+          "commit with focus-switch callback did not produce a KeyPress");
+
+    char bytes[8];
+    wchar_t wide[8];
+    Status status;
+    CHECK(Xutf8LookupString(other, &switched.xkey, bytes, sizeof(bytes), NULL,
+                            &status) == 0 &&
+              status == XLookupNone &&
+              XmbLookupString(other, &switched.xkey, bytes, sizeof(bytes), NULL,
+                              &status) == 0 &&
+              status == XLookupNone &&
+              XwcLookupString(other, &switched.xkey, wide, ARRAY_LENGTH(wide),
+                              NULL, &status) == 0 &&
+              status == XLookupNone &&
+              Xutf8LookupString(NULL, &switched.xkey, bytes, sizeof(bytes),
+                                NULL, &status) == 0 &&
+              status == XLookupNone,
+          "a lookup without the commit's IM returned text");
+    CHECK(
+        XwcLookupString(sibling, &switched.xkey, wide, 0, NULL, &status) == 1 &&
+            status == XBufferOverflow &&
+            XwcLookupString(sibling, &switched.xkey, wide, ARRAY_LENGTH(wide),
+                            NULL, &status) == 1 &&
+            status == XLookupChars && wide[0] == L'\u00e9',
+        "same-IM lookup lost the commit across refocus or overflow");
+
+    /* The done callback focused the second IM. Its commit must survive closing
+     * the first IM, while even the legacy event-only lookup loses access to the
+     * purged first IM's commit.
+     */
+    set_text_input_event(&text, "kept");
+    CHECK(SDL_PushEvent(&text) > 0, "could not queue second IM's commit");
+    XEvent kept;
+    CHECK(XCheckTypedEvent(display, KeyPress, &kept),
+          "second IM's commit did not produce a KeyPress");
+    XCloseIM(first);
+    CHECK(XLookupString(&purged.xkey, bytes, sizeof(bytes), NULL, NULL) == 0 &&
+              XmbLookupString(owner, &kept.xkey, bytes, sizeof(bytes), NULL,
+                              &status) == 0 &&
+              status == XLookupNone,
+          "closed IM retained a commit or its orphan IC could look up text");
+    CHECK(Xutf8LookupString(other, &kept.xkey, bytes, sizeof(bytes), NULL,
+                            &status) == 4 &&
+              status == XLookupChars && !memcmp(bytes, "kept", 4),
+          "closing one IM erased another IM's commit");
+
+    XDestroyIC(owner);
+    XDestroyIC(sibling);
+    XDestroyIC(other);
+    XCloseIM(second);
+    return 1;
+}
+
 static int test_input_methods(Display *display)
 {
     XIM im = XOpenIM(display, NULL, NULL, NULL);
@@ -13130,10 +13948,12 @@ static int test_input_methods(Display *display)
         /* The same rule on SDL's live queue, read by XNextEvent one event at a
          * time: Option keyup, a plain key and its commit are queued behind the
          * Option keydown, and that commit belongs to the plain key. A batch
-         * converted before leaves no tail behind for a lone keydown.
+         * converted before leaves no tail behind for a lone keydown. XNextEvent
+         * returns whatever is first, so nothing of any type may be left over
+         * from earlier checks, converted or not.
          */
-        while (XCheckTypedEvent(display, KeyPress, &batched))
-            ;
+        while (XPending(display))
+            XNextEvent(display, &batched);
         SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
         SDL_PushEvent(&keyEvent);
         SDL_Event optionUp = keyEvent;
@@ -13146,9 +13966,9 @@ static int test_input_methods(Display *display)
         CHECK(batched.type == KeyPress && batched.xkey.keycode == SDLK_l &&
                   (batched.xkey.state & Mod1Mask),
               "XNextEvent lost the Option chord to the commit of a later key");
+        while (XPending(display))
+            XNextEvent(display, &batched);
         SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
-        while (XCheckTypedEvent(display, KeyPress, &batched))
-            ;
         SDL_PushEvent(&keyEvent);
         XNextEvent(display, &batched);
         CHECK(batched.type == KeyPress && batched.xkey.keycode == SDLK_l &&
@@ -16915,6 +17735,7 @@ int main(void)
     run_test("images", test_images);
     run_test("path_accelerator", test_path_accelerator);
     run_test("regions", test_regions);
+    run_test("send_event_propagation", test_send_event_propagation);
     run_test("events", test_events);
     run_test("event_window_gravity", test_event_window_gravity);
     run_test("grab_release_on_unviewable", test_grab_release_on_unviewable);
@@ -16925,6 +17746,7 @@ int main(void)
     run_test("suppressed_show_echo_reports_no_event",
              test_suppressed_show_echo_reports_no_event);
     run_test("fonts", test_fonts);
+    run_test("wide_text", test_wide_text);
     run_test("contexts", test_contexts);
     run_test("extensions", test_extensions);
     run_test("selection", test_selection);
@@ -16958,6 +17780,8 @@ int main(void)
              test_preedit_preserves_client_content);
     run_test("event_serials_advance", test_event_serials_advance);
     run_test("input_methods", test_input_methods);
+    run_test("im_reset", test_im_reset);
+    run_test("im_commit_ownership", test_im_commit_ownership);
     run_test("defaults", test_defaults);
     run_test("shape_mask", test_shape_mask);
     run_test("shape_mask_intersection", test_shape_mask_intersection);

@@ -849,3 +849,63 @@ int XGetWindowProperty(Display *display,
     }
     return Success;
 }
+
+/* The protocol reserves contiguous atoms for the eight screen-0 cut buffers. */
+enum { CUT_BUFFER_COUNT = 8 };
+
+int XStoreBuffer(Display *display, const char *bytes, int nbytes, int buffer)
+{
+    if (!display || buffer < 0 || buffer >= CUT_BUFFER_COUNT ||
+        (!bytes && nbytes > 0))
+        return 0;
+    return XChangeProperty(
+        display, RootWindow(display, 0), XA_CUT_BUFFER0 + buffer, XA_STRING, 8,
+        PropModeReplace, (const unsigned char *) bytes, nbytes);
+}
+
+int XStoreBytes(Display *display, const char *bytes, int nbytes)
+{
+    return XStoreBuffer(display, bytes, nbytes, 0);
+}
+
+char *XFetchBuffer(Display *display, int *nbytes, int buffer)
+{
+    if (nbytes)
+        *nbytes = 0;
+    if (!display || buffer < 0 || buffer >= CUT_BUFFER_COUNT)
+        return NULL;
+
+    Atom type;
+    int format;
+    unsigned long count, remaining;
+    unsigned char *data = NULL;
+    int status = XGetWindowProperty(display, RootWindow(display, 0),
+                                    XA_CUT_BUFFER0 + buffer, 0,
+                                    INT_MAX / 4L + 1, False, XA_STRING, &type,
+                                    &format, &count, &remaining, &data);
+    /* libX11 also accepts STRING/16 and reports its item count. */
+    if (status != Success || type != XA_STRING ||
+        (format != 8 && format != 16) || remaining || count > INT_MAX) {
+        XFree(data);
+        return NULL;
+    }
+    if (nbytes)
+        *nbytes = (int) count;
+    return (char *) data;
+}
+
+char *XFetchBytes(Display *display, int *nbytes)
+{
+    return XFetchBuffer(display, nbytes, 0);
+}
+
+int XRotateBuffers(Display *display, int rotate)
+{
+    if (!display)
+        return 0;
+    Atom properties[CUT_BUFFER_COUNT];
+    for (int i = 0; i < CUT_BUFFER_COUNT; ++i)
+        properties[i] = XA_CUT_BUFFER0 + i;
+    return XRotateWindowProperties(display, RootWindow(display, 0), properties,
+                                   CUT_BUFFER_COUNT, rotate);
+}

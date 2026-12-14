@@ -166,6 +166,7 @@ XFree
 XFreeColormap
 XFreeColors
 XFreeCursor
+XFreeExtensionList
 XFreeFont
 XFreeFontInfo
 XFreeFontNames
@@ -249,6 +250,7 @@ XKeysymToString
 XKillClient
 XLastKnownRequestProcessed
 XListDepths
+XListExtensions
 XListFonts
 XListFontsWithInfo
 XListHosts
@@ -644,6 +646,7 @@ XwcDrawText
 XwcFreeStringList
 XwcLookupString
 XwcResetIC
+Xutf8ResetIC
 XwcTextEscapement
 XwcTextExtents
 XwcTextListToTextProperty

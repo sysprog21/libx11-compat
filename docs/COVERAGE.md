@@ -108,6 +108,31 @@ libX11-compat with small patch sets. Xt's event loop already blocks via
 poll(Display->fd) (the event pipe). Xaw is covered transitively (Xt + Xpm + Xmu);
 its widgets are exercised by Xfig, so Xaw-specific risk rides on TK5 (Xpm shape).
 
-Derived from the WARN_UNIMPLEMENTED list in src/missing.c (about 112 stubs). Many are
+Derived from the WARN_UNIMPLEMENTED list in src/missing.c. Many are
 by-design no-ops in a serverless, in-process-WM model; their warnings pollute any
 replay missing-call gate.
+
+### Requests accepted by design
+
+These Xlib calls intentionally succeed without server-side effects in the
+in-process display. They emit no unimplemented-call diagnostic.
+
+| API | Behavior |
+| --- | --- |
+| `XSetScreenSaver`, `XActivateScreenSaver` | Return success. Screen saver settings and activation are managed by the host. |
+| `XAddHost`, `XRemoveHost`, `XEnableAccessControl`, `XSetAccessControl` | Return success. The in-process display has no host access list. |
+| `XKillClient` | Returns success. The display has no remote clients to disconnect. |
+| `XFlushGC` | Returns immediately. GC changes are applied in-process. |
+| `XSetIconSizes` | Returns success. The host window manager controls supported icon sizes. |
+| `XChangeSaveSet`, `XAddToSaveSet`, `XRemoveFromSaveSet` | Return success. There is no X server connection whose teardown would reparent windows. |
+
+Two capability queries also answer silently. `XGetScreenSaver` succeeds and
+reports a disabled screen saver. `XExtendedMaxRequestSize` returns zero to
+report that BIG-REQUESTS is unavailable.
+
+### Keyboard mapping changes
+
+The SDL keyboard and modifier mappings are fixed. `XSetModifierMapping`
+returns the Xlib failure status `MappingFailed`. `XChangeKeyboardMapping`
+and `XRebindKeysym` return `BadImplementation` directly as a shim-specific
+failure status.
