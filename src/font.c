@@ -3294,7 +3294,7 @@ static Bool renderFixedBitmapText(Drawable drawable,
 
     GraphicContext *gContext = GET_GC(gc);
     unsigned long foreground = colorWithOpaqueDefault(gContext->foreground);
-    applySdlDrawState(renderer, gc, SDL_BLENDMODE_NONE, foreground);
+    applySdlDrawState(renderer, gc, foreground);
 
     /* When realizeTopLevelWindow promotes a window to physical pixels the core
      * metrics reported for the fixed aliases are HiDPI-scaled, so the embedded
@@ -3753,7 +3753,7 @@ static int drawImageString(Display *display,
         }
     }
     SDL_Rect background = {x, y - ascent, width, ascent + descent};
-    applySdlDrawState(renderer, gc, SDL_BLENDMODE_NONE, gContext->background);
+    applySdlDrawState(renderer, gc, gContext->background);
     ShapeGuard sg;
     shapeGuardBegin(&sg, drawable, renderer, &background);
     int clipCount = getGcClipIterationCount(gc, drawable);

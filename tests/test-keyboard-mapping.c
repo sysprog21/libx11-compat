@@ -46,6 +46,15 @@ int main(void)
 
     CHECK(XGetKeyboardMapping(d, a, INT_MAX, &per) == NULL, "INT_MAX count");
 
+    /* Scancode keys have keycodes from 128 up and must not also appear at the
+     * low byte of their SDL keycode.
+     */
+    CHECK(XKeycodeToKeysym(d, 12, 0) != XK_Find, "phantom XK_Find");
+    CHECK(XKeycodeToKeysym(d, 'A', 0) != XK_F8, "phantom XK_F8");
+    KeyCode find = XKeysymToKeycode(d, XK_Find);
+    CHECK(find >= 128 && XKeycodeToKeysym(d, find, 0) == XK_Find,
+          "XK_Find round trip");
+
     CHECK(XKeycodeToKeysym(d, a, 0) == XK_a, "level0");
     CHECK(XKeycodeToKeysym(d, a, 1) == XK_A, "level1");
     CHECK(XKeycodeToKeysym(d, a, 2) == NoSymbol, "level2");

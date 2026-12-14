@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "sdl-compat.h"
+#include "gc.h"
 #include "resource-types.h"
 #include "window.h"
 
@@ -135,6 +136,12 @@ SDL_Surface *getRenderSurfaceRect(SDL_Renderer *renderer,
  * dirty cycle.
  */
 SDL_Surface *getPixmapSurfaceRect(Pixmap pixmap, const SDL_Rect *source);
+
+/* True when the GC overwrites whole pixels of d: GXcopy under a plane mask that
+ * covers its depth, and on a bitmap a foreground the renderer stores as the bit
+ * it means. Anything else needs the software raster path.
+ */
+Bool gcIsPlainCopy(const GraphicContext *gContext, Drawable d);
 
 /* Paint rectangles in the GC fill style (tile, stipple or solid). Returns
  * False when a tiled fill could not be drawn (allocation or readback failure).
@@ -305,14 +312,11 @@ void freeTextStamps(void);
 /* Single-slot (renderer, gc, generation) cache. The shim is single threaded and
  * tends to issue runs of draw calls against one renderer with the same GC, so a
  * one-deep cache catches most redundant pushes. applySdlDrawState pushes the
- * requested blend mode + color only when the cached state diverges;
- * invalidateGcStateCache is called from XFreeGC so stale GC pointers don't fool
- * a future generation match.
+ * color and SDL_BLENDMODE_NONE (core X drawing never blends) only when the
+ * cached state diverges; invalidateGcStateCache is called from XFreeGC so stale
+ * GC pointers don't fool a future generation match.
  */
-void applySdlDrawState(SDL_Renderer *renderer,
-                       GC gc,
-                       SDL_BlendMode blendMode,
-                       unsigned long color);
+void applySdlDrawState(SDL_Renderer *renderer, GC gc, unsigned long color);
 void invalidateGcStateCache(GC gc);
 
 /* XClearArea with an extra exceptChild: that mapped child of w is not clipped
