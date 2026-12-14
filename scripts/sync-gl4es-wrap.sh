@@ -54,7 +54,10 @@ files="$*"
 status=0
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"; rm -f "$dest"/.sync.* 2>/dev/null' EXIT INT TERM
+# make runs one sync per file in parallel against one cache directory, so clean
+# up only this process's temporary file, never another's.
+tmp=
+trap 'rm -rf "$work"; rm -f "$tmp"' EXIT INT TERM
 
 # Fetch $1 to $work/raw. Fetch to a file, not through a pipe: curl -f fails on any
 # HTTP/network error, and only a non-piped command lets set -e catch it before we
