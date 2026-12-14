@@ -951,10 +951,18 @@ def _restage_subdir(staging_root: Path, subdir: str) -> int:
     counts = _stage_indexed(staging_root, entries, patch=True)
     for staged, count in sorted(counts.items()):
         print(
-            f"  STAGE   {count} upstream source(s) -> {staging_root / staged}",
+            f"  STAGE   {count} upstream source(s) -> {_shown(staging_root / staged)}",
             file=sys.stderr,
         )
     return 0
+
+
+def _shown(path: Path) -> str:
+    """Name a path in progress output, relative to the repository if inside."""
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
 
 
 def _staged_files_present(staging_root: Path, dest: Path) -> bool:
@@ -1030,17 +1038,17 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     (dest / MANIFEST_NAME).write_text("\n".join(sorted(manifest)) + "\n")
     stamp.write_text(token)
     print(
-        f"  STAGE   {len(index)} upstream header(s) -> {dest}",
+        f"  STAGE   {len(index)} upstream header(s) -> {_shown(dest)}",
         file=sys.stderr,
     )
     for subdir, count in sorted(src_counts.items()):
         print(
-            f"  STAGE   {count} upstream source(s) -> {staging_root / subdir}",
+            f"  STAGE   {count} upstream source(s) -> {_shown(staging_root / subdir)}",
             file=sys.stderr,
         )
     for subdir, count in sorted(util_counts.items()):
         print(
-            f"  STAGE   {count} upstream util file(s) -> {staging_root / subdir}",
+            f"  STAGE   {count} upstream util file(s) -> {_shown(staging_root / subdir)}",
             file=sys.stderr,
         )
     return 0
