@@ -82,6 +82,7 @@ Bool postReparentUnmapNotify(Display *display,
                              Window oldParent);
 Bool enqueueEvent(Display *display, Window eventWindow, void *event);
 void discardQueuedEventsForWindow(Display *display, Window window);
+void discardAllQueuedEvents(Display *display);
 Bool postCrossingEvent(Display *display,
                        Window window,
                        int type,

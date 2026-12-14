@@ -39,7 +39,21 @@ static struct {
 } departures[4];
 static int departureCount = 0;
 static Bool handlingPreedit = False;
-static XIC deferredPreeditReset = NULL;
+
+/* The latest preedit update that arrived while a callback was running, to be
+ * applied once it returns. A NULL text clears the composition.
+ */
+static XIC deferredPreeditIC = NULL;
+static char *deferredPreeditText = NULL;
+static int deferredPreeditCaret = 0;
+
+static void deferPreedit(XIC ic, const char *text, int caret)
+{
+    free(deferredPreeditText);
+    deferredPreeditText = text && *text ? strdup(text) : NULL;
+    deferredPreeditCaret = caret;
+    deferredPreeditIC = ic;
+}
 
 /* Committed IM strings awaiting a lookup, keyed by a unique id the synthetic
  * KeyPress carries in xkey.subwindow. There is one host IME, but each commit
@@ -290,8 +304,8 @@ static void discardPreedit(_XIC *ic)
     ic->preeditText = NULL;
     ic->preeditActive = False;
     ic->preeditLength = 0;
-    if (deferredPreeditReset == (XIC) ic)
-        deferredPreeditReset = NULL;
+    if (deferredPreeditIC == (XIC) ic)
+        deferredPreeditIC = NULL;
 }
 
 /* Text already queued for this IC is still its method's once focus leaves. */
@@ -332,9 +346,10 @@ void inputMethodUnsetFocus(XIC inputConnection)
     if (inputConnection && focusedInputConnection != inputConnection)
         return;
 
-    /* If that clear was a reentrant no-op (we were called from inside a preedit
-     * callback), preeditActive may still be set; clear it so the IC is not
-     * stuck mid-preedit and skipping its start callback when focused again.
+    /* If that clear was only deferred (we were called from inside a preedit
+     * callback), preeditActive may still be set; clear it, which also voids the
+     * deferred update, so the IC is not stuck mid-preedit and skipping its
+     * start callback when focused again.
      */
     if (focusedInputConnection)
         discardPreedit(GET_XIC_STRUCT(focusedInputConnection));
@@ -631,18 +646,32 @@ void inputMethodHandlePreedit(const char *text, int caret)
     /* A preedit callback may unfocus or XDestroyIC its IC, and both route back
      * through inputMethodUnsetFocus -> inputMethodHandlePreedit("", 0), which
      * would re-fire the callbacks and recurse. Run the body at most one level
-     * deep; the nested clear is redundant because teardown already drops focus.
+     * deep and apply a nested update afterwards. It can also come from a
+     * callback that drains events, as XSync does, and dropping a commit's clear
+     * would strand the composition. Teardown drops focus, which voids it.
      */
-    if (handlingPreedit)
+    if (handlingPreedit) {
+        deferPreedit(focusedInputConnection, text, caret);
         return;
+    }
     handlingPreedit = True;
     handlePreeditImpl(text, caret);
-    if (deferredPreeditReset &&
-        deferredPreeditReset == focusedInputConnection) {
-        deferredPreeditReset = NULL;
-        handlePreeditImpl("", 0);
+
+    /* Applying one can raise the next. Each normally comes from a queued event,
+     * so the bound only stops a callback that feeds itself.
+     */
+    for (int round = 0; round < 16 && deferredPreeditIC &&
+                        deferredPreeditIC == focusedInputConnection;
+         round++) {
+        char *nested = deferredPreeditText;
+        deferredPreeditText = NULL;
+        deferredPreeditIC = NULL;
+        handlePreeditImpl(nested, deferredPreeditCaret);
+        free(nested);
     }
-    deferredPreeditReset = NULL;
+    free(deferredPreeditText);
+    deferredPreeditText = NULL;
+    deferredPreeditIC = NULL;
     handlingPreedit = False;
 }
 
@@ -675,12 +704,8 @@ char *XmbResetIC(XIC inputConnection)
         if (focusedInputConnection != inputConnection)
             return text;
         inputMethodDiscardQueuedPreedit();
-        if (hadPreedit) {
-            if (handlingPreedit)
-                deferredPreeditReset = inputConnection;
-            else
-                inputMethodHandlePreedit("", 0);
-        }
+        if (hadPreedit)
+            inputMethodHandlePreedit("", 0);
     }
     return text;
 }

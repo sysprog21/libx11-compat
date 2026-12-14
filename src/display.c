@@ -911,8 +911,9 @@ int XBell(Display *display, int percent)
 int XSync(Display *display, Bool discard)
 {
     // https://tronche.com/gui/x/xlib/event-handling/XSync.html
-    // WARN_UNIMPLEMENTED;
     drawWindowDataToScreen();
+    if (discard)
+        discardAllQueuedEvents(display);
     return 1;
 }
 
