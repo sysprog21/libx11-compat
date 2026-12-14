@@ -12994,9 +12994,16 @@ static void test_sync_in_preedit_draw(XIM context,
     XSync(XDisplayOfIM(XIMOfIC((XIC) context)), True);
 }
 
-static void *sync_discard_off_thread(void *display)
+typedef struct {
+    Display *display;
+    SDL_atomic_t done;
+} SyncDiscardWorker;
+
+static void *sync_discard_off_thread(void *arg)
 {
-    XSync(display, True);
+    SyncDiscardWorker *job = arg;
+    XSync(job->display, True);
+    SDL_AtomicSet(&job->done, 1);
     return NULL;
 }
 
@@ -13004,6 +13011,12 @@ static int sync_discard_xcb_owns(Display *display)
 {
     (void) display;
     return 1;
+}
+
+static Bool connection_readable(Display *display)
+{
+    struct pollfd wake = {ConnectionNumber(display), POLLIN, 0};
+    return poll(&wake, 1, 0) == 1;
 }
 
 static int test_sync_discard(Display *display)
@@ -13041,8 +13054,8 @@ static int test_sync_discard(Display *display)
     CHECK(XEventsQueued(display, QueuedAlready) == 0,
           "sync: XSync discard left converted events");
     CHECK(XPending(display) == 0, "sync: XSync discard left queued events");
-    struct pollfd wake = {ConnectionNumber(display), POLLIN, 0};
-    CHECK(poll(&wake, 1, 0) == 0, "sync: XSync discard left the pipe readable");
+    CHECK(!connection_readable(display),
+          "sync: XSync discard left the pipe readable");
 
     CHECK(XSendEvent(display, win, False, NoEventMask, &message),
           "sync: XSendEvent after discard failed");
@@ -13050,26 +13063,33 @@ static int test_sync_discard(Display *display)
     CHECK(XCheckTypedEvent(display, ClientMessage, &next),
           "sync: no delivery after discard");
 
-    /* SDL's queue is shared, so it is left alone while another display is open,
-     * and a thread that is not the event thread must not convert from it.
-     */
-    Display *other = XOpenDisplay(NULL);
-    CHECK(other, "sync: second XOpenDisplay failed");
-    CHECK(XSendEvent(display, win, False, NoEventMask, &message),
-          "sync: XSendEvent with two displays failed");
-    XSync(other, True);
-    CHECK(XCheckTypedEvent(display, ClientMessage, &next),
-          "sync: discard on one display took another's event");
-    XCloseDisplay(other);
-
+    /* A worker's discard runs on the event thread, at its next drain. */
     CHECK(XSendEvent(display, win, False, NoEventMask, &message),
           "sync: XSendEvent before worker sync failed");
+    SyncDiscardWorker job = {display, {0}};
     pthread_t worker;
-    CHECK(!pthread_create(&worker, NULL, sync_discard_off_thread, display),
+    CHECK(!pthread_create(&worker, NULL, sync_discard_off_thread, &job),
           "sync: could not start worker");
+    while (!SDL_AtomicGet(&job.done)) {
+        XPending(display);
+        SDL_Delay(1);
+    }
     pthread_join(worker, NULL);
-    CHECK(XCheckTypedEvent(display, ClientMessage, &next),
-          "sync: discard off the event thread converted SDL events");
+    CHECK(!XCheckTypedEvent(display, ClientMessage, &next),
+          "sync: discard from a worker left the event queued");
+
+    /* Discarding a put-back copy leaves the text the original still names. */
+    set_text_input_event(&commit, "kept");
+    CHECK(SDL_PushEvent(&commit) > 0, "sync: could not queue kept text");
+    CHECK(XCheckTypedEvent(display, KeyPress, &next), "sync: no commit event");
+    XPutBackEvent(display, &next);
+    XSync(display, True);
+    char text[16];
+    Status status;
+    int length =
+        XmbLookupString(ic, &next.xkey, text, sizeof(text), NULL, &status);
+    CHECK(length == 4 && !memcmp(text, "kept", 4),
+          "sync: discarding a put-back copy released the original's text");
 
     /* A callback that syncs while its batch is being converted also drops the
      * events behind it in that batch.
@@ -13154,6 +13174,122 @@ static int test_sync_discard(Display *display)
 
     XDestroyIC(ic);
     XCloseIM(im);
+    XDestroyWindow(display, win);
+    XSync(display, True);
+    return 1;
+}
+
+static Bool take_message(Display *display, long tag)
+{
+    XEvent event;
+    return XCheckTypedEvent(display, ClientMessage, &event) &&
+           event.xclient.data.l[0] == tag && event.xany.display == display;
+}
+
+static Bool send_message(Display *from, Window to, long tag)
+{
+    XEvent message = make_event(ClientMessage, to);
+    message.xclient.data.l[0] = tag;
+    return XSendEvent(from, to, False, NoEventMask, &message) != 0;
+}
+
+/* SDL has one event queue for every display, so each event has to find the one
+ * it is for, whichever drains it.
+ */
+static int test_event_ownership(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None, "owner: window creation failed");
+    XSync(display, True);
+
+    /* Opening or closing another display loses nothing. */
+    CHECK(send_message(display, win, 1), "owner: send failed");
+    Display *other = XOpenDisplay(NULL);
+    CHECK(other, "owner: second XOpenDisplay failed");
+    CHECK(take_message(display, 1), "owner: opening a display lost an event");
+    CHECK(send_message(display, win, 2), "owner: send failed");
+    XCloseDisplay(other);
+    CHECK(take_message(display, 2), "owner: closing a display lost an event");
+
+    other = XOpenDisplay(NULL);
+    CHECK(other, "owner: reopen failed");
+    Window theirs = XCreateSimpleWindow(other, root, 0, 0, 32, 32, 0, 0, 0);
+    CHECK(theirs != None, "owner: second window creation failed");
+    XSync(other, True);
+    XSync(display, True);
+
+    /* Another display's drains keep it, and leave its own to it. */
+    XEvent event;
+    CHECK(send_message(display, win, 3), "owner: send failed");
+    CHECK(!XCheckTypedEvent(other, ClientMessage, &event),
+          "owner: the wrong display took an event");
+    CHECK(connection_readable(display), "owner: owner was not woken");
+    CHECK(!connection_readable(other),
+          "owner: an event woke a display it is not for");
+    CHECK(take_message(display, 3), "owner: event lost to another drain");
+
+    CHECK(send_message(display, win, 4) && send_message(display, theirs, 5),
+          "owner: send failed");
+    XNextEvent(other, &event);
+    CHECK(event.type == ClientMessage && event.xclient.data.l[0] == 5 &&
+              event.xany.display == other,
+          "owner: XNextEvent returned another display's event");
+    CHECK(take_message(display, 4), "owner: XNextEvent dropped an event");
+
+    /* Discard and window teardown touch only what is theirs. */
+    CHECK(send_message(display, win, 6) && send_message(display, theirs, 7),
+          "owner: send failed");
+    XSync(other, True);
+    CHECK(take_message(display, 6), "owner: discard took another's event");
+    CHECK(!take_message(other, 7), "owner: discard left its own event");
+    CHECK(send_message(display, win, 8) && send_message(display, theirs, 9),
+          "owner: send failed");
+    XSync(display, True);
+    CHECK(take_message(other, 9), "owner: discard took the other's event");
+    CHECK(!take_message(display, 8), "owner: discard left an event behind");
+    CHECK(send_message(display, win, 10), "owner: send failed");
+    XDestroyWindow(other, theirs);
+    CHECK(take_message(display, 10), "owner: teardown took another's event");
+
+    /* The display that selects a window's events gets them. */
+    XSelectInput(other, win, ExposureMask);
+    XMapWindow(display, win);
+    XSync(other, True);
+    XSync(display, True);
+    XClearArea(display, win, 0, 0, 0, 0, True);
+    CHECK(!XCheckTypedEvent(display, Expose, &event) &&
+              XCheckTypedEvent(other, Expose, &event) &&
+              event.xany.display == other,
+          "owner: Expose did not go to the selecting display");
+
+    /* Counting without reading still leaves another's events out. */
+    theirs = XCreateSimpleWindow(other, root, 0, 0, 32, 32, 0, 0, 0);
+    CHECK(theirs != None, "owner: third window creation failed");
+    XSync(other, True);
+    XSync(display, True);
+    CHECK(send_message(display, theirs, 12), "owner: send failed");
+    CHECK(XEventsQueued(display, QueuedAlready) == 0,
+          "owner: QueuedAlready counted another display's event");
+    CHECK(take_message(other, 12), "owner: counting lost an event");
+
+    /* A closed display's events and claims go with it. */
+    CHECK(send_message(display, theirs, 13), "owner: send failed");
+    XCloseDisplay(other);
+    CHECK(!connection_readable(display),
+          "owner: a closed display's event left the pipe readable");
+    CHECK(XEventsQueued(display, QueuedAlready) == 0,
+          "owner: a closed display's event is still counted");
+    CHECK(!XCheckTypedEvent(display, ClientMessage, &event),
+          "owner: a closed display's event was delivered to another");
+    XClearArea(display, win, 0, 0, 0, 0, True);
+    CHECK(XCheckTypedEvent(display, Expose, &event) &&
+              event.xany.display == display,
+          "owner: a closed display still claimed the window");
+    XSelectInput(display, win, ExposureMask);
+    XSync(display, True);
+    CHECK(send_message(display, win, 11), "owner: send after close failed");
+    CHECK(take_message(display, 11), "owner: no delivery after close");
     XDestroyWindow(display, win);
     XSync(display, True);
     return 1;
@@ -17972,6 +18108,7 @@ int main(void)
              test_preedit_preserves_client_content);
     run_test("event_serials_advance", test_event_serials_advance);
     run_test("sync_discard", test_sync_discard);
+    run_test("event_ownership", test_event_ownership);
     run_test("input_methods", test_input_methods);
     run_test("im_reset", test_im_reset);
     run_test("im_commit_ownership", test_im_commit_ownership);

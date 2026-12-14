@@ -48,6 +48,13 @@ typedef enum {
 } MapState;
 
 typedef struct {
+    /* Which display receives this window's events: the last one to select a
+     * mask on it, else the one that created it, as eventDisplayId values. A
+     * closed display's id matches nothing. eventMask is one per window, not one
+     * per client as in X.
+     */
+    unsigned int creator;
+    unsigned int selector;
     /* Parent window of this window, never NULL (except SCREEN_WINDOW). */
     Window parent;
     /* List of children */

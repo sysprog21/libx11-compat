@@ -50,10 +50,6 @@ EM_JS(int, popBrowserDomQueue, (int *item), {
 #include "state-snapshot.h"
 #include "timeline.h"
 
-static int eventFds[2] = {-1, -1};
-#define READ_EVENT_FD eventFds[0]
-#define WRITE_EVENT_FD eventFds[1]
-
 /* Idle-wait yield for the blocking event entries (XNextEvent, XWindowEvent,
  * XIfEvent, XMaskEvent). On native this is a 1 ms sleep. In the browser a
  * synchronous busy-wait would freeze the tab, so an unmodified app must yield
@@ -100,23 +96,22 @@ static void bumpEventSerial(void)
 {
     __atomic_add_fetch(&lastEventSerial, 1, __ATOMIC_RELAXED);
 }
-static SDL_mutex *eventQueueLengthLock = NULL;
+static SDL_mutex *wakeLock = NULL;
 
 /* Concurrency: SDL invokes onSdlEvent on its own event thread while Xlib API
  * entries run on the application thread. Each shared piece of state has its own
  * mutex; helper wrappers tolerate a NULL lock so static initializers and
- * pre-init code do not deadlock. The locks are created in initEventPipe and
- * destroyed when the last display closes. These fine-grained locks are always
+ * pre-init code do not deadlock. The locks are created in initEventPipe and,
+ * except wakeLock, destroyed when the last display closes. They are always
  * active (the SDL event thread races the app thread regardless of
  * XInitThreads); only the coarse LockDisplay is XInitThreads-gated.
  *
  * Lock order (outermost first); acquire only left-to-right, never the reverse:
- *   LockDisplay > eventPipeGlobalLock > trackedDisplaysLock
- *     > { putBackEventsLock, eventQueueLengthLock, activePointerWindowLock }
- * Those three are leaves and are never held at the same time (each is taken and
- * released within a single helper). onSdlEvent (the SDL-thread producer) takes
- * only eventQueueLengthLock and never LockDisplay, which is what keeps the
- * coarse lock off the SDL thread and the whole order acyclic.
+ *   LockDisplay > eventPipeGlobalLock > putBackEventsLock > wakeLock
+ * activePointerWindowLock is never held with the last two. wakeLock is a true
+ * leaf: onSdlEvent takes it with SDL's watcher lock held, and a client
+ * predicate, which runs under putBackEventsLock, can push an SDL event. So
+ * onSdlEvent takes nothing else, never LockDisplay.
  *
  * The T2 off-main-thread dispatch adds two more, both below LockDisplay and
  * never inverting it: LockDisplay is now the DisplayLock monitor in
@@ -128,7 +123,6 @@ static SDL_mutex *eventQueueLengthLock = NULL;
  * ownership id is a lock-free atomic and takes no part in the order.
  */
 static SDL_mutex *putBackEventsLock = NULL;
-static SDL_mutex *trackedDisplaysLock = NULL;
 static SDL_mutex *activePointerWindowLock = NULL;
 
 /* Tracks whether the pump-wake timer has an outstanding, not-yet-consumed byte
@@ -139,7 +133,29 @@ static SDL_mutex *activePointerWindowLock = NULL;
  */
 static SDL_atomic_t pumpWakePending = {0};
 static SDL_TimerID xtWakeTimer = 0;
+
+/* An open display and its wake pipe, whose read end is ConnectionNumber. The
+ * pipe holds one byte per queued event: those converted for this display, plus
+ * all of SDL's queue, whose owners are not known until conversion.
+ */
+typedef struct {
+    Display *display;
+    int readFd, writeFd;
+
+    /* Never reused, unlike the pointer, so a window's claim dies with its
+     * display.
+     */
+    unsigned int id;
+    /* discardCount when XSync last discarded this display's events. */
+    unsigned int discardedAt;
+} TrackedDisplay;
 static Array trackedDisplays = {NULL, 0, 0};
+static unsigned int lastDisplayId, discardCount;
+
+static Bool isTrackedDisplay(Display *display);
+static void lockWake(void);
+static void unlockWake(void);
+static Uint32 getInternalEventType(void);
 
 #if SDL_VERSION_ATLEAST(2, 0, 18)
 static COMPAT_THREAD_LOCAL float wheelPreciseX = 0.0f, wheelPreciseY = 0.0f;
@@ -164,18 +180,6 @@ static void unlockPutBackEvents(void)
     if (putBackEventsLock)
         SDL_UnlockMutex(putBackEventsLock);
 }
-static void lockTrackedDisplays(void)
-{
-    if (trackedDisplaysLock)
-        SDL_LockMutex(trackedDisplaysLock);
-}
-
-static void unlockTrackedDisplays(void)
-{
-    if (trackedDisplaysLock)
-        SDL_UnlockMutex(trackedDisplaysLock);
-}
-
 static void lockActivePointerWindow(void)
 {
     if (activePointerWindowLock)
@@ -242,33 +246,47 @@ Bool libx11CompatOnMainEventThread(void)
     return onMainEventThread();
 }
 
-/* The pump-wake timer (xtWakeTimerCallback) writes a single byte to the event
- * pipe to unblock a client blocked in poll(ConnectionNumber) so the main thread
- * can pump SDL/Cocoa events. That byte is tracked by pumpWakePending,
- * independently of the SDL event queue and the qlen accounting; consume it
+/* Write count wake bytes into the event pipe in buffer-sized chunks, stopping
+ * early if a short or failed write signals the pipe is full. Does no locking;
+ * callers that pair it with a qlen change hold wakeLock.
+ */
+static void writePipeWakeBytes(int fd, int count)
+{
+    char buffer[64];
+    memset(buffer, 'e', sizeof(buffer));
+    while (count > 0) {
+        size_t chunk = (size_t) count;
+        if (chunk > sizeof(buffer))
+            chunk = sizeof(buffer);
+        ssize_t written = write(fd, buffer, chunk);
+        if (written <= 0)
+            break;
+        count -= (int) written;
+    }
+}
+
+/* The pump-wake timer (xtWakeTimerCallback) writes a byte to every event pipe
+ * to unblock a client blocked in poll(ConnectionNumber) so the main thread can
+ * pump SDL/Cocoa events. Those bytes are tracked by pumpWakePending,
+ * independently of the SDL event queue and the qlen accounting; consume them
  * here, on the main thread once the pump has run, so poll() blocks again
- * instead of spinning.
- *
- * Ordering is deliberate: the timer sets pumpWakePending (0 to 1) before it
- * writes the byte, so read the byte first and only clear the flag when the read
- * actually removed it. Clearing the flag before reading would leave an
- * untracked byte behind in this interleaving: the consumer clears the flag and
- * sees an empty non-blocking pipe (EAGAIN) in the window after the timer set
- * the flag but before it wrote, then the timer's write lands with the flag
- * already 0, so the byte is never drained and keeps ConnectionNumber
- * permanently readable (a busy-spin). A failed read leaves the flag set so a
- * later call drains the byte once the write lands. This is safe because the
- * timer is the only producer and the main thread the only consumer, and the
- * timer cannot re-arm (CAS 0 to 1) while the flag is still 1.
+ * instead of spinning. The timer sets the flag and writes under
+ * wakeLock, so holding it here never sees one without the other.
  */
 static void consumePumpWakeByte(void)
 {
-    if (READ_EVENT_FD < 0 || !SDL_AtomicGet(&pumpWakePending))
+    if (!SDL_AtomicGet(&pumpWakePending))
         return;
-    char buffer;
-    if (read(READ_EVENT_FD, &buffer, sizeof(buffer)) ==
-        (ssize_t) sizeof(buffer))
-        SDL_AtomicSet(&pumpWakePending, 0);
+    lockWake();
+    if (SDL_AtomicCAS(&pumpWakePending, 1, 0)) {
+        for (size_t i = 0; i < trackedDisplays.length; i++) {
+            TrackedDisplay *tracked = trackedDisplays.array[i];
+            char buffer;
+            ssize_t got = read(tracked->readFd, &buffer, sizeof(buffer));
+            (void) got;
+        }
+    }
+    unlockWake();
 }
 
 void pumpEventsSafe(void)
@@ -318,7 +336,7 @@ static Uint32 xtWakeTimerCallback(XC_TIMER_CALLBACK_PARAMS)
     /* macOS/Cocoa (and every SDL video backend) requires the event loop to be
      * serviced on the main thread via SDL_PumpEvents, which libx11-compat only
      * runs when the client re-enters an Xlib API. This timer periodically wakes
-     * a client blocked in poll(ConnectionNumber) by writing one byte to the
+     * a client blocked in poll(ConnectionNumber) by writing one byte to each
      * event pipe, so the main thread returns from poll() and pumps.
      *
      * The wake byte is tracked with pumpWakePending rather than routed through
@@ -330,14 +348,14 @@ static Uint32 xtWakeTimerCallback(XC_TIMER_CALLBACK_PARAMS)
      * while otherwise rendering correctly). A dedicated pipe byte keeps the
      * wake independent of SDL's queue accounting; pumpEventsSafe() consumes it.
      */
-    if (WRITE_EVENT_FD < 0)
-        return interval;
-
+    lockWake();
     if (SDL_AtomicCAS(&pumpWakePending, 0, 1)) {
-        char buffer = 'e';
-        if (write(WRITE_EVENT_FD, &buffer, sizeof(buffer)) != sizeof(buffer))
-            SDL_AtomicSet(&pumpWakePending, 0);
+        for (size_t i = 0; i < trackedDisplays.length; i++) {
+            TrackedDisplay *tracked = trackedDisplays.array[i];
+            writePipeWakeBytes(tracked->writeFd, 1);
+        }
     }
+    unlockWake();
     return interval;
 }
 
@@ -358,6 +376,8 @@ typedef struct PutBackEvent {
      * leave this False so the timeline still sees them when consumed.
      */
     Bool alreadyTapped;
+    /* A copy XPutBackEvent was given; the client still holds the original. */
+    Bool fromClient;
     struct PutBackEvent *next;
 } PutBackEvent;
 
@@ -367,7 +387,19 @@ static void updateWindowRenderTargets(Display *display);
 static XC_EVENTFILTER_RET onSdlEvent(void *userdata, SDL_Event *event);
 static Bool getEventQueueLength(int *qlen);
 static int countPutBackEvents(Display *display);
-static Bool enqueuePutBackEvent(Display *display, const XEvent *event);
+static long eventMaskForType(int type);
+static Display *windowEventOwner(Window window, long mask, Display *fallback);
+static Display *eventOwner(int type, Window window, Display *requester);
+static int convertSdlEvent(Display *display,
+                           SDL_Event *sdlEvent,
+                           XEvent *xEvent,
+                           Bool freeInternalEvents,
+                           const SDL_Event *behind,
+                           int behindCount);
+static Bool enqueuePutBackEvent(Display *display,
+                                const XEvent *event,
+                                Bool alreadyTapped,
+                                Bool fromClient);
 static Bool appendPutBackEvent(Display *display, const XEvent *event);
 int convertEventBehind(Display *display,
                        SDL_Event *sdlEvent,
@@ -404,170 +436,165 @@ static int sdlPeepEventsForXlibDrain(SDL_Event *events,
  * list. Both file descriptors are non-blocking after initEventPipe so a full or
  * empty pipe never stalls the event loop on a slow client or a phantom qlen.
  */
-static void lockEventQueueLength(void)
+/* Guards trackedDisplays, each Display's qlen and the wake pipes. */
+static void lockWake(void)
 {
-    if (eventQueueLengthLock)
-        SDL_LockMutex(eventQueueLengthLock);
+    if (wakeLock)
+        SDL_LockMutex(wakeLock);
 }
 
-static void unlockEventQueueLength(void)
+static void unlockWake(void)
 {
-    if (eventQueueLengthLock)
-        SDL_UnlockMutex(eventQueueLengthLock);
+    if (wakeLock)
+        SDL_UnlockMutex(wakeLock);
 }
 
 static int displayEventQueueLength(Display *display)
 {
-    lockEventQueueLength();
+    lockWake();
     int qlen = GET_DISPLAY(display)->qlen;
-    unlockEventQueueLength();
+    unlockWake();
     return qlen;
 }
 
-static void setDisplayEventQueueLength(Display *display, int qlen)
-{
-    lockEventQueueLength();
-    GET_DISPLAY(display)->qlen = qlen < 0 ? 0 : qlen;
-    unlockEventQueueLength();
-}
-
-static void discardPipeWakeups(void)
+static void discardPipeWakeups(int fd)
 {
     char buffer[64];
-    while (read(READ_EVENT_FD, buffer, sizeof(buffer)) > 0)
+    while (read(fd, buffer, sizeof(buffer)) > 0)
         ; /* drain */
 }
 
-/* Write count wake bytes into the event pipe in buffer-sized chunks, stopping
- * early if a short or failed write signals the pipe is full. Does no locking;
- * callers hold eventQueueLengthLock across the discard-then-rewrite.
+/* The caller holds wakeLock. */
+static TrackedDisplay *findTrackedDisplay(Display *display)
+{
+    for (size_t i = 0; i < trackedDisplays.length; i++) {
+        TrackedDisplay *tracked = trackedDisplays.array[i];
+        if (tracked->display == display)
+            return tracked;
+    }
+    return NULL;
+}
+
+/* Rewrite every display's pipe and qlen from what is queued. */
+static Bool reconcileEventWakeups(void)
+{
+    int sdlQueued = 0;
+    if (!getEventQueueLength(&sdlQueued))
+        return False;
+
+    /* wakeLock keeps onSdlEvent out for the whole rewrite; the put-back lock
+     * comes first to keep it a leaf. Emptying the pipes also drops any
+     * pump-wake bytes, so clear their flag or the timer cannot re-arm and
+     * pumpEventsSafe() would read a real event's byte instead.
+     */
+    lockPutBackEvents();
+    lockWake();
+    for (size_t i = 0; i < trackedDisplays.length; i++) {
+        TrackedDisplay *tracked = trackedDisplays.array[i];
+        int queued = countPutBackEvents(tracked->display) + sdlQueued;
+        discardPipeWakeups(tracked->readFd);
+        writePipeWakeBytes(tracked->writeFd, queued);
+        GET_DISPLAY(tracked->display)->qlen = queued;
+    }
+    SDL_AtomicSet(&pumpWakePending, 0);
+    unlockWake();
+    unlockPutBackEvents();
+    return True;
+}
+
+/* Reconcile after a drain if this display's count has drifted. */
+static void reconcileStaleEventWakeups(Display *display)
+{
+    int sdlQueued = 0;
+    if (!getEventQueueLength(&sdlQueued))
+        return;
+    if (displayEventQueueLength(display) !=
+        countPutBackEvents(display) + sdlQueued)
+        reconcileEventWakeups();
+}
+
+/* The wake-pipe byte and the qlen counter move together under wakeLock, which
+ * the caller of these two holds. Both fds are non-blocking, so holding the lock
+ * across the write/read never stalls.
  */
-static void writePipeWakeBytes(int count)
+static void addWake(TrackedDisplay *tracked)
+{
+    writePipeWakeBytes(tracked->writeFd, 1);
+    GET_DISPLAY(tracked->display)->qlen++;
+}
+
+static void removeWakes(TrackedDisplay *tracked, int count)
 {
     char buffer[64];
-    memset(buffer, 'e', sizeof(buffer));
-    while (count > 0) {
-        size_t chunk = (size_t) count;
-        if (chunk > sizeof(buffer))
-            chunk = sizeof(buffer);
-        ssize_t written = write(WRITE_EVENT_FD, buffer, chunk);
-        if (written <= 0)
+    for (int left = count; left > 0;) {
+        size_t chunk =
+            (size_t) left < sizeof(buffer) ? (size_t) left : sizeof(buffer);
+        ssize_t got = read(tracked->readFd, buffer, chunk);
+        if (got <= 0)
             break;
-        count -= (int) written;
+        left -= (int) got;
     }
+    int qlen = GET_DISPLAY(tracked->display)->qlen - count;
+    GET_DISPLAY(tracked->display)->qlen = qlen < 0 ? 0 : qlen;
 }
 
-static void resetEventWakeups(Display *display, int qlen)
+/* One event converted for this display entered or left its put-back queue. */
+static void addDisplayWake(Display *display)
 {
-    /* Hold eventQueueLengthLock across the whole discard-then-rewrite so it is
-     * atomic against a concurrent ENQUEUE/READ producer (onSdlEvent), which
-     * takes the same lock: the reconcile can no longer discard a wake byte the
-     * producer just wrote or overwrite the matching qlen++ mid-flight. qlen is
-     * set directly here rather than via setDisplayEventQueueLength, which would
-     * re-lock the non-recursive mutex.
-     */
-    lockEventQueueLength();
-    discardPipeWakeups();
-
-    /* discardPipeWakeups() emptied the pipe, so any outstanding pump-wake byte
-     * is gone too; clear its flag so the timer can re-arm and pumpEventsSafe()
-     * does not later read a real-event byte in its place.
-     */
-    SDL_AtomicSet(&pumpWakePending, 0);
-    writePipeWakeBytes(qlen);
-    GET_DISPLAY(display)->qlen = qlen < 0 ? 0 : qlen;
-    unlockEventQueueLength();
+    lockWake();
+    TrackedDisplay *tracked = findTrackedDisplay(display);
+    if (tracked)
+        addWake(tracked);
+    unlockWake();
 }
 
-/* The wake-pipe byte and the qlen counter are mutated together under
- * eventQueueLengthLock so the pair moves atomically against resetEventWakeups'
- * discard-then-rewrite, which takes the same lock. Both fds are non-blocking,
- * so holding the lock across the write/read never stalls.
- */
-#define ENQUEUE_EVENT_IN_PIPE(display)                       \
-    do {                                                     \
-        lockEventQueueLength();                              \
-        char _b = 'e';                                       \
-        ssize_t _w = write(WRITE_EVENT_FD, &_b, sizeof(_b)); \
-        (void) _w;                                           \
-        GET_DISPLAY(display)->qlen++;                        \
-        unlockEventQueueLength();                            \
-    } while (0)
-#define READ_EVENT_IN_PIPE(display)                        \
-    do {                                                   \
-        lockEventQueueLength();                            \
-        char _b;                                           \
-        ssize_t _r = read(READ_EVENT_FD, &_b, sizeof(_b)); \
-        (void) _r;                                         \
-        if (GET_DISPLAY(display)->qlen > 0)                \
-            GET_DISPLAY(display)->qlen--;                  \
-        unlockEventQueueLength();                          \
-    } while (0)
+static void removeDisplayWake(Display *display)
+{
+    lockWake();
+    TrackedDisplay *tracked = findTrackedDisplay(display);
+    if (tracked)
+        removeWakes(tracked, 1);
+    unlockWake();
+}
+
+/* One event entered or left SDL's queue, which every display counts. */
+static void addSdlWake(void)
+{
+    lockWake();
+    for (size_t i = 0; i < trackedDisplays.length; i++)
+        addWake(trackedDisplays.array[i]);
+    unlockWake();
+}
+
+static void removeSdlWakes(int count)
+{
+    lockWake();
+    for (size_t i = 0; i < trackedDisplays.length; i++)
+        removeWakes(trackedDisplays.array[i], count);
+    unlockWake();
+}
 
 void libx11CompatSideQueueEventRemoved(SDL_EventFilter filter, void *userdata)
 {
     if (filter != onSdlEvent)
         return;
 
-    Display *display = (Display *) userdata;
-    if (!display)
-        return;
-
-    lockTrackedDisplays();
-    Bool tracked = findInArray(&trackedDisplays, display) >= 0;
-    unlockTrackedDisplays();
-    if (tracked)
-        READ_EVENT_IN_PIPE(display);
+    (void) userdata;
+    removeSdlWakes(1);
 }
 
 void wakeEventPipeForExternalEvent(Display *display)
 {
     (void) display;
-    if (WRITE_EVENT_FD < 0)
-        return;
-
 #ifdef __EMSCRIPTEN__
     wasmExternalWakeCount++;
 #endif
 
-    int sdlQueued = 0;
-    Bool haveSdlQueued = getEventQueueLength(&sdlQueued);
-    int maxDesiredQlen = 0;
-
-    /* SDL has one process-wide event queue, but Xt/Motif may have multiple
-     * Display handles alive and the one running XtAppNextEvent is not
-     * necessarily the Display passed to XTest. Wake every tracked display so
-     * whichever client loop polls first sees the synthetic input promptly.
+    /* Every display is woken, so whichever client loop polls first sees the
+     * input, whether or not it is the Display passed to XTest.
      */
-    lockTrackedDisplays();
-    for (size_t i = 0; i < trackedDisplays.length; i++) {
-        Display *target = trackedDisplays.array[i];
-        if (!target)
-            continue;
-
-        if (haveSdlQueued) {
-            int desiredQlen = countPutBackEvents(target) + sdlQueued;
-            if (desiredQlen > maxDesiredQlen)
-                maxDesiredQlen = desiredQlen;
-            setDisplayEventQueueLength(target, desiredQlen);
-        } else {
-            ENQUEUE_EVENT_IN_PIPE(target);
-        }
-    }
-    unlockTrackedDisplays();
-
-    if (haveSdlQueued) {
-        /* Same serialization as resetEventWakeups: hold eventQueueLengthLock
-         * across the discard-then-rewrite so it is atomic against a concurrent
-         * ENQUEUE/READ producer (onSdlEvent), which takes the same lock. The
-         * per-display setDisplayEventQueueLength calls above are already
-         * locked; only this shared-pipe rewrite needed it.
-         */
-        lockEventQueueLength();
-        discardPipeWakeups();
-        writePipeWakeBytes(maxDesiredQlen);
-        unlockEventQueueLength();
-    }
+    if (!reconcileEventWakeups())
+        addSdlWake();
 }
 
 #ifdef __EMSCRIPTEN__
@@ -577,6 +604,41 @@ int libx11CompatExternalWakeCount(void)
     return wasmExternalWakeCount;
 }
 #endif
+
+/* The display an event on window is for: the one selecting it, else the one
+ * that created the window. fallback covers roots nobody selected, destroyed
+ * windows and drawables that are not windows.
+ */
+static Display *windowEventOwner(Window window, long mask, Display *fallback)
+{
+    if (window == None || !IS_TYPE(window, WINDOW))
+        return fallback;
+    WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
+    Display *selector = NULL, *creator = NULL;
+    lockWake();
+    for (size_t i = 0; i < trackedDisplays.length; i++) {
+        TrackedDisplay *tracked = trackedDisplays.array[i];
+        if (tracked->id == windowStruct->selector &&
+            (windowStruct->eventMask & mask))
+            selector = tracked->display;
+        if (tracked->id == windowStruct->creator)
+            creator = tracked->display;
+    }
+    unlockWake();
+    if (selector)
+        return selector;
+    return creator ? creator : fallback;
+}
+
+/* The display an event of this type is for. Exposure from a copy and extension
+ * completions (XShm) answer the requester; the rest follow their window.
+ */
+static Display *eventOwner(int type, Window window, Display *requester)
+{
+    if (type == GraphicsExpose || type == NoExpose || type >= LASTEvent)
+        return requester;
+    return windowEventOwner(window, eventMaskForType(type), requester);
+}
 
 Bool postWmDeleteIfHandled(Display *display, Window window, Time time)
 {
@@ -752,13 +814,14 @@ static XC_EVENTFILTER_RET onSdlEvent(void *userdata, SDL_Event *event)
             }
         }
         /* Fall through to enqueue routable top-level window events. */
-        ENQUEUE_EVENT_IN_PIPE((Display *) userdata);
         break;
     }
     default:
-        ENQUEUE_EVENT_IN_PIPE((Display *) userdata);
         break;
     }
+
+    (void) userdata;
+    addSdlWake();
     return 1;
 }
 
@@ -1282,9 +1345,10 @@ static Bool getEventQueueLength(int *qlen)
     return True;
 }
 
-static Bool enqueuePutBackEventWithTap(Display *display,
-                                       const XEvent *event,
-                                       Bool alreadyTapped)
+static Bool enqueuePutBackEvent(Display *display,
+                                const XEvent *event,
+                                Bool alreadyTapped,
+                                Bool fromClient)
 {
     PutBackEvent *node = malloc(sizeof(PutBackEvent));
     if (!node) {
@@ -1295,6 +1359,7 @@ static Bool enqueuePutBackEventWithTap(Display *display,
     node->display = display;
     memcpy(&node->event, event, sizeof(XEvent));
     node->alreadyTapped = alreadyTapped;
+    node->fromClient = fromClient;
     lockPutBackEvents();
     node->next = putBackEvents;
     putBackEvents = node;
@@ -1303,13 +1368,8 @@ static Bool enqueuePutBackEventWithTap(Display *display,
     /* Match the SDL filter's pipe-byte accounting so that clients select()ing
      * on ConnectionNumber actually wake up for put-backs.
      */
-    ENQUEUE_EVENT_IN_PIPE(display);
+    addDisplayWake(display);
     return True;
-}
-
-static Bool enqueuePutBackEvent(Display *display, const XEvent *event)
-{
-    return enqueuePutBackEventWithTap(display, event, False);
 }
 
 static Bool appendPutBackEventWithTap(Display *display,
@@ -1321,9 +1381,13 @@ static Bool appendPutBackEventWithTap(Display *display,
         handleOutOfMemory(0, display, 0, 0);
         return False;
     }
+    /* The queue the event is addressed to, which need not be the drainer's. */
+    if (event->xany.display != display && isTrackedDisplay(event->xany.display))
+        display = event->xany.display;
     node->display = display;
     memcpy(&node->event, event, sizeof(XEvent));
     node->alreadyTapped = alreadyTapped;
+    node->fromClient = False;
     node->next = NULL;
 
     lockPutBackEvents();
@@ -1332,13 +1396,17 @@ static Bool appendPutBackEventWithTap(Display *display,
         link = &(*link)->next;
     *link = node;
     unlockPutBackEvents();
-    ENQUEUE_EVENT_IN_PIPE(display);
+    addDisplayWake(display);
     return True;
 }
 
 static Bool appendPutBackEvent(Display *display, const XEvent *event)
 {
-    return appendPutBackEventWithTap(display, event, False);
+    /* Events the library builds itself are addressed here. */
+    XEvent addressed = *event;
+    addressed.xany.display =
+        eventOwner(addressed.type, addressed.xany.window, display);
+    return appendPutBackEventWithTap(display, &addressed, False);
 }
 
 static void deliverPutBackEvent(Display *display,
@@ -1352,7 +1420,7 @@ static void deliverPutBackEvent(Display *display,
     /* Match the pipe byte enqueuePutBackEvent wrote so the wake-up accounting
      * stays consistent.
      */
-    READ_EVENT_IN_PIPE(display);
+    removeDisplayWake(display);
 
     /* Put-back events that bypass convertEvent's terminal tap (synthesized
      * crossings, send-event payloads) need to be tapped here so timeline JSONL
@@ -1422,10 +1490,34 @@ static void releaseDiscardedImCommit(const XEvent *event)
         inputMethodConsumePendingText((unsigned long) event->xkey.subwindow);
 }
 
-/* Counts this thread's discards, so that a conversion can tell that one ran
- * underneath it, from a preedit callback.
+/* discardCount numbers the discards, so that a conversion can tell that one ran
+ * for its display underneath it, from a preedit callback.
  */
-static COMPAT_THREAD_LOCAL unsigned int discardGeneration;
+static unsigned int currentDiscardCount(void)
+{
+    lockWake();
+    unsigned int count = discardCount;
+    unlockWake();
+    return count;
+}
+
+static void markDiscarded(Display *display)
+{
+    lockWake();
+    TrackedDisplay *tracked = findTrackedDisplay(display);
+    if (tracked)
+        tracked->discardedAt = ++discardCount;
+    unlockWake();
+}
+
+static Bool discardedSince(Display *display, unsigned int count)
+{
+    lockWake();
+    TrackedDisplay *tracked = findTrackedDisplay(display);
+    Bool discarded = tracked && tracked->discardedAt > count;
+    unlockWake();
+    return discarded;
+}
 
 static int convertDrainedEvent(Display *display,
                                SDL_Event *batch,
@@ -1444,11 +1536,11 @@ static int convertDrainedEvent(Display *display,
     DrainedEventTail tail = {batch + index + 1, count - index - 1,
                              drainedEventTail};
     drainedEventTail = &tail;
-    unsigned int generation = discardGeneration;
+    unsigned int before = currentDiscardCount();
     int result = convertEventBehind(display, &event, converted, True,
                                     tail.events, tail.count);
     drainedEventTail = tail.previous;
-    if (result == 0 && generation != discardGeneration) {
+    if (result == 0 && discardedSince(converted->xany.display, before)) {
         releaseDiscardedImCommit(converted);
         return -1;
     }
@@ -1553,10 +1645,9 @@ static int drainSdlEventsToPutBack(Display *display)
      * LockDisplay. Without it, a thread in XPending/XEventsQueued (which reach
      * here) races a thread in XCheckTypedEvent: both SDL_PeepEvents(GETEVENT)
      * the same queue, so the count one reads goes stale under the other's drain
-     * and resetEventWakeups writes the wrong number of pipe wake bytes. The
-     * lock is recursive and only live under XInitThreads, so convertEvent
-     * nesting back through here is safe and a single-threaded client pays
-     * nothing.
+     * and the reconcile writes the wrong number of pipe wake bytes. The lock is
+     * recursive and only live under XInitThreads, so convertEvent nesting back
+     * through here is safe and a single-threaded client pays nothing.
      *
      * The convertEvent loop below can run a MAIN_DISPATCH thunk (a routed Xlib
      * body, e.g. mapWindowImpl) that pumps SDL / presents, so unlike the
@@ -1577,8 +1668,7 @@ static int drainSdlEventsToPutBack(Display *display)
     getEventQueueLength(&qlen);
     if (qlen <= 0) {
         int putBackCount = countPutBackEvents(display);
-        if (displayEventQueueLength(display) > putBackCount)
-            resetEventWakeups(display, putBackCount);
+        reconcileStaleEventWakeups(display);
         UnlockDisplay(display);
         return putBackCount;
     }
@@ -1599,8 +1689,7 @@ static int drainSdlEventsToPutBack(Display *display)
         return countPutBackEvents(display);
     }
 
-    for (int i = 0; i < qlen; i++)
-        READ_EVENT_IN_PIPE(display);
+    removeSdlWakes(qlen);
     for (int i = 0; i < qlen; i++) {
         XEvent converted;
         if (convertDrainedEvent(display, events, qlen, i, &converted) == 0)
@@ -1621,12 +1710,7 @@ static int drainSdlEventsToPutBack(Display *display)
          */
         bumpEventSerial();
     }
-    int remainingSdlEvents = 0;
-    if (getEventQueueLength(&remainingSdlEvents)) {
-        int desiredQlen = countPutBackEvents(display) + remainingSdlEvents;
-        if (displayEventQueueLength(display) != desiredQlen)
-            resetEventWakeups(display, desiredQlen);
-    }
+    reconcileStaleEventWakeups(display);
 
     free(events);
     int result = countPutBackEvents(display);
@@ -1651,7 +1735,9 @@ static Bool enqueuePutBackExpose(Display *display, Window window)
     event.xexpose.y = 0;
     GET_WINDOW_DIMS(window, event.xexpose.width, event.xexpose.height);
     event.xexpose.count = 0;
-    return enqueuePutBackEvent(display, &event);
+    Display *owner = eventOwner(Expose, window, display);
+    event.xexpose.display = owner;
+    return enqueuePutBackEvent(owner, &event, False, False);
 }
 
 static void fillCrossingEvent(Display *display,
@@ -2298,28 +2384,37 @@ static Bool removeMatchingPutBackIfEvent(Display *display,
     return False;
 }
 
-/* Drop this display's already converted events, all of them for window None. */
+/* Drop already converted events: all of this display's for window None, else
+ * every display's for that window.
+ */
 static void discardPutBackEvents(Display *display, Window window)
 {
-    int removed = 0;
+    PutBackEvent *removed = NULL;
     lockPutBackEvents();
     PutBackEvent **link = &putBackEvents;
     while (*link) {
         PutBackEvent *node = *link;
-        if (node->display == display &&
-            (window == None || node->event.xany.window == window)) {
+        if (window == None ? node->display == display
+                           : node->event.xany.window == window) {
             *link = node->next;
-            releaseDiscardedImCommit(&node->event);
-            free(node);
-            removed++;
+            node->next = removed;
+            removed = node;
             continue;
         }
         link = &node->next;
     }
     unlockPutBackEvents();
 
-    while (removed-- > 0)
-        READ_EVENT_IN_PIPE(display);
+    while (removed) {
+        PutBackEvent *node = removed;
+        removed = node->next;
+
+        /* A put-back copy shares its IM commit with the client's original. */
+        if (!node->fromClient)
+            releaseDiscardedImCommit(&node->event);
+        removeDisplayWake(node->display);
+        free(node);
+    }
 }
 
 void discardQueuedEventsForWindow(Display *display, Window window)
@@ -2360,8 +2455,7 @@ void discardQueuedEventsForWindow(Display *display, Window window)
         return;
     }
 
-    for (int i = 0; i < qlen; i++)
-        READ_EVENT_IN_PIPE(display);
+    removeSdlWakes(qlen);
     for (int i = 0; i < qlen; i++) {
         XEvent converted;
         if (convertDrainedEvent(display, events, qlen, i, &converted) != 0)
@@ -2375,45 +2469,98 @@ void discardQueuedEventsForWindow(Display *display, Window window)
         }
         appendPutBackEventWithTap(display, &converted, True);
     }
-    int remainingSdlEvents = 0;
-    if (getEventQueueLength(&remainingSdlEvents)) {
-        int desiredQlen = countPutBackEvents(display) + remainingSdlEvents;
-        if (displayEventQueueLength(display) != desiredQlen)
-            resetEventWakeups(display, desiredQlen);
-    }
+    reconcileStaleEventWakeups(display);
     free(events);
     UnlockDisplay(display);
 }
 
-/* SDL_SetEventFilter only stores one (callback, userdata) pair, so the event
- * layer keeps a registry of every Display that has installed onSdlEvent. The
- * active slot always points at the most recent open; closing the active slot
- * hands it off to whichever display is still open (most-recently-opened wins)
- * instead of nulling the filter and stranding the remaining display(s). The
- * registry uses the project's dynamic Array helper so multi-display flows are
- * not silently capped at an arbitrary number of opens.
- */
-static void trackDisplay(Display *display)
+static Bool isTrackedDisplay(Display *display)
 {
-    lockTrackedDisplays();
-    if (findInArray(&trackedDisplays, display) < 0) {
-        if (!insertArray(&trackedDisplays, display)) {
-            LOG("Failed to track display %p for SDL event-filter handoff\n",
-                (void *) display);
-        }
-    }
-    unlockTrackedDisplays();
+    lockWake();
+    Bool tracked = findTrackedDisplay(display) != NULL;
+    unlockWake();
+    return tracked;
 }
 
-static void untrackDisplay(Display *display)
+unsigned int eventDisplayId(Display *display)
 {
-    lockTrackedDisplays();
-    ssize_t index = findInArray(&trackedDisplays, display);
-    if (index >= 0)
-        removeArray(&trackedDisplays, (size_t) index, True);
-    if (trackedDisplays.length == 0)
+    lockWake();
+    TrackedDisplay *tracked = findTrackedDisplay(display);
+    unsigned int id = tracked ? tracked->id : 0;
+    unlockWake();
+    return id;
+}
+
+/* Drop what XSendEvent or the library posted for a closing display: it would
+ * otherwise be readdressed, or reach a new Display at the same address.
+ */
+static XC_EVENTFILTER_RET keepPostedEvent(void *display, SDL_Event *event)
+{
+    if (event->type != getInternalEventType() ||
+        (event->user.code != INTERNAL_EVENT_CODE &&
+         event->user.code != SEND_EVENT_CODE) ||
+        ((XAnyEvent *) event->user.data1)->display != display)
+        return 1;
+    free(event->user.data1);
+    return 0;
+}
+
+/* Give display its wake pipe and register it. */
+static TrackedDisplay *trackDisplay(Display *display)
+{
+    TrackedDisplay *tracked = malloc(sizeof(*tracked));
+    int fds[2];
+    if (!tracked || pipe(fds) == -1) {
+        LOG("Could not create the event pipe: %s\n", strerror(errno));
+        free(tracked);
+        return NULL;
+    }
+
+    /* Real X11 clients select() / poll() on the connection FD then call
+     * XNextEvent in a non-blocking mode. The pipe is just a wake-up signal;
+     * reads happen inside XNextEvent itself, so make the FD non-blocking so a
+     * desynced qlen does not stall the whole event loop on a missing byte.
+     */
+    fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+    fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL) | O_NONBLOCK);
+    tracked->display = display;
+    tracked->readFd = fds[0];
+    tracked->writeFd = fds[1];
+
+    lockWake();
+    tracked->id = ++lastDisplayId;
+    tracked->discardedAt = 0;
+    Bool added = insertArray(&trackedDisplays, tracked);
+    unlockWake();
+    if (!added) {
+        LOG("Failed to track display %p\n", (void *) display);
+        close(fds[0]);
+        close(fds[1]);
+        free(tracked);
+        return NULL;
+    }
+    return tracked;
+}
+
+/* Returns how many displays remain open. */
+static size_t untrackDisplay(Display *display)
+{
+    lockWake();
+    for (size_t i = 0; i < trackedDisplays.length; i++) {
+        TrackedDisplay *tracked = trackedDisplays.array[i];
+        if (tracked->display != display)
+            continue;
+        removeArray(&trackedDisplays, i, True);
+        close(tracked->readFd);
+        close(tracked->writeFd);
+        free(tracked);
+        break;
+    }
+    size_t remaining = trackedDisplays.length;
+    if (remaining == 0)
         freeArray(&trackedDisplays);
-    unlockTrackedDisplays();
+    unlockWake();
+    return remaining;
 }
 
 /* Lazily create a named mutex slot, logging the SDL error on failure. The name
@@ -2445,48 +2592,27 @@ int initEventPipe(Display *display)
     captureMainEventThreadIfUnset();
     __atomic_store_n(&lastEventSerial, 1, __ATOMIC_RELAXED);
     SDL_AtomicLock(&eventPipeGlobalLock);
-    if (!ensureNamedMutex(&eventQueueLengthLock, "event queue") ||
+    if (!ensureNamedMutex(&wakeLock, "event wake") ||
         !ensureNamedMutex(&putBackEventsLock, "put-back events") ||
-        !ensureNamedMutex(&trackedDisplaysLock, "tracked-displays") ||
         !ensureNamedMutex(&activePointerWindowLock, "active-pointer-window")) {
         SDL_AtomicUnlock(&eventPipeGlobalLock);
         return -1;
     }
 
-    /* The eventFds globals are shared across displays. Only the first open
-     * creates the pipe; subsequent opens reuse it. Recreating it per call would
-     * leak the previous fds since closeEventPipe runs only on the final display
-     * close.
-     */
-    lockTrackedDisplays();
-    Bool isFirstDisplay = trackedDisplays.length == 0;
-    unlockTrackedDisplays();
-    if (isFirstDisplay) {
-        if (pipe(eventFds) == -1) {
-            LOG("Could not create the event pipe: %s", strerror(errno));
-            SDL_AtomicUnlock(&eventPipeGlobalLock);
-            return -1;
-        }
-
-        /* Real X11 clients select() / poll() on the connection FD then call
-         * XNextEvent in a non-blocking mode. The pipe is just a wake-up signal;
-         * reads happen inside XNextEvent itself, so make the FD non-blocking so
-         * a desynced qlen does not stall the whole event loop on a missing
-         * byte. The original spelling used F_SETFD (FD_CLOEXEC) instead of
-         * F_SETFL (O_NONBLOCK), silently leaving the FD in blocking mode.
-         */
-        int flags = fcntl(READ_EVENT_FD, F_GETFL);
-        fcntl(READ_EVENT_FD, F_SETFL, flags | O_NONBLOCK);
-        flags = fcntl(WRITE_EVENT_FD, F_GETFL);
-        fcntl(WRITE_EVENT_FD, F_SETFL, flags | O_NONBLOCK);
+    TrackedDisplay *tracked = trackDisplay(display);
+    if (!tracked) {
+        SDL_AtomicUnlock(&eventPipeGlobalLock);
+        return -1;
     }
-    int qlen;
-    getEventQueueLength(&qlen);
-    LOG("Events in queue = %d at initialisation\n", qlen);
-    for (; qlen > 0; qlen--)
-        ENQUEUE_EVENT_IN_PIPE(display);
-    SDL_SetEventFilter(onSdlEvent, display);
-    trackDisplay(display);
+    lockWake();
+    Bool isFirstDisplay = trackedDisplays.length == 1;
+    unlockWake();
+    SDL_EventFilter currentFilter = NULL;
+    void *currentUserdata = NULL;
+    SDL_GetEventFilter(&currentFilter, &currentUserdata);
+    if (currentFilter != onSdlEvent)
+        SDL_SetEventFilter(onSdlEvent, NULL);
+    reconcileEventWakeups();
     if (isFirstDisplay && xtWakeTimer == 0 && shouldStartXtWakeTimer()) {
         SDL_AtomicSet(&pumpWakePending, 0);
         xtWakeTimer = SDL_AddTimer(33, xtWakeTimerCallback, NULL);
@@ -2499,47 +2625,36 @@ int initEventPipe(Display *display)
         libx11CompatStartLiveResizeObserver();
     }
     SDL_AtomicUnlock(&eventPipeGlobalLock);
-    return READ_EVENT_FD;
+    return tracked->readFd;
 }
 
-/* Detach the SDL event filter before XCloseDisplay frees the Display.
- * SDL_SetEventFilter only tracks the latest registration, so closing a display
- * whose pointer is still installed as filter userdata leaves a dangling
- * reference; the next SDL_PumpEvents would deliver an event through onSdlEvent
- * and dereference freed memory (AddressSanitizer caught this as a
- * heap-use-after-free during test_extensions when a nested
- * XOpenDisplay/XCloseDisplay pair handed the slot off and the outer display
- * then pushed an event). When other displays remain open closeEventPipe hands
- * the slot to one of them so their event pipe keeps draining; only the final
- * close nulls the filter.
+/* Drop every reference to the Display before XCloseDisplay frees it. The SDL
+ * event filter stays installed until the last close: replacing it would discard
+ * the events other displays still have pending.
  */
 void closeEventPipe(Display *display)
 {
+    /* Keeps other displays' drains away from the window tree meanwhile. */
+    LockDisplay(display);
     SDL_AtomicLock(&eventPipeGlobalLock);
-    untrackDisplay(display);
+    SDL_FilterEvents(keepPostedEvent, display);
+    discardPutBackEvents(display, None);
+    size_t remainingDisplays = untrackDisplay(display);
+
+    /* The others still count the SDL events just filtered out. */
+    if (remainingDisplays > 0)
+        reconcileEventWakeups();
+
+    /* Last-display cleanup is unconditional, even if someone else replaced the
+     * filter. wakeLock is kept: a wake-timer or filter call that is already
+     * running can still take it, and finds no display.
+     */
     SDL_EventFilter currentFilter = NULL;
     void *currentUserdata = NULL;
     SDL_GetEventFilter(&currentFilter, &currentUserdata);
-    lockTrackedDisplays();
-    size_t remainingDisplays = trackedDisplays.length;
-    Display *handoffTarget = remainingDisplays > 0
-                                 ? trackedDisplays.array[remainingDisplays - 1]
-                                 : NULL;
-    unlockTrackedDisplays();
-
-    /* The SDL filter handoff is conditional: only the display that currently
-     * owns the slot (currentUserdata == display) hands it over. Last-display
-     * cleanup is unconditional: when no displays remain, mutex slots and pipe
-     * fds always tear down. Otherwise a close after a third-party
-     * SDL_SetEventFilter would leak the pipe fds and the three lock slots.
-     */
-    if (currentFilter == onSdlEvent && currentUserdata == display) {
-        if (remainingDisplays > 0)
-            SDL_SetEventFilter(onSdlEvent, handoffTarget);
-        else
-            SDL_SetEventFilter(NULL, NULL);
-    }
     if (remainingDisplays == 0) {
+        if (currentFilter == onSdlEvent)
+            SDL_SetEventFilter(NULL, NULL);
 #if SDL_VERSION_ATLEAST(2, 0, 18)
         wheelPreciseX = 0.0f;
         wheelPreciseY = 0.0f;
@@ -2555,24 +2670,11 @@ void closeEventPipe(Display *display)
          */
         libx11CompatStopLiveResizeObserver();
         SDL_AtomicSet(&pumpWakePending, 0);
-        destroyMutexSlot(&eventQueueLengthLock);
         destroyMutexSlot(&putBackEventsLock);
-        destroyMutexSlot(&trackedDisplaysLock);
         destroyMutexSlot(&activePointerWindowLock);
-
-        /* Release the shared pipe fds so a later XOpenDisplay creates fresh
-         * ones instead of leaking them.
-         */
-        if (READ_EVENT_FD >= 0) {
-            close(READ_EVENT_FD);
-            READ_EVENT_FD = -1;
-        }
-        if (WRITE_EVENT_FD >= 0) {
-            close(WRITE_EVENT_FD);
-            WRITE_EVENT_FD = -1;
-        }
     }
     SDL_AtomicUnlock(&eventPipeGlobalLock);
+    UnlockDisplay(display);
 }
 
 unsigned int convertModifierState(Uint16 mod)
@@ -4374,8 +4476,12 @@ static void convertMouseWheelEvent(Display *display,
         XEvent releaseEvent = pressEvent;
         releaseEvent.xbutton.type = ButtonRelease;
         timelineTapXEvent(&releaseEvent);
-        enqueuePutBackEventWithTap(display, &releaseEvent, True);
-        enqueuePutBackEventWithTap(display, &pressEvent, True);
+        Display *owner =
+            windowEventOwner(eventWindow, ButtonPressMask, display);
+        releaseEvent.xbutton.display = owner;
+        pressEvent.xbutton.display = owner;
+        enqueuePutBackEvent(owner, &releaseEvent, True, False);
+        enqueuePutBackEvent(owner, &pressEvent, True, False);
     }
 }
 
@@ -4642,6 +4748,9 @@ int convertEvent(Display *display,
 
 /* convertEvent for an event whose followers are already out of SDL's queue:
  * behind[0..behindCount) are the drained events that come after sdlEvent.
+ *
+ * SDL has one queue for all displays, so xany.display of the result names the
+ * one it is for, which the caller's need not be.
  */
 int convertEventBehind(Display *display,
                        SDL_Event *sdlEvent,
@@ -4650,10 +4759,35 @@ int convertEventBehind(Display *display,
                        const SDL_Event *behind,
                        int behindCount)
 {
+    /* Posted events were addressed when they were posted, while their window
+     * still existed. SDL's own are addressed here.
+     */
+    Bool posted = sdlEvent->type >= SDL_USEREVENT &&
+                  sdlEvent->type <= SDL_LASTEVENT &&
+                  (sdlEvent->user.code == INTERNAL_EVENT_CODE ||
+                   sdlEvent->user.code == SEND_EVENT_CODE);
+    int result = convertSdlEvent(display, sdlEvent, xEvent, freeInternalEvents,
+                                 behind, behindCount);
+    if (result == 0 && !(posted && (xEvent->xany.display == display ||
+                                    isTrackedDisplay(xEvent->xany.display)))) {
+        xEvent->xany.display =
+            eventOwner(xEvent->type, xEvent->xany.window, display);
+    }
+    return result;
+}
+
+static int convertSdlEvent(Display *display,
+                           SDL_Event *sdlEvent,
+                           XEvent *xEvent,
+                           Bool freeInternalEvents,
+                           const SDL_Event *behind,
+                           int behindCount)
+{
     Bool sendEvent = False;
     Window eventWindow = None;
     int type = -1;
     unsigned long serial = currentEventSerial();
+    Display *addressee = NULL;
     switch (sdlEvent->type) {
     case SDL_KEYDOWN:
 #ifdef __EMSCRIPTEN__
@@ -5077,9 +5211,13 @@ int convertEventBehind(Display *display,
             if (sdlEvent->user.code == INTERNAL_EVENT_CODE) {
                 XAnyEvent *allocEvent = sdlEvent->user.data1;
                 eventWindow = (Window) sdlEvent->user.data2;
+                addressee = allocEvent->display;
                 type = allocEvent->type;
                 sendEvent = allocEvent->send_event;
-                serial = atomicLoadRequest(display);
+                /* Serials count the addressee's requests, not the drainer's.
+                 */
+                serial = atomicLoadRequest(
+                    isTrackedDisplay(addressee) ? addressee : display);
                 allocEvent->serial = serial;
                 if (clipboardConsumeInternalEvent(display, eventWindow, type,
                                                   allocEvent)) {
@@ -5241,6 +5379,8 @@ int convertEventBehind(Display *display,
     }
 
     FILL_STANDARD_VALUES(xany);
+    if (addressee)
+        xEvent->xany.display = addressee;
     xEvent->xany.window = eventWindow;
     xEvent->type = type;
     timelineTapXEvent(xEvent);
@@ -5389,20 +5529,18 @@ static void discardDrainedTails(Display *display, DrainedEventTail *tail)
     for (int i = 0; i < tail->count; i++) {
         XEvent converted;
         if (convertDrainedEvent(display, tail->events, tail->count, i,
-                                &converted) == 0)
+                                &converted) != 0)
+            continue;
+        if (converted.xany.display == display)
             releaseDiscardedImCommit(&converted);
+        else
+            appendPutBackEventWithTap(display, &converted, True);
     }
 }
 
-/* SDL's queue is shared by every display and its events name no owner, so a
- * second open display makes it unsafe to claim them for one of them.
- */
-static Bool isOnlyTrackedDisplay(void)
+static void discardAllOnMainThread(void *display)
 {
-    lockTrackedDisplays();
-    Bool only = trackedDisplays.length == 1;
-    unlockTrackedDisplays();
-    return only;
+    discardAllQueuedEvents(display);
 }
 
 void discardAllQueuedEvents(Display *display)
@@ -5412,28 +5550,30 @@ void discardAllQueuedEvents(Display *display)
      */
     if (!xlibOwnsEventQueue(display))
         return;
+
+    /* Discarding converts, and conversion calls into SDL. */
+    if (!onMainEventThread()) {
+        runOnMainThread(discardAllOnMainThread, display);
+        return;
+    }
     pumpEventsSafe();
     LockDisplay(display);
 
-    /* Convert before dropping: conversion is what updates input and window
-     * state and runs the internal requests that travel through the same queue.
-     * It calls into SDL, so only the event thread does it; other callers, and
-     * clients with several displays, drop just what was already converted for
-     * this one.
+    /* Convert before dropping: conversion is what tells whose an event is,
+     * updates input and window state, and runs the internal requests that
+     * travel through the same queue. Other displays' events are kept for them.
      */
-    if (onMainEventThread() && isOnlyTrackedDisplay()) {
-        discardGeneration++;
-        discardDrainedTails(display, drainedEventTail);
+    markDiscarded(display);
+    discardDrainedTails(display, drainedEventTail);
 
-        /* Converting can queue follow-on events, so repeat, but not forever for
-         * a source that posts continuously.
-         */
-        for (int round = 0; round < 4; round++) {
-            drainSdlEventsToPutBack(display);
-            int queued = 0;
-            if (!getEventQueueLength(&queued) || queued <= 0)
-                break;
-        }
+    /* Converting can queue follow-on events, so repeat, but not forever for a
+     * source that posts continuously.
+     */
+    for (int round = 0; round < 4; round++) {
+        drainSdlEventsToPutBack(display);
+        int queued = 0;
+        if (!getEventQueueLength(&queued) || queued <= 0)
+            break;
     }
     discardPutBackEvents(display, None);
     UnlockDisplay(display);
@@ -5486,9 +5626,7 @@ int XNextEvent(Display *display, XEvent *event_return)
                  */
                 endCoalesceClientRepaint();
                 drawWindowDataToScreen();
-                int putBackCount = countPutBackEvents(display);
-                if (displayEventQueueLength(display) > putBackCount)
-                    resetEventWakeups(display, putBackCount);
+                reconcileStaleEventWakeups(display);
                 COMPAT_IDLE_YIELD();
                 continue;
             }
@@ -5510,7 +5648,7 @@ int XNextEvent(Display *display, XEvent *event_return)
                  * with SDL's queue while still keeping input ahead of deferred
                  * readback.
                  */
-                READ_EVENT_IN_PIPE(display);
+                removeSdlWakes(1);
                 SDL_PushEvent(&event);
                 event = next;
             }
@@ -5521,8 +5659,13 @@ int XNextEvent(Display *display, XEvent *event_return)
          * With the non-blocking pipe, a stale qlen no longer forces XNextEvent
          * to fabricate an Expose.
          */
-        READ_EVENT_IN_PIPE(display);
+        removeSdlWakes(1);
         int convertResult = convertEvent(display, &event, event_return, True);
+        if (convertResult == 0 && event_return->xany.display != display) {
+            appendPutBackEventWithTap(display, event_return, True);
+            bumpEventSerial();
+            continue;
+        }
         if (convertResult == 0) {
             GET_DISPLAY(display)->last_request_read = event_return->xany.serial;
             printEventInfo(event_return);
@@ -5578,6 +5721,8 @@ Bool enqueueEvent(Display *display, Window eventWindow, void *event)
 {
     Uint32 sendEventType = getInternalEventType();
     if (sendEventType != ((Uint32) -1)) {
+        XAnyEvent *any = event;
+        any->display = eventOwner(any->type, eventWindow, any->display);
         int qlenBefore = displayEventQueueLength(display);
         SDL_Event sdlEvent;
         SDL_zero(sdlEvent);
@@ -5595,7 +5740,7 @@ Bool enqueueEvent(Display *display, Window eventWindow, void *event)
             return False;
         }
         if (displayEventQueueLength(display) <= qlenBefore)
-            ENQUEUE_EVENT_IN_PIPE(display);
+            addSdlWake();
         return True;
     }
     LOG("Failed to send event: SDL_RegisterEvents failed!");
@@ -5605,7 +5750,7 @@ Bool enqueueEvent(Display *display, Window eventWindow, void *event)
 int XPutBackEvent(Display *display, XEvent *event)
 {
     LockDisplay(display);
-    Bool ok = enqueuePutBackEvent(display, event);
+    Bool ok = enqueuePutBackEvent(display, event, False, True);
     UnlockDisplay(display);
     return ok ? 0 : 1;
 }
@@ -5669,6 +5814,7 @@ Status XSendEvent(Display *display,
             return 0;
         }
         memcpy(copy, event_send, sizeof(XEvent));
+        copy->xany.display = windowEventOwner(eventWindow, event_mask, display);
         SDL_Event sdlEvent;
         SDL_zero(sdlEvent);
         sdlEvent.type = sendEventType;
@@ -5715,8 +5861,17 @@ int XEventsQueued(Display *display, int mode)
     //    SET_X_SERVER_REQUEST(display, XCB_);
     if (!xlibMayConsumeEvents(display))
         return 0;
-    if (mode == QueuedAlready)
+    if (mode == QueuedAlready) {
+        /* With several displays, qlen counts events that may prove to be
+         * another's, and XNextEvent would block on those. Convert them first.
+         */
+        lockWake();
+        Bool shared = trackedDisplays.length > 1;
+        unlockWake();
+        if (shared && onMainEventThread())
+            return drainSdlEventsToPutBack(display);
         return displayEventQueueLength(display);
+    }
     if (mode == QueuedAfterFlush) {
         pumpEventsSafe();
         int sdlQueued = 0;
@@ -6480,15 +6635,15 @@ static Bool checkTypedEvent(Display *display,
             UnlockDisplay(display);
             return False;
         }
-        for (int i = 0; i < qlen; i++)
-            READ_EVENT_IN_PIPE(display);
+        removeSdlWakes(qlen);
         Bool foundMatch = False;
         for (int i = 0; i < qlen; i++) {
             XEvent convertedEvent;
             if (convertDrainedEvent(display, tmp, qlen, i, &convertedEvent) !=
                 0)
                 continue;
-            if (!foundMatch && predicate(w, type, mask, &convertedEvent)) {
+            if (!foundMatch && convertedEvent.xany.display == display &&
+                predicate(w, type, mask, &convertedEvent)) {
                 memcpy(event, &convertedEvent, sizeof(XEvent));
                 foundMatch = True;
             } else if (!appendPutBackEventWithTap(display, &convertedEvent,
@@ -6498,12 +6653,7 @@ static Bool checkTypedEvent(Display *display,
                 return False;
             }
         }
-        int remainingSdlEvents = 0;
-        if (getEventQueueLength(&remainingSdlEvents)) {
-            int desiredQlen = countPutBackEvents(display) + remainingSdlEvents;
-            if (displayEventQueueLength(display) != desiredQlen)
-                resetEventWakeups(display, desiredQlen);
-        }
+        reconcileStaleEventWakeups(display);
         free(tmp);
         if (foundMatch) {
             UnlockDisplay(display);
@@ -6548,15 +6698,15 @@ static Bool checkIfEvent(Display *display,
             UnlockDisplay(display);
             return False;
         }
-        for (int i = 0; i < qlen; i++)
-            READ_EVENT_IN_PIPE(display);
+        removeSdlWakes(qlen);
         Bool foundMatch = False;
         for (int i = 0; i < qlen; i++) {
             XEvent convertedEvent;
             if (convertDrainedEvent(display, tmp, qlen, i, &convertedEvent) !=
                 0)
                 continue;
-            if (!foundMatch && predicate(display, &convertedEvent, arg)) {
+            if (!foundMatch && convertedEvent.xany.display == display &&
+                predicate(display, &convertedEvent, arg)) {
                 memcpy(event, &convertedEvent, sizeof(XEvent));
                 foundMatch = True;
             } else if (!appendPutBackEventWithTap(display, &convertedEvent,
@@ -6566,12 +6716,7 @@ static Bool checkIfEvent(Display *display,
                 return False;
             }
         }
-        int remainingSdlEvents = 0;
-        if (getEventQueueLength(&remainingSdlEvents)) {
-            int desiredQlen = countPutBackEvents(display) + remainingSdlEvents;
-            if (displayEventQueueLength(display) != desiredQlen)
-                resetEventWakeups(display, desiredQlen);
-        }
+        reconcileStaleEventWakeups(display);
         free(tmp);
         if (foundMatch) {
             UnlockDisplay(display);
@@ -6672,6 +6817,3 @@ int XPeekIfEvent(Display *display,
     XPutBackEvent(display, event);
     return 0;
 }
-
-#undef ENQUEUE_EVENT_IN_PIPE
-#undef READ_EVENT_IN_PIPE

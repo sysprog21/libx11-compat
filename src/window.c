@@ -1146,8 +1146,11 @@ static Window createWindowImpl(Display *display,
     /* Register event masks before CreateNotify so interested clients can
      * observe the window with its initial selection state.
      */
-    if (HAS_VALUE(valueMask, CWEventMask))
+    windowStruct->creator = eventDisplayId(display);
+    if (HAS_VALUE(valueMask, CWEventMask)) {
         windowStruct->eventMask = attributes->event_mask;
+        windowStruct->selector = windowStruct->creator;
+    }
     if (!windowStruct->internal)
         postEvent(display, windowID, CreateNotify);
     if (valueMask != 0)
@@ -2417,6 +2420,7 @@ int XChangeWindowAttributes(Display *display,
                 attributes->event_mask & StructureNotifyMask,
                 attributes->event_mask & SubstructureNotifyMask);
             GET_WINDOW_STRUCT(window)->eventMask = attributes->event_mask;
+            GET_WINDOW_STRUCT(window)->selector = eventDisplayId(display);
         }
         if (HAS_VALUE(valueMask, CWOverrideRedirect)) {
             GET_WINDOW_STRUCT(window)->overrideRedirect =
