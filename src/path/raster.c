@@ -454,8 +454,6 @@ static void coverBevelJoin(TiledCover *cover,
 /* A zero-width X polyline applies the raster operation to each segment
  * in order. Intermediate segments omit their last pixel, so adjacent joins are
  * painted once but nonadjacent crossings are painted once per segment. */
-static Bool rasterIsPlainCopy(const GraphicContext *gContext);
-
 Bool rasterThinPolyline(SDL_Renderer *renderer,
                         Drawable d,
                         GC gc,
@@ -501,7 +499,7 @@ Bool rasterThinPolyline(SDL_Renderer *renderer,
         /* A thin solid copy visits each pixel at most once per segment. Send
          * those spans directly to the renderer without sorting them. */
         Bool plain =
-            gContext->fillStyle == FillSolid && rasterIsPlainCopy(gContext);
+            gContext->fillStyle == FillSolid && gcIsPlainCopy(gContext, d);
         Bool ok = plain ? (!cover.failed &&
                            fillRectsWithStyle(renderer, gc, d, cover.runs,
                                               (int) cover.count))
@@ -511,14 +509,6 @@ Bool rasterThinPolyline(SDL_Renderer *renderer,
             return False;
     }
     return True;
-}
-
-/* GXcopy with every drawable plane enabled. Depth-24 drawables carry the mask
- * in the low 24 bits, so 0x00ffffff is as complete as AllPlanes. */
-static Bool rasterIsPlainCopy(const GraphicContext *gContext)
-{
-    return gContext->function == GXcopy &&
-           (gContext->planeMask & 0x00ffffffu) == 0x00ffffffu;
 }
 
 /* Color and fillRule are explicit so the wide-stroke path can force WindingRule
@@ -543,7 +533,7 @@ static Bool rasterFillPathInternal(SDL_Renderer *renderer,
      */
     Bool tiled = gContext->fillStyle == FillTiled;
     if (!tiled && !cover &&
-        (gContext->fillStyle != FillSolid || !rasterIsPlainCopy(gContext))) {
+        (gContext->fillStyle != FillSolid || !gcIsPlainCopy(gContext, d))) {
         return False;
     }
     SDL_Rect vp = {0, 0, 0, 0};
@@ -600,7 +590,7 @@ static Bool rasterFillPathInternal(SDL_Renderer *renderer,
         goto cleanup;
     }
 
-    applySdlDrawState(renderer, gc, SDL_BLENDMODE_NONE, color);
+    applySdlDrawState(renderer, gc, color);
     int clipCount = getGcClipIterationCount(gc, d);
     if (spanRegionInitialized) {
         int rectCount = 0;
@@ -794,7 +784,7 @@ static Bool rasterStrokeSolidPath(SDL_Renderer *renderer,
         goto cleanup;
     }
 
-    applySdlDrawState(renderer, gc, SDL_BLENDMODE_BLEND, color);
+    applySdlDrawState(renderer, gc, color);
     int clipCount = getGcClipIterationCount(gc, d);
     for (int clip = 0; clip < clipCount; clip++) {
         if (!setGcClipForIteration(renderer, gc, clip, d))
@@ -893,7 +883,7 @@ static Bool rasterStrokeInternal(SDL_Renderer *renderer,
     if (!renderer || !gc || !path)
         return False;
     GraphicContext *gContext = GET_GC(gc);
-    if (!cover && !rasterIsPlainCopy(gContext))
+    if (!cover && !gcIsPlainCopy(gContext, d))
         return False;
 
     /* Non-dashed, OR dashed-with-empty-dash-list (treat as solid since there is
@@ -1135,7 +1125,7 @@ Bool rasterStrokePathOnRenderer(SDL_Renderer *renderer,
     Bool patterned = gContext->fillStyle != FillSolid;
     Bool wideDash = gContext->lineWidth > 0 && gContext->capStyle == CapButt &&
                     gContext->lineStyle != LineSolid;
-    if (!patterned && !wideDash && rasterIsPlainCopy(gContext))
+    if (!patterned && !wideDash && gcIsPlainCopy(gContext, d))
         return rasterStrokeInternal(renderer, d, gc, path, NULL, NULL);
 
     /* Apply raster operations once over each wide-stroke cover. Double-dash

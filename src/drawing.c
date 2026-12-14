@@ -3025,14 +3025,10 @@ static struct {
     SDL_Renderer *renderer;
     GraphicContext *gc;
     unsigned long generation;
-    SDL_BlendMode blendMode;
     unsigned long color;
 } lastDrawState;
 
-void applySdlDrawState(SDL_Renderer *renderer,
-                       GC gc,
-                       SDL_BlendMode blendMode,
-                       unsigned long color)
+void applySdlDrawState(SDL_Renderer *renderer, GC gc, unsigned long color)
 {
     if (!renderer)
         return;
@@ -3050,11 +3046,11 @@ void applySdlDrawState(SDL_Renderer *renderer,
     unsigned long generation = gContext ? gContext->generation : 0;
     if (lastDrawState.valid && lastDrawState.renderer == renderer &&
         lastDrawState.gc == gContext &&
-        lastDrawState.generation == generation &&
-        lastDrawState.blendMode == blendMode && lastDrawState.color == color)
+        lastDrawState.generation == generation && lastDrawState.color == color)
         return;
 
-    SDL_SetRenderDrawBlendMode(renderer, blendMode);
+    /* Core X drawing replaces pixels, it never blends. */
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
     SDL_SetRenderDrawColor(
         renderer, GET_RED_FROM_COLOR(color), GET_GREEN_FROM_COLOR(color),
         GET_BLUE_FROM_COLOR(color), GET_ALPHA_FROM_COLOR(color));
@@ -3062,7 +3058,6 @@ void applySdlDrawState(SDL_Renderer *renderer,
     lastDrawState.renderer = renderer;
     lastDrawState.gc = gContext;
     lastDrawState.generation = generation;
-    lastDrawState.blendMode = blendMode;
     lastDrawState.color = color;
 }
 
@@ -3673,17 +3668,23 @@ static Bool isConvexPolygon(const SDL_Point *points, int npoints)
     return True;
 }
 
-static Bool shouldUsePathArc(GC gc, unsigned int width, unsigned int height)
+/* The point-spray loop only paints solid foreground: a tile, a stipple, a
+ * raster function or a plane mask needs the stroke accelerator.
+ */
+static Bool arcPointLoopCanPaint(const GraphicContext *gContext, Drawable d)
+{
+    return gContext->fillStyle == FillSolid && gcIsPlainCopy(gContext, d);
+}
+
+static Bool shouldUsePathArc(Drawable d,
+                             GC gc,
+                             unsigned int width,
+                             unsigned int height)
 {
     GraphicContext *gContext = GET_GC(gc);
 
-    /* A tiled outline needs the tile painted per covered pixel, which only the
-     * stroke accelerator does (any width, any function).
-     */
-    if (gContext->fillStyle == FillTiled)
+    if (!arcPointLoopCanPaint(gContext, d))
         return True;
-    if (gContext->function != GXcopy)
-        return False;
     /* Stroke path handles wide lines and dashing; the legacy point-spray loop
      * draws disconnected dots for wide arcs and ignores LineOnOffDash /
      * LineDoubleDash entirely.
@@ -3789,12 +3790,78 @@ static Uint32 applyRasterFunctionBits(int function,
     return (dst & ~planeMask) | (result & planeMask);
 }
 
-static Uint32 applyRasterFunction(int function,
-                                  Uint32 planeMask,
-                                  Uint32 src,
-                                  Uint32 dst)
+/* A GC's raster operation on one destination. planeMask is already limited to
+ * the bits the drawable stores, so protected bits include depth-32 alpha.
+ */
+typedef struct {
+    int function;
+    Uint32 planeMask;
+    Bool bitmap;
+    unsigned long source;
+} RasterOp;
+
+static int drawableDepth(Drawable d)
 {
-    return applyRasterFunctionBits(function, planeMask & 0x00ffffffu, src, dst);
+    if (IS_TYPE(d, PIXMAP))
+        return (int) GET_PIXMAP_STRUCT(d)->depth;
+    while (IS_TYPE(d, WINDOW)) {
+        int depth = GET_WINDOW_STRUCT(d)->depth;
+        if (depth != CopyFromParent)
+            return depth;
+        d = GET_PARENT(d);
+    }
+    return 24;
+}
+
+/* True when the mask names every plane of the drawable. This is the X depth,
+ * not the storage: depth-16 values are kept as 24-bit color.
+ */
+static Bool planeMaskCovers(Drawable d, unsigned long planeMask)
+{
+    int depth = drawableDepth(d);
+    Uint32 planes = depth >= 32 ? UINT32_MAX : (1u << depth) - 1;
+    return (planeMask & planes) == planes;
+}
+
+static RasterOp rasterOpFor(const GraphicContext *gContext, Drawable d)
+{
+    int depth = drawableDepth(d);
+    Uint32 stored = depth == 32 ? UINT32_MAX : depth == 1 ? 1u : 0x00ffffffu;
+    Uint32 planeMask = planeMaskCovers(d, gContext->planeMask)
+                           ? stored
+                           : (Uint32) gContext->planeMask & stored;
+    /* A depth-1 pixel value is its low bit; a stored sample is set if nonzero.
+     */
+    unsigned long source =
+        depth == 1 ? gContext->foreground & 1 : gContext->foreground;
+    return (RasterOp) {gContext->function, planeMask, depth == 1, source};
+}
+
+static Uint32 applyRasterOp(const RasterOp *op, Uint32 src, Uint32 dst)
+{
+    if (!op->bitmap)
+        return applyRasterFunctionBits(op->function, op->planeMask, src, dst);
+
+    /* A depth-1 pixel is stored as any RGB value, set when nonzero: operate on
+     * that one logical bit and store it back canonically.
+     */
+    if (!op->planeMask)
+        return dst;
+    Uint32 bit = applyRasterFunctionBits(
+        op->function, 1, (src & 0x00ffffffu) != 0, (dst & 0x00ffffffu) != 0);
+    return (dst & 0xff000000u) | (bit & 1);
+}
+
+Bool gcIsPlainCopy(const GraphicContext *gContext, Drawable d)
+{
+    /* A nonzero even foreground is a clear bit on a bitmap, but the renderer
+     * would store it as a set one.
+     */
+    unsigned long fg = gContext->foreground;
+    if (fg && !(fg & 1) && drawableDepth(d) == 1)
+        return False;
+    return gContext->function == GXcopy &&
+           planeMaskCovers(d, gContext->planeMask);
 }
 
 static Uint32 colorToArgb8888(unsigned long color)
@@ -3808,7 +3875,7 @@ static Uint32 colorToArgb8888(unsigned long color)
 /* Resolve the renderer's current target texture and its pixel format.
  * Returns the target texture and writes its format to *formatOut, or returns
  * NULL when there is no target or the format is not 32-bit packed
- * (applyRasterFunction operates on Uint32 pixels and the commit path uses
+ * (applyRasterOp operates on Uint32 pixels and the commit path uses
  * SDL_ConvertPixels which needs a known format).
  */
 static SDL_Texture *rasterOpResolveTarget(SDL_Renderer *renderer,
@@ -3829,6 +3896,40 @@ static SDL_Texture *rasterOpResolveTarget(SDL_Renderer *renderer,
     return target;
 }
 
+/* Limit a raster-op rect, given in viewport coordinates, to what may be
+ * rewritten: the viewport, the renderer's clip and the target's own extent.
+ * Pixel reads and texture uploads ignore the first two, so the caller also gets
+ * the rect in target coordinates.
+ */
+static Bool rasterOpArea(SDL_Renderer *renderer,
+                         const SDL_Rect *rect,
+                         SDL_Rect *area,
+                         SDL_Rect *onTarget)
+{
+    SDL_Rect viewport;
+    SDL_RenderGetViewport(renderer, &viewport);
+    SDL_Rect bounds = {0, 0, viewport.w, viewport.h};
+    if (!SDL_IntersectRect(rect, &bounds, area))
+        return False;
+    if (SDL_RenderIsClipEnabled(renderer) == SDL_TRUE) {
+        SDL_Rect clip;
+        SDL_RenderGetClipRect(renderer, &clip);
+        if (!SDL_IntersectRect(area, &clip, area))
+            return False;
+    }
+    Uint32 format;
+    SDL_Texture *target = rasterOpResolveTarget(renderer, &format);
+    SDL_Rect extent = {-viewport.x, -viewport.y, 0, 0};
+    if (target &&
+        SDL_QueryTexture(target, NULL, NULL, &extent.w, &extent.h) == 0 &&
+        !SDL_IntersectRect(area, &extent, area))
+        return False;
+    *onTarget = *area;
+    onTarget->x += viewport.x;
+    onTarget->y += viewport.y;
+    return True;
+}
+
 /* Commit a raster-op pixel buffer (in SDL_PIXELFORMAT_ARGB8888) back to the
  * renderer. When the target is a texture we own and its native format differs
  * from ARGB8888, convert into a scratch buffer first; then prefer
@@ -3843,13 +3944,14 @@ static SDL_Texture *rasterOpResolveTarget(SDL_Renderer *renderer,
 static Bool rasterOpCommitPixels(SDL_Renderer *renderer,
                                  SDL_Texture *target,
                                  const SDL_Rect *clipped,
+                                 const SDL_Rect *onTarget,
                                  unsigned char *pixels,
                                  size_t pitch,
                                  Uint32 targetFormat)
 {
     if (target) {
         if (targetFormat == SDL_PIXELFORMAT_ARGB8888) {
-            if (SDL_UpdateTexture(target, clipped, pixels, (int) pitch) == 0)
+            if (SDL_UpdateTexture(target, onTarget, pixels, (int) pitch) == 0)
                 return True;
         } else {
             unsigned char *converted = malloc(pitch * (size_t) clipped->h);
@@ -3858,7 +3960,7 @@ static Bool rasterOpCommitPixels(SDL_Renderer *renderer,
                                      SDL_PIXELFORMAT_ARGB8888, pixels,
                                      (int) pitch, targetFormat, converted,
                                      (int) pitch) == 0 &&
-                    SDL_UpdateTexture(target, clipped, converted,
+                    SDL_UpdateTexture(target, onTarget, converted,
                                       (int) pitch) == 0) {
                     free(converted);
                     return True;
@@ -3894,7 +3996,6 @@ typedef struct {
     const Uint32 *pixels;
     int w, h, pitchPixels;
     int originX, originY;
-    Uint32 depthMask;
     Bool transparentZeros;
 } TileSource;
 
@@ -3906,26 +4007,16 @@ static int tilePhase(int64_t coordinate, int origin, int period)
 
 static Bool rasterOpRectImpl(SDL_Renderer *renderer,
                              const SDL_Rect *rect,
-                             int function,
-                             unsigned long planeMask,
-                             unsigned long sourceColor,
+                             const RasterOp *op,
                              const TileSource *tile)
 {
     if (!renderer || !rect || rect->w <= 0 || rect->h <= 0)
         return True;
-    if (function == GXnoop)
+    if (op->function == GXnoop)
         return True;
 
-    SDL_Rect viewport;
-    SDL_RenderGetViewport(renderer, &viewport);
-    SDL_Rect bounds = {
-        .x = 0,
-        .y = 0,
-        .w = viewport.w,
-        .h = viewport.h,
-    };
-    SDL_Rect clipped;
-    if (!SDL_IntersectRect(rect, &bounds, &clipped))
+    SDL_Rect clipped, onTarget;
+    if (!rasterOpArea(renderer, rect, &clipped, &onTarget))
         return True;
 
     /* Guard the row * height multiplication so an oversize intersect cannot
@@ -3945,13 +4036,12 @@ static Bool rasterOpRectImpl(SDL_Renderer *renderer,
     Uint32 format;
     SDL_Texture *target = rasterOpResolveTarget(renderer, &format);
 
-    Uint32 mask = planeMask & (tile ? tile->depthMask : 0x00ffffffu);
     Bool ok = False;
     /* Operate on logical X pixel bits in ARGB8888. The commit path converts
      * back to the target's native storage format. */
-    if (SDL_RenderReadPixels(renderer, &clipped, SDL_PIXELFORMAT_ARGB8888,
+    if (SDL_RenderReadPixels(renderer, &onTarget, SDL_PIXELFORMAT_ARGB8888,
                              pixels, (int) pitch) == 0) {
-        Uint32 src = colorToArgb8888(sourceColor);
+        Uint32 src = colorToArgb8888(op->source);
         int firstTileColumn =
             tile ? tilePhase(clipped.x, tile->originX, tile->w) : 0;
         for (int py = 0; py < clipped.h; py++) {
@@ -3971,11 +4061,11 @@ static Bool rasterOpRectImpl(SDL_Renderer *renderer,
                     if (tile->transparentZeros && src == 0)
                         continue;
                 }
-                row[px] = applyRasterFunctionBits(function, mask, src, row[px]);
+                row[px] = applyRasterOp(op, src, row[px]);
             }
         }
-        ok = rasterOpCommitPixels(renderer, target, &clipped, pixels, pitch,
-                                  format);
+        ok = rasterOpCommitPixels(renderer, target, &clipped, &onTarget, pixels,
+                                  pitch, format);
     }
 
     free(pixels);
@@ -3984,20 +4074,15 @@ static Bool rasterOpRectImpl(SDL_Renderer *renderer,
 
 static Bool rasterOpRendererRect(SDL_Renderer *renderer,
                                  const SDL_Rect *rect,
-                                 int function,
-                                 unsigned long planeMask,
-                                 unsigned long sourceColor)
+                                 const RasterOp *op)
 {
-    return rasterOpRectImpl(renderer, rect, function, planeMask, sourceColor,
-                            NULL);
+    return rasterOpRectImpl(renderer, rect, op, NULL);
 }
 
 static void rasterOpRendererPoint(SDL_Renderer *renderer,
                                   int x,
                                   int y,
-                                  int function,
-                                  unsigned long planeMask,
-                                  unsigned long sourceColor)
+                                  const RasterOp *op)
 {
     SDL_Rect point = {
         .x = x,
@@ -4005,7 +4090,7 @@ static void rasterOpRendererPoint(SDL_Renderer *renderer,
         .w = 1,
         .h = 1,
     };
-    rasterOpRendererRect(renderer, &point, function, planeMask, sourceColor);
+    rasterOpRendererRect(renderer, &point, op);
 }
 
 /* int64 math: abs(INT_MIN) and 2*err would overflow at 32-bit width. Fast path
@@ -4019,9 +4104,7 @@ static void rasterOpRendererLine(SDL_Renderer *renderer,
                                  int y1,
                                  int x2,
                                  int y2,
-                                 int function,
-                                 unsigned long planeMask,
-                                 unsigned long sourceColor,
+                                 const RasterOp *op,
                                  Bool includeFirst)
 {
     enum { BATCH_AREA_LIMIT = 1024 * 1024 };
@@ -4040,8 +4123,7 @@ static void rasterOpRendererLine(SDL_Renderer *renderer,
         Bool first = True;
         for (;;) {
             if (includeFirst || !first) {
-                rasterOpRendererPoint(renderer, (int) px, (int) py, function,
-                                      planeMask, sourceColor);
+                rasterOpRendererPoint(renderer, (int) px, (int) py, op);
             }
             if (px == x2 && py == y2)
                 break;
@@ -4059,22 +4141,14 @@ static void rasterOpRendererLine(SDL_Renderer *renderer,
         return;
     }
 
-    SDL_Rect viewport;
-    SDL_RenderGetViewport(renderer, &viewport);
     SDL_Rect bbox = {
         .x = xLo,
         .y = yLo,
         .w = xHi - xLo + 1,
         .h = yHi - yLo + 1,
     };
-    SDL_Rect bounds = {
-        .x = 0,
-        .y = 0,
-        .w = viewport.w,
-        .h = viewport.h,
-    };
-    SDL_Rect clipped;
-    if (!SDL_IntersectRect(&bbox, &bounds, &clipped))
+    SDL_Rect clipped, onTarget;
+    if (!rasterOpArea(renderer, &bbox, &clipped, &onTarget))
         return;
 
     /* Guard the row * height multiplication so an oversize intersect cannot
@@ -4098,9 +4172,9 @@ static void rasterOpRendererLine(SDL_Renderer *renderer,
      * to ARGB8888 - format-aware writeback happens in the commit helper, not in
      * the XOR step.
      */
-    if (SDL_RenderReadPixels(renderer, &clipped, SDL_PIXELFORMAT_ARGB8888,
+    if (SDL_RenderReadPixels(renderer, &onTarget, SDL_PIXELFORMAT_ARGB8888,
                              pixels, (int) pitch) == 0) {
-        Uint32 src = colorToArgb8888(sourceColor);
+        Uint32 src = colorToArgb8888(op->source);
         int64_t err = dx + dy;
         int64_t px = x1, py = y1;
         Bool first = True;
@@ -4111,7 +4185,7 @@ static void rasterOpRendererLine(SDL_Renderer *renderer,
                     relY < clipped.h) {
                     Uint32 *p = (Uint32 *) (pixels + (size_t) relY * pitch +
                                             (size_t) relX * 4u);
-                    *p = applyRasterFunction(function, planeMask, src, *p);
+                    *p = applyRasterOp(op, src, *p);
                 }
             }
             if (px == x2 && py == y2)
@@ -4127,7 +4201,8 @@ static void rasterOpRendererLine(SDL_Renderer *renderer,
                 py += sy;
             }
         }
-        rasterOpCommitPixels(renderer, target, &clipped, pixels, pitch, format);
+        rasterOpCommitPixels(renderer, target, &clipped, &onTarget, pixels,
+                             pitch, format);
     }
     free(pixels);
 }
@@ -4143,9 +4218,7 @@ static void rasterOpRendererRectOutline(SDL_Renderer *renderer,
                                         int y,
                                         unsigned int width,
                                         unsigned int height,
-                                        int function,
-                                        unsigned long planeMask,
-                                        unsigned long sourceColor)
+                                        const RasterOp *op)
 {
     /* Match the int64 clamp XDrawRectangle uses on the fast path: an
      * attacker-controlled width near UINT_MAX would otherwise wrap the
@@ -4155,34 +4228,28 @@ static void rasterOpRendererRectOutline(SDL_Renderer *renderer,
     int xRight = clampToInt((int64_t) x + (int64_t) width);
     int yBot = clampToInt((int64_t) y + (int64_t) height);
     if (width == 0 && height == 0) {
-        rasterOpRendererPoint(renderer, x, y, function, planeMask, sourceColor);
+        rasterOpRendererPoint(renderer, x, y, op);
         return;
     }
     if (width == 0) {
-        rasterOpRendererLine(renderer, x, y, x, yBot, function, planeMask,
-                             sourceColor, True);
+        rasterOpRendererLine(renderer, x, y, x, yBot, op, True);
         return;
     }
     if (height == 0) {
-        rasterOpRendererLine(renderer, x, y, xRight, y, function, planeMask,
-                             sourceColor, True);
+        rasterOpRendererLine(renderer, x, y, xRight, y, op, True);
         return;
     }
     /* Top: full, including both top corners. */
-    rasterOpRendererLine(renderer, x, y, xRight, y, function, planeMask,
-                         sourceColor, True);
+    rasterOpRendererLine(renderer, x, y, xRight, y, op, True);
     /* Right: skip top-right corner (just drawn). */
-    rasterOpRendererLine(renderer, xRight, y, xRight, yBot, function, planeMask,
-                         sourceColor, False);
+    rasterOpRendererLine(renderer, xRight, y, xRight, yBot, op, False);
     /* Bottom: skip bottom-right corner (just drawn). */
-    rasterOpRendererLine(renderer, xRight, yBot, x, yBot, function, planeMask,
-                         sourceColor, False);
+    rasterOpRendererLine(renderer, xRight, yBot, x, yBot, op, False);
 
     /* Left: skip bottom-left corner (just drawn) AND stop one short of the
      * top-left corner (first edge already drew it).
      */
-    rasterOpRendererLine(renderer, x, yBot, x, y + 1, function, planeMask,
-                         sourceColor, False);
+    rasterOpRendererLine(renderer, x, yBot, x, y + 1, op, False);
 }
 
 /* Cap on collected span rects. A fill is clamped to the drawable first, so a
@@ -4678,6 +4745,7 @@ static Bool clipPieSpan(const ArcPieClip *clip,
 }
 
 static void drawFilledSpan(SDL_Renderer *renderer,
+                           Drawable d,
                            const GraphicContext *gContext,
                            SpanList *sink,
                            int x1,
@@ -4691,15 +4759,15 @@ static void drawFilledSpan(SDL_Renderer *renderer,
         return;
     }
 
-    if (gContext->fillStyle == FillSolid && gContext->function != GXcopy) {
+    if (gContext->fillStyle == FillSolid && !gcIsPlainCopy(gContext, d)) {
         SDL_Rect span = {
             .x = x1,
             .y = y,
             .w = x2 - x1 + 1,
             .h = 1,
         };
-        rasterOpRendererRect(renderer, &span, gContext->function,
-                             gContext->planeMask, gContext->foreground);
+        RasterOp op = rasterOpFor(gContext, d);
+        rasterOpRendererRect(renderer, &span, &op);
         return;
     }
 
@@ -4847,10 +4915,7 @@ int XFillPolygon(Display *display,
         sink = &spans;
     } else {
         LOG("Fill_style is %s\n", "FillSolid");
-        if (gContext->function == GXcopy) {
-            applySdlDrawState(renderer, gc, SDL_BLENDMODE_NONE,
-                              gContext->foreground);
-        }
+        applySdlDrawState(renderer, gc, gContext->foreground);
     }
 
     int clipCount = collect ? 1 : getGcClipIterationCount(gc, d);
@@ -4889,7 +4954,7 @@ int XFillPolygon(Display *display,
                         maxX = crossings[i].x;
                 }
                 int x1 = (int) ceil(minX), x2 = (int) ceil(maxX) - 1;
-                drawFilledSpan(renderer, gContext, sink, x1, y, x2);
+                drawFilledSpan(renderer, d, gContext, sink, x1, y, x2);
                 continue;
             }
             qsort(crossings, (size_t) crossingCount, sizeof(PolygonCrossing),
@@ -4904,14 +4969,14 @@ int XFillPolygon(Display *display,
                         x1 = (int) ceil(crossings[i].x);
                     } else if (oldWinding != 0 && winding == 0) {
                         int x2 = (int) ceil(crossings[i].x) - 1;
-                        drawFilledSpan(renderer, gContext, sink, x1, y, x2);
+                        drawFilledSpan(renderer, d, gContext, sink, x1, y, x2);
                     }
                 }
             } else {
                 for (int i = 0; i + 1 < crossingCount; i += 2) {
                     int x1 = (int) ceil(crossings[i].x);
                     int x2 = (int) ceil(crossings[i + 1].x) - 1;
-                    drawFilledSpan(renderer, gContext, sink, x1, y, x2);
+                    drawFilledSpan(renderer, d, gContext, sink, x1, y, x2);
                 }
             }
         }
@@ -5075,7 +5140,7 @@ static int drawArcOnRenderer(SDL_Renderer *renderer,
                              int angle2)
 {
     GraphicContext *gContext = GET_GC(gc);
-    if (shouldUsePathArc(gc, width, height)) {
+    if (shouldUsePathArc(d, gc, width, height)) {
         Path path;
         if (pathInit(&path)) {
             Bool ok = appendXArcPath(&path, x, y, width, height, angle1, angle2,
@@ -5087,12 +5152,10 @@ static int drawArcOnRenderer(SDL_Renderer *renderer,
         }
     }
 
-    /* The point-spray fallback below cannot sample a tile: report failure
-     * instead of painting the foreground color.
-     */
-    if (gContext->fillStyle == FillTiled)
+    /* Report failure instead of painting the plain foreground color. */
+    if (!arcPointLoopCanPaint(gContext, d))
         return 0;
-    applySdlDrawState(renderer, gc, SDL_BLENDMODE_BLEND, gContext->foreground);
+    applySdlDrawState(renderer, gc, gContext->foreground);
     double rx = width / 2.0, ry = height / 2.0;
     if (rx <= 0.0 || ry <= 0.0)
         return 1;
@@ -5157,7 +5220,7 @@ int XDrawArc(Display *display,
     shapeGuardEnd(&sg);
     if (result)
         presentDrawableRectIfVisible(d, &arcBbox);
-    else if (GET_GC(gc)->fillStyle == FillTiled)
+    else
         handleError(0, display, d, 0, BadAlloc, 0);
     return result;
 }
@@ -5186,10 +5249,9 @@ int XDrawArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
     shapeGuardBegin(&sg, d, renderer, &arcsBbox);
     /* Separate arcs are independent primitives. In particular overlapping
      * arcs must each apply a non-idempotent raster operation such as XOR. */
-    Bool canBatchPath =
-        GET_GC(gc)->fillStyle != FillTiled || GET_GC(gc)->function == GXcopy;
+    Bool canBatchPath = gcIsPlainCopy(GET_GC(gc), d);
     for (int i = 0; i < n_arcs; i++) {
-        if (!shouldUsePathArc(gc, arcs[i].width, arcs[i].height)) {
+        if (!shouldUsePathArc(d, gc, arcs[i].width, arcs[i].height)) {
             canBatchPath = False;
             break;
         }
@@ -5464,10 +5526,7 @@ int XDrawPoint(Display *display, Drawable d, GC gc, int x, int y)
         return 0;
     }
     GraphicContext *gContext = GET_GC(gc);
-    if (gContext->function == GXcopy) {
-        applySdlDrawState(renderer, gc, SDL_BLENDMODE_NONE,
-                          gContext->foreground);
-    }
+    applySdlDrawState(renderer, gc, gContext->foreground);
     SDL_Rect pointRect = {.x = x, .y = y, .w = 1, .h = 1};
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &pointRect);
@@ -5475,9 +5534,9 @@ int XDrawPoint(Display *display, Drawable d, GC gc, int x, int y)
     for (int clip = 0; clip < clipCount; clip++) {
         if (!setGcClipForIteration(renderer, gc, clip, d))
             continue;
-        if (gContext->function != GXcopy) {
-            rasterOpRendererPoint(renderer, x, y, gContext->function,
-                                  gContext->planeMask, gContext->foreground);
+        if (!gcIsPlainCopy(gContext, d)) {
+            RasterOp op = rasterOpFor(gContext, d);
+            rasterOpRendererPoint(renderer, x, y, &op);
         } else if (SDL_RenderDrawPoint(renderer, x, y) != 0) {
             clearRendererClip(renderer);
             shapeGuardEnd(&sg);
@@ -5520,10 +5579,7 @@ int XDrawPoints(Display *display,
         return 0;
     }
     GraphicContext *gContext = GET_GC(gc);
-    if (gContext->function == GXcopy) {
-        applySdlDrawState(renderer, gc, SDL_BLENDMODE_NONE,
-                          gContext->foreground);
-    }
+    applySdlDrawState(renderer, gc, gContext->foreground);
 
     /* Compute the bbox of all points (post-CoordMode resolution) so the shape
      * guard can capture once. An empty/degenerate bbox (no in-range points)
@@ -5565,6 +5621,7 @@ int XDrawPoints(Display *display,
         pointsBbox.w = clampToInt((int64_t) maxX - minX + 1);
         pointsBbox.h = clampToInt((int64_t) maxY - minY + 1);
     }
+    RasterOp op = rasterOpFor(gContext, d);
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &pointsBbox);
     int clipCount = getGcClipIterationCount(gc, d);
@@ -5583,10 +5640,8 @@ int XDrawPoints(Display *display,
             }
             if (px < INT_MIN || px > INT_MAX || py < INT_MIN || py > INT_MAX)
                 continue;
-            if (gContext->function != GXcopy) {
-                rasterOpRendererPoint(renderer, (int) px, (int) py,
-                                      gContext->function, gContext->planeMask,
-                                      gContext->foreground);
+            if (!gcIsPlainCopy(gContext, d)) {
+                rasterOpRendererPoint(renderer, (int) px, (int) py, &op);
             } else if (SDL_RenderDrawPoint(renderer, (int) px, (int) py) != 0) {
                 LOG("SDL_RenderDrawPoint failed in %s: %s\n", __func__,
                     SDL_GetError());
@@ -5676,16 +5731,15 @@ int XDrawSegments(Display *display,
                              gContext->lineWidth);
         return 1;
     }
-    if (gContext->function != GXcopy) {
+    if (!gcIsPlainCopy(gContext, d)) {
+        RasterOp op = rasterOpFor(gContext, d);
         int clipCount = getGcClipIterationCount(gc, d);
         for (int clip = 0; clip < clipCount; clip++) {
             if (!setGcClipForIteration(renderer, gc, clip, d))
                 continue;
             for (int i = 0; i < nsegments; i++) {
                 rasterOpRendererLine(renderer, segments[i].x1, segments[i].y1,
-                                     segments[i].x2, segments[i].y2,
-                                     gContext->function, gContext->planeMask,
-                                     gContext->foreground, True);
+                                     segments[i].x2, segments[i].y2, &op, True);
             }
         }
         clearRendererClip(renderer);
@@ -5694,7 +5748,7 @@ int XDrawSegments(Display *display,
                              gContext->lineWidth);
         return 1;
     }
-    applySdlDrawState(renderer, gc, SDL_BLENDMODE_BLEND, gContext->foreground);
+    applySdlDrawState(renderer, gc, gContext->foreground);
 
     /* SDL_RenderDrawLines would connect the segments; XSegment is disjoint. */
     int clipCount = getGcClipIterationCount(gc, d);
@@ -5773,18 +5827,14 @@ int XDrawLine(Display *display,
         LOG("%s: wide-stroke rasterizer failed; falling back to 1-pixel "
             "line (lineWidth=%d, style=%d)\n",
             __func__, gContext->lineWidth, gContext->lineStyle);
-    if (gContext->function == GXcopy) {
-        applySdlDrawState(renderer, gc, SDL_BLENDMODE_BLEND,
-                          gContext->foreground);
-    }
+    applySdlDrawState(renderer, gc, gContext->foreground);
     int clipCount = getGcClipIterationCount(gc, d);
     for (int clip = 0; clip < clipCount; clip++) {
         if (!setGcClipForIteration(renderer, gc, clip, d))
             continue;
-        if (gContext->function != GXcopy) {
-            rasterOpRendererLine(renderer, x1, y1, x2, y2, gContext->function,
-                                 gContext->planeMask, gContext->foreground,
-                                 True);
+        if (!gcIsPlainCopy(gContext, d)) {
+            RasterOp op = rasterOpFor(gContext, d);
+            rasterOpRendererLine(renderer, x1, y1, x2, y2, &op, True);
         } else if (SDL_RenderDrawLine(renderer, x1, y1, x2, y2) != 0) {
             LOG("SDL_RenderDrawLine failed in %s: %s\n", __func__,
                 SDL_GetError());
@@ -5909,7 +5959,8 @@ int XDrawLines(Display *display,
             }
         }
     }
-    if (gContext->function != GXcopy) {
+    if (!gcIsPlainCopy(gContext, d)) {
+        RasterOp op = rasterOpFor(gContext, d);
         int clipCount = getGcClipIterationCount(gc, d);
         for (int clip = 0; clip < clipCount; clip++) {
             if (!setGcClipForIteration(renderer, gc, clip, d))
@@ -5917,8 +5968,7 @@ int XDrawLines(Display *display,
             for (int i = 0; i + 1 < npoints; i++) {
                 rasterOpRendererLine(renderer, sdlPoints[i].x, sdlPoints[i].y,
                                      sdlPoints[i + 1].x, sdlPoints[i + 1].y,
-                                     gContext->function, gContext->planeMask,
-                                     gContext->foreground, i == 0);
+                                     &op, i == 0);
             }
         }
         clearRendererClip(renderer);
@@ -5927,7 +5977,7 @@ int XDrawLines(Display *display,
         free(heapPoints);
         return 1;
     }
-    applySdlDrawState(renderer, gc, SDL_BLENDMODE_BLEND, gContext->foreground);
+    applySdlDrawState(renderer, gc, gContext->foreground);
     int clipCount = getGcClipIterationCount(gc, d);
     for (int clip = 0; clip < clipCount; clip++) {
         if (!setGcClipForIteration(renderer, gc, clip, d))
@@ -6058,7 +6108,7 @@ int compatClearWindowAreaExceptChild(Display *dpy,
             }
         }
     } else {
-        applySdlDrawState(renderer, NULL, SDL_BLENDMODE_NONE, backgroundColor);
+        applySdlDrawState(renderer, NULL, backgroundColor);
         if (!renderFillRectClipByChildren(renderer, w, &clearRect,
                                           exceptChild)) {
             clearRendererClip(renderer);
@@ -6113,9 +6163,7 @@ static int xCopyAreaRasterOp(Display *display,
     GraphicContext *gContext = GET_GC(gc);
     if (!gContext)
         return 0;
-    int gcFunction = gContext->function;
-    unsigned long gcPlaneMask = gContext->planeMask;
-    if (gcFunction == GXcopy && (gcPlaneMask & 0x00FFFFFFul) == 0x00FFFFFFul)
+    if (gcIsPlainCopy(gContext, dest))
         return 0;
     if (width == 0 || height == 0)
         return 1;
@@ -6167,7 +6215,7 @@ static int xCopyAreaRasterOp(Display *display,
     /* calloc instead of malloc: some SDL_RenderReadPixels backends silently
      * partial-fill when the requested rect intersects out-of-bounds; the rest
      * stays zero rather than feeding uninitialized heap into
-     * applyRasterFunction.
+     * applyRasterOp.
      */
     Uint32 *srcPixels = calloc(pixelCount, sizeof(Uint32));
     Uint32 *destPixels = calloc(pixelCount, sizeof(Uint32));
@@ -6223,9 +6271,9 @@ static int xCopyAreaRasterOp(Display *display,
         goto cleanup_pixels;
     }
 
+    RasterOp op = rasterOpFor(gContext, dest);
     for (size_t i = 0; i < pixelCount; i++) {
-        destPixels[i] = applyRasterFunction(gcFunction, (Uint32) gcPlaneMask,
-                                            srcPixels[i], destPixels[i]);
+        destPixels[i] = applyRasterOp(&op, srcPixels[i], destPixels[i]);
     }
 
     SDL_Surface *surface =
@@ -6241,24 +6289,25 @@ static int xCopyAreaRasterOp(Display *display,
 
     ShapeGuard sg;
     shapeGuardBegin(&sg, dest, destRenderer, &destRect);
+    SDL_Rect whole = {0, 0, destRect.w, destRect.h};
+    Bool clipKids = gContext->subWindowMode == ClipByChildren;
     int clipCount = getGcClipIterationCount(gc, dest);
-    int rc = 0;
-    for (int clip = 0; clip < clipCount; clip++) {
+    Bool copied = True;
+    for (int clip = 0; copied && clip < clipCount; clip++) {
         if (!setGcClipForIteration(destRenderer, gc, clip, dest))
             continue;
-        if (SDL_RenderCopy(destRenderer, texture, NULL, &destRect) != 0) {
-            LOG("SDL_RenderCopy failed in %s raster path: %s\n", __func__,
-                SDL_GetError());
-            rc = -1;
-            break;
-        }
+        copied =
+            clipKids
+                ? renderCopyClipByChildren(destRenderer, dest, texture, &whole,
+                                           &destRect) == 0
+                : SDL_RenderCopy(destRenderer, texture, &whole, &destRect) == 0;
     }
     clearRendererClip(destRenderer);
     Bool shapeOk = shapeGuardEnd(&sg);
     SDL_DestroyTexture(texture);
     free(srcPixels);
     free(destPixels);
-    if (rc != 0) {
+    if (!copied) {
         handleError(0, display, src, 0, BadMatch, 0);
         return -1;
     }
@@ -6754,9 +6803,8 @@ int XDrawRectangle(Display *display,
         repaintMappedChildrenInRect(display, d, &strokeDamage);
         return 1;
     }
-    if (tiledOutline || solidWide ||
-        (gContext->function == GXcopy &&
-         (gContext->lineWidth > 1 || gContext->lineStyle != LineSolid))) {
+    if (tiledOutline || solidWide || gContext->lineWidth > 1 ||
+        gContext->lineStyle != LineSolid) {
         Path path;
         if (pathInit(&path)) {
             /* Wide / non-solid strokes paint outside the geometric rect, so
@@ -6787,18 +6835,16 @@ int XDrawRectangle(Display *display,
     }
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &rectDamage);
-    if (gContext->function != GXcopy) {
+    if (!gcIsPlainCopy(gContext, d)) {
+        RasterOp op = rasterOpFor(gContext, d);
         int clipCount = getGcClipIterationCount(gc, d);
         for (int clip = 0; clip < clipCount; clip++) {
             if (!setGcClipForIteration(renderer, gc, clip, d))
                 continue;
-            rasterOpRendererRectOutline(renderer, x, y, width, height,
-                                        gContext->function, gContext->planeMask,
-                                        gContext->foreground);
+            rasterOpRendererRectOutline(renderer, x, y, width, height, &op);
         }
     } else {
-        applySdlDrawState(renderer, gc, SDL_BLENDMODE_BLEND,
-                          gContext->foreground);
+        applySdlDrawState(renderer, gc, gContext->foreground);
         int clipCount = getGcClipIterationCount(gc, d);
         for (int clip = 0; clip < clipCount; clip++) {
             if (!setGcClipForIteration(renderer, gc, clip, d))
@@ -6888,7 +6934,7 @@ static void fillSolidRectsClipAware(SDL_Renderer *renderer,
                                     unsigned long color,
                                     Bool clipByChildren)
 {
-    applySdlDrawState(renderer, gc, SDL_BLENDMODE_NONE, color);
+    applySdlDrawState(renderer, gc, color);
     int clipCount = getGcClipIterationCount(gc, d);
     for (int clip = 0; clip < clipCount; clip++) {
         if (!setGcClipForIteration(renderer, gc, clip, d))
@@ -7033,8 +7079,7 @@ static Bool renderStippleRects(SDL_Renderer *renderer,
     if (!sp || sp->width == 0 || sp->height == 0 || sp->width > 4096 ||
         sp->height > 4096)
         return False;
-    if (gContext->function != GXcopy ||
-        (gContext->planeMask & 0x00ffffffu) != 0x00ffffffu)
+    if (!gcIsPlainCopy(gContext, d))
         return renderStippleRasterOp(renderer, gc, d, gContext, sp, rects,
                                      count, opaque, clipByChildren);
     int sw = (int) sp->width, sh = (int) sp->height;
@@ -7226,8 +7271,7 @@ typedef struct {
     SDL_Texture *stamp; /* NULL selects the software raster-op path */
     int stampW, stampH;
     TileSource tile;
-    int function;
-    unsigned long planeMask;
+    RasterOp op;
 } TileFillCtx;
 
 static Bool tileFillSubrect(SDL_Renderer *renderer,
@@ -7236,8 +7280,7 @@ static Bool tileFillSubrect(SDL_Renderer *renderer,
 {
     TileFillCtx *ctx = vctx;
     if (!ctx->stamp) {
-        return rasterOpRectImpl(renderer, clipR, ctx->function, ctx->planeMask,
-                                0, &ctx->tile);
+        return rasterOpRectImpl(renderer, clipR, &ctx->op, &ctx->tile);
     }
     /* Phase the first stamp to the tile origin (client controlled, so use
      * 64-bit math); stamps that start before the clip are trimmed by it. The
@@ -7262,9 +7305,7 @@ static Bool solidRasterOpSubrect(SDL_Renderer *renderer,
                                  const SDL_Rect *clipR,
                                  void *vctx)
 {
-    GraphicContext *gc = vctx;
-    return rasterOpRendererRect(renderer, clipR, gc->function, gc->planeMask,
-                                gc->foreground);
+    return rasterOpRendererRect(renderer, clipR, vctx);
 }
 
 static Bool renderStippleRasterOp(SDL_Renderer *renderer,
@@ -7281,9 +7322,11 @@ static Bool renderStippleRasterOp(SDL_Renderer *renderer,
     SDL_Surface *bits = getPixmapSurfaceRect(ctx->stipple, &full);
     if (!bits)
         return False;
-    Uint32 fg = colorToArgb8888(colorWithOpaqueDefault(ctx->foreground));
+    unsigned long keep = drawableDepth(d) == 1 ? 1 : ~0ul;
+    Uint32 fg = colorToArgb8888(colorWithOpaqueDefault(ctx->foreground & keep));
     Uint32 bg =
-        opaque ? colorToArgb8888(colorWithOpaqueDefault(ctx->background)) : 0;
+        opaque ? colorToArgb8888(colorWithOpaqueDefault(ctx->background & keep))
+               : 0;
     Uint32 *pixels = bits->pixels;
     int pitch = bits->pitch / (int) sizeof(Uint32);
     for (int y = 0; y < full.h; y++)
@@ -7293,9 +7336,8 @@ static Bool renderStippleRasterOp(SDL_Renderer *renderer,
         }
     TileFillCtx fill = {
         .tile = {pixels, full.w, full.h, pitch, ctx->tileStipOriginX,
-                 ctx->tileStipOriginY, 0x00ffffffu, !opaque},
-        .function = ctx->function,
-        .planeMask = ctx->planeMask,
+                 ctx->tileStipOriginY, !opaque},
+        .op = rasterOpFor(ctx, d),
     };
     Bool ok = forEachFillSubrect(renderer, gc, d, rects, count, clipByChildren,
                                  tileFillSubrect, &fill);
@@ -7361,13 +7403,10 @@ static TileResult renderTiledRectsImpl(SDL_Renderer *renderer,
             for (int x = 0; x < tw; x++)
                 tpx[(size_t) y * pitchPixels + x] |= 0xff000000u;
 
-    Uint32 depthMask = tp->depth == 32 ? UINT32_MAX : 0x00ffffffu;
-
     TileFillCtx ctx = {
-        .function = gContext->function,
-        .planeMask = gContext->planeMask,
+        .op = rasterOpFor(gContext, d),
         .tile = {tpx, tw, th, pitchPixels, gContext->tileStipOriginX,
-                 gContext->tileStipOriginY, depthMask, False},
+                 gContext->tileStipOriginY, False},
     };
 
     /* Plain copies under a full plane mask go through a stamp texture of whole
@@ -7377,7 +7416,7 @@ static TileResult renderTiledRectsImpl(SDL_Renderer *renderer,
      * cannot be built (for instance a tile larger than the texture limit).
      */
     SDL_Texture *stamp = NULL;
-    if (ctx.function == GXcopy && (ctx.planeMask & depthMask) == depthMask) {
+    if (gcIsPlainCopy(gContext, d)) {
         int repX = (64 + tw - 1) / tw, repY = (64 + th - 1) / th;
         SDL_Surface *big = NULL;
         if (repX == 1 && repY == 1) {
@@ -7453,7 +7492,14 @@ static Bool fillRectsWithContext(SDL_Renderer *renderer,
 {
     Bool clipByChildren =
         IS_TYPE(d, WINDOW) && gContext->subWindowMode == ClipByChildren;
-    switch (gContext->fillStyle) {
+    int fillStyle = gContext->fillStyle;
+    /* X's default stipple is all ones: with none set, a stippled fill is solid
+     * foreground.
+     */
+    if (gContext->stipple == None &&
+        (fillStyle == FillStippled || fillStyle == FillOpaqueStippled))
+        fillStyle = FillSolid;
+    switch (fillStyle) {
     case FillTiled: {
         TileResult tr = renderTiledRects(renderer, gc, d, gContext, rects,
                                          count, clipByChildren);
@@ -7474,10 +7520,11 @@ static Bool fillRectsWithContext(SDL_Renderer *renderer,
     default:
         break;
     }
-    if (gContext->function != GXcopy ||
-        (gContext->planeMask & 0x00ffffffu) != 0x00ffffffu)
+    if (!gcIsPlainCopy(gContext, d)) {
+        RasterOp op = rasterOpFor(gContext, d);
         return forEachFillSubrect(renderer, gc, d, rects, count, clipByChildren,
-                                  solidRasterOpSubrect, gContext);
+                                  solidRasterOpSubrect, &op);
+    }
     fillSolidRectsClipAware(renderer, gc, d, rects, count, gContext->foreground,
                             clipByChildren);
     return True;
@@ -7577,38 +7624,15 @@ int XFillRectangles(Display *display,
     Bool clipByChildren =
         IS_TYPE(d, WINDOW) && gContext->subWindowMode == ClipByChildren;
 
-    /* True only once a fill path has punched children out per rect. The
-     * raster-op path below cannot punch (it blits whole rects through
-     * readback), so it leaves this False and forces the child-repaint post-step
-     * even on a ClipByChildren window; otherwise the overdrawn children never
-     * get their Expose and keep the raster-op damage.
+    /* True only once a fill path has punched children out per rect. A path that
+     * draws nothing leaves it False and keeps the child-repaint post-step.
      */
     Bool childrenPunched = False;
     if (gContext->fillStyle == FillSolid) {
         LOG("Fill_style is %s\n", "FillSolid");
-        if (gContext->function != GXcopy) {
-            /* SDL_Renderer has no raster-op equivalent, so read the affected
-             * pixels back, apply the GC function in software, and blit them in
-             * place.
-             */
-            int clipCount = getGcClipIterationCount(gc, d);
-            for (int clip = 0; clip < clipCount; clip++) {
-                if (!setGcClipForIteration(renderer, gc, clip, d))
-                    continue;
-                for (int r = 0; r < validRectangles; r++) {
-                    SDL_Rect rr = sdlRectangles[r];
-                    rasterOpRendererRect(renderer, &rr, gContext->function,
-                                         gContext->planeMask,
-                                         gContext->foreground);
-                }
-            }
-            clearRendererClip(renderer);
-        } else {
-            fillSolidRectsClipAware(renderer, gc, d, sdlRectangles,
-                                    validRectangles, gContext->foreground,
-                                    clipByChildren);
-            childrenPunched = clipByChildren;
-        }
+        /* Covers both the renderer fill and the software raster path. */
+        fillRectsWithStyle(renderer, gc, d, sdlRectangles, validRectangles);
+        childrenPunched = clipByChildren;
     } else if (gContext->fillStyle == FillTiled) {
         LOG("Fill_style is %s\n", "FillTiled");
         if (!tileFillUsable(display, d, gc)) {

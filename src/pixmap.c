@@ -154,7 +154,7 @@ Pixmap libx11CompatCreatePixmapWithId(Display *display,
 
     SDL_Renderer *renderer;
     GET_RENDERER(pixmap, renderer);
-    applySdlDrawState(renderer, NULL, SDL_BLENDMODE_NONE, 0);
+    applySdlDrawState(renderer, NULL, 0);
     SDL_RenderClear(renderer);
     return pixmap;
 }

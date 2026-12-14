@@ -2633,6 +2633,275 @@ static int test_eccentric_arc_coverage(Display *display)
     return 1;
 }
 
+static unsigned long pixel_at(Display *display, Drawable d, int x, int y)
+{
+    XImage *img = XGetImage(display, d, x, y, 1, 1, AllPlanes, ZPixmap);
+    if (!img)
+        return ~0ul;
+    unsigned long value = XGetPixel(img, 0, 0);
+    XDestroyImage(img);
+    return value;
+}
+
+/* The mask a drawable's depth calls complete, and the bits it protects, have to
+ * be honored by lines, fills, points and outlines. Expected values are Xvfb's.
+ */
+static int test_depth32_plane_mask(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Pixmap pix = XCreatePixmap(display, root, 16, 16, 32);
+    GC gc = XCreateGC(display, pix, 0, NULL);
+    CHECK(pix != None && gc, "depth-32 pixmap setup failed");
+
+    const struct {
+        unsigned long mask, want;
+    } cases[] = {
+        {0x00fffffful, 0x80a0b0c0ul},
+        {0x0000ff00ul, 0x8010b030ul},
+        {0xfffffffful, 0x40a0b0c0ul},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        XSetPlaneMask(display, gc, AllPlanes);
+        XSetForeground(display, gc, 0x80102030ul);
+        XFillRectangle(display, pix, gc, 0, 0, 16, 16);
+        XSetPlaneMask(display, gc, cases[i].mask);
+        XSetForeground(display, gc, 0x40a0b0c0ul);
+        XDrawLine(display, pix, gc, 1, 1, 6, 1);
+        XFillRectangle(display, pix, gc, 1, 3, 4, 2);
+        XPoint pts[] = {{8, 1}, {12, 1}, {12, 4}};
+        XDrawLines(display, pix, gc, pts, 3, CoordModeOrigin);
+        XDrawPoint(display, pix, gc, 14, 6);
+        XDrawRectangle(display, pix, gc, 1, 8, 4, 3);
+        XSegment seg = {8, 8, 12, 8};
+        XDrawSegments(display, pix, gc, &seg, 1);
+        CHECK(pixel_at(display, pix, 3, 1) == cases[i].want, "line mask");
+        CHECK(pixel_at(display, pix, 2, 3) == cases[i].want, "fill mask");
+        CHECK(pixel_at(display, pix, 10, 1) == cases[i].want, "polyline mask");
+        CHECK(pixel_at(display, pix, 14, 6) == cases[i].want, "point mask");
+        CHECK(pixel_at(display, pix, 1, 9) == cases[i].want, "outline mask");
+        CHECK(pixel_at(display, pix, 10, 8) == cases[i].want, "segment mask");
+    }
+
+    XFreeGC(display, gc);
+    XFreePixmap(display, pix);
+    return 1;
+}
+
+/* A set depth-1 pixel may be stored as any nonzero color; raster ops still have
+ * to treat it as the single bit 1.
+ */
+static int test_depth1_raster_ops(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    char bits[] = {0x03, 0x03, 0x03, 0x03};
+    Pixmap data = XCreateBitmapFromData(display, root, bits, 4, 4);
+    Pixmap solid = XCreateBitmapFromData(display, root, bits, 4, 4);
+    Pixmap tiled = XCreatePixmap(display, root, 4, 4, 1);
+    Pixmap copied = XCreatePixmap(display, root, 4, 4, 1);
+    GC gc = XCreateGC(display, data, 0, NULL);
+    CHECK(data && solid && tiled && copied && gc, "bitmap setup failed");
+
+    XSetForeground(display, gc, 1);
+    XFillRectangle(display, tiled, gc, 0, 0, 4, 4);
+    XFillRectangle(display, copied, gc, 0, 0, 4, 4);
+    XSetFunction(display, gc, GXxor);
+
+    XFillRectangle(display, solid, gc, 0, 0, 4, 4);
+    CHECK(pixel_at(display, solid, 0, 0) == 0 &&
+              pixel_at(display, solid, 3, 0) == 1,
+          "solid XOR on a bitmap");
+    /* Only the low bit of a depth-1 foreground counts. */
+    XSetForeground(display, gc, 2);
+    XFillRectangle(display, solid, gc, 0, 0, 4, 4);
+    CHECK(pixel_at(display, solid, 0, 0) == 0 &&
+              pixel_at(display, solid, 3, 0) == 1,
+          "even foreground set a bitmap bit");
+    XSetForeground(display, gc, 1);
+
+    XCopyArea(display, data, copied, gc, 0, 0, 4, 4, 0, 0);
+    CHECK(pixel_at(display, copied, 0, 0) == 0 &&
+              pixel_at(display, copied, 3, 0) == 1,
+          "XOR copy between bitmaps");
+
+    XSetTile(display, gc, data);
+    XSetFillStyle(display, gc, FillTiled);
+    XFillRectangle(display, tiled, gc, 0, 0, 4, 4);
+    CHECK(pixel_at(display, tiled, 0, 0) == 0 &&
+              pixel_at(display, tiled, 3, 0) == 1,
+          "tiled XOR on a bitmap");
+
+    /* A plain copy has to reduce the foreground to its low bit too. */
+    XSetFunction(display, gc, GXcopy);
+    XSetFillStyle(display, gc, FillSolid);
+    XSetForeground(display, gc, 2);
+    XFillRectangle(display, solid, gc, 0, 0, 4, 4);
+    CHECK(pixel_at(display, solid, 3, 0) == 0,
+          "copy with an even foreground set a bitmap bit");
+
+    XFreeGC(display, gc);
+    XFreePixmap(display, data);
+    XFreePixmap(display, solid);
+    XFreePixmap(display, tiled);
+    XFreePixmap(display, copied);
+    return 1;
+}
+
+/* Small arcs take a point loop when they can; a raster function or a partial
+ * plane mask must still reach them. Expected values are Xvfb's.
+ */
+static int test_thin_arc_raster_ops(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Pixmap pix = XCreatePixmap(display, root, 16, 16, 24);
+    GC gc = XCreateGC(display, pix, 0, NULL);
+    CHECK(pix != None && gc, "arc pixmap setup failed");
+
+    for (int masked = 0; masked < 2; masked++) {
+        XSetFunction(display, gc, GXcopy);
+        XSetPlaneMask(display, gc, AllPlanes);
+        XSetForeground(display, gc, 0x102030ul);
+        XFillRectangle(display, pix, gc, 0, 0, 16, 16);
+        XSetForeground(display, gc, 0xa0b0c0ul);
+        if (masked)
+            XSetPlaneMask(display, gc, 0x00ff00ul);
+        else
+            XSetFunction(display, gc, GXxor);
+        XDrawArc(display, pix, gc, 2, 2, 8, 8, 0, 360 * 64);
+        unsigned long want = masked ? 0x10b030ul : 0xb090f0ul;
+        CHECK((pixel_at(display, pix, 10, 6) & 0xfffffful) == want,
+              "small arc ignored the GC");
+
+        /* Separate arcs apply separately, so XOR twice restores. */
+        XArc twice[] = {{2, 2, 8, 8, 0, 360 * 64}, {2, 2, 8, 8, 0, 360 * 64}};
+        XDrawArcs(display, pix, gc, twice, 2);
+        CHECK((pixel_at(display, pix, 10, 6) & 0xfffffful) == want,
+              "overlapping arcs were merged");
+    }
+
+    /* With no stipple set, a stippled arc paints solid foreground. */
+    const int styles[] = {FillStippled, FillOpaqueStippled};
+    XSetPlaneMask(display, gc, AllPlanes);
+    XSetBackground(display, gc, 0x445566ul);
+    for (int i = 0; i < 2; i++) {
+        XSetFunction(display, gc, GXcopy);
+        XSetFillStyle(display, gc, FillSolid);
+        XSetForeground(display, gc, 0x102030ul);
+        XFillRectangle(display, pix, gc, 0, 0, 16, 16);
+        XSetForeground(display, gc, 0xa0b0c0ul);
+        XSetFillStyle(display, gc, styles[i]);
+        XSetFunction(display, gc, GXxor);
+        XDrawArc(display, pix, gc, 2, 2, 8, 8, 0, 360 * 64);
+        CHECK((pixel_at(display, pix, 10, 6) & 0xfffffful) == 0xb090f0ul,
+              "arc without a stipple was not solid");
+    }
+
+    XFreeGC(display, gc);
+    XFreePixmap(display, pix);
+    return 1;
+}
+
+/* The software raster path has to keep what the renderer would have done for
+ * it: GC clip, window offset, mapped children, dashes and the drawable's real
+ * depth.
+ */
+static int test_raster_path_limits(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Pixmap pix = XCreatePixmap(display, root, 16, 16, 24);
+    Pixmap source = XCreatePixmap(display, root, 40, 40, 24);
+    GC gc = XCreateGC(display, pix, 0, NULL);
+    CHECK(pix && source && gc, "raster limit setup failed");
+
+    XSetForeground(display, gc, 0x112233ul);
+    XFillRectangle(display, pix, gc, 0, 0, 16, 16);
+    XRectangle clip = {1, 0, 1, 1};
+    XSetClipRectangles(display, gc, 0, 0, &clip, 1, Unsorted);
+    XSetForeground(display, gc, 0xfful);
+    XSetPlaneMask(display, gc, 0xfful);
+    XFillRectangle(display, pix, gc, 0, 0, 3, 1);
+    XDrawLine(display, pix, gc, 0, 0, 3, 0);
+    CHECK((pixel_at(display, pix, 0, 0) & 0xfffffful) == 0x112233ul &&
+              (pixel_at(display, pix, 1, 0) & 0xfffffful) == 0x1122fful &&
+              (pixel_at(display, pix, 2, 0) & 0xfffffful) == 0x112233ul,
+          "masked drawing ignored the GC clip");
+    XSetClipMask(display, gc, None);
+
+    XSetLineAttributes(display, gc, 0, LineOnOffDash, CapButt, JoinMiter);
+    XDrawRectangle(display, pix, gc, 1, 2, 12, 12);
+    CHECK((pixel_at(display, pix, 6, 2) & 0xfffffful) == 0x112233ul,
+          "plane mask turned a dashed rectangle solid");
+    XSetPlaneMask(display, gc, AllPlanes);
+    XSetForeground(display, gc, 0x112233ul);
+    XFillRectangle(display, pix, gc, 0, 0, 16, 16);
+    XSetFunction(display, gc, GXxor);
+    XSetForeground(display, gc, 0xfful);
+    XDrawRectangle(display, pix, gc, 1, 2, 12, 12);
+    CHECK((pixel_at(display, pix, 2, 2) & 0xfffffful) == 0x1122ccul &&
+              (pixel_at(display, pix, 6, 2) & 0xfffffful) == 0x112233ul,
+          "XOR drew a dashed rectangle solid");
+    XSetFunction(display, gc, GXcopy);
+    XSetLineAttributes(display, gc, 0, LineSolid, CapButt, JoinMiter);
+
+    Window parent =
+        XCreateSimpleWindow(display, root, 0, 0, 40, 40, 0, 0, 0x112233ul);
+    Window child =
+        XCreateSimpleWindow(display, parent, 10, 10, 20, 20, 0, 0, 0x112233ul);
+    XMapWindow(display, parent);
+    XMapWindow(display, child);
+    XSetPlaneMask(display, gc, AllPlanes);
+    XSetForeground(display, gc, 0x112233ul);
+    XFillRectangle(display, child, gc, 0, 0, 20, 20);
+    XSetForeground(display, gc, 0xfful);
+    XSetPlaneMask(display, gc, 0xfful);
+    XFillRectangle(display, child, gc, 12, 12, 3, 3);
+    CHECK((pixel_at(display, child, 13, 13) & 0xfffffful) == 0x1122fful,
+          "masked drawing missed the child window's offset");
+
+    XSetPlaneMask(display, gc, AllPlanes);
+    XSetForeground(display, gc, 0x112233ul);
+    XFillRectangle(display, child, gc, 0, 0, 20, 20);
+    XSetForeground(display, gc, 0xfful);
+    XSetPlaneMask(display, gc, 0xfful);
+    XFillRectangle(display, parent, gc, 0, 0, 40, 40);
+    CHECK((pixel_at(display, child, 5, 5) & 0xfffffful) == 0x112233ul,
+          "masked fill painted over a mapped child");
+
+    XSetPlaneMask(display, gc, AllPlanes);
+    XSetForeground(display, gc, 0x445566ul);
+    XFillRectangle(display, child, gc, 0, 0, 20, 20);
+    XFillRectangle(display, source, gc, 0, 0, 40, 40);
+    XSetPlaneMask(display, gc, 0xfful);
+    XSetFunction(display, gc, GXinvert);
+    XCopyArea(display, source, parent, gc, 0, 0, 40, 40, 0, 0);
+    CHECK((pixel_at(display, child, 5, 5) & 0xfffffful) == 0x445566ul,
+          "raster copy painted over a mapped child");
+    XDestroyWindow(display, parent);
+
+    XSetWindowAttributes attrs = {0};
+    Window deep = XCreateWindow(display, root, 0, 0, 16, 16, 0, 32, InputOutput,
+                                CopyFromParent, 0, &attrs);
+    Window inherited =
+        XCreateWindow(display, deep, 0, 0, 8, 8, 0, CopyFromParent, InputOutput,
+                      CopyFromParent, 0, &attrs);
+    XMapWindow(display, deep);
+    XMapWindow(display, inherited);
+    XSetFunction(display, gc, GXcopy);
+    XSetPlaneMask(display, gc, AllPlanes);
+    XSetForeground(display, gc, 0x80102030ul);
+    XFillRectangle(display, inherited, gc, 0, 0, 8, 8);
+    XSetPlaneMask(display, gc, 0x00fffffful);
+    XSetForeground(display, gc, 0x40a0b0c0ul);
+    XFillRectangle(display, inherited, gc, 0, 0, 8, 8);
+    CHECK(pixel_at(display, inherited, 2, 2) == 0x80a0b0c0ul,
+          "inherited depth-32 alpha was overwritten");
+    XDestroyWindow(display, deep);
+
+    XFreeGC(display, gc);
+    XFreePixmap(display, source);
+    XFreePixmap(display, pix);
+    return 1;
+}
+
 static int test_fill_tiled(Display *display)
 {
     Window root = RootWindow(display, DefaultScreen(display));
@@ -18071,6 +18340,10 @@ int main(void)
     run_test("colors", test_colors);
     run_test("pixmaps", test_pixmaps);
     run_test("drawables_and_gcs", test_drawables_and_gcs);
+    run_test("depth32_plane_mask", test_depth32_plane_mask);
+    run_test("depth1_raster_ops", test_depth1_raster_ops);
+    run_test("thin_arc_raster_ops", test_thin_arc_raster_ops);
+    run_test("raster_path_limits", test_raster_path_limits);
     run_test("fill_tiled", test_fill_tiled);
     run_test("fill_tiled_limits", test_fill_tiled_limits);
     run_test("eccentric_arc_coverage", test_eccentric_arc_coverage);
