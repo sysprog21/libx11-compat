@@ -18,6 +18,7 @@
 #include <X11/cursorfont.h>
 #include "sdl-compat.h"
 #include <limits.h>
+#include <poll.h>
 #include <wchar.h>
 #include <fontconfig/fontconfig.h>
 
@@ -12967,6 +12968,197 @@ static int test_event_serials_advance(Display *display)
     return 1;
 }
 
+static void test_sync_in_preedit_start(XIM context,
+                                       XPointer client_data,
+                                       XPointer call_data)
+{
+    (void) call_data;
+    *(Bool *) client_data = True;
+    XSync(XDisplayOfIM(XIMOfIC((XIC) context)), True);
+}
+
+static void test_sync_in_preedit_draw(XIM context,
+                                      XPointer client_data,
+                                      XPointer call_data)
+{
+    (void) call_data;
+    static const char *const updates[] = {"ab", "abc"};
+    int *draws = (int *) client_data;
+    if ((*draws)++ >= (int) ARRAY_LENGTH(updates))
+        return;
+    SDL_Event next;
+    SDL_zero(next);
+    next.type = SDL_TEXTEDITING;
+    XC_SET_EDITING_EVENT(next, updates[*draws - 1]);
+    SDL_PushEvent(&next);
+    XSync(XDisplayOfIM(XIMOfIC((XIC) context)), True);
+}
+
+static void *sync_discard_off_thread(void *display)
+{
+    XSync(display, True);
+    return NULL;
+}
+
+static int sync_discard_xcb_owns(Display *display)
+{
+    (void) display;
+    return 1;
+}
+
+static int test_sync_discard(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None, "sync: window creation failed");
+    XSelectInput(display, win, KeyPressMask | ExposureMask);
+    CHECK(XMapWindow(display, win), "sync: map failed");
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "sync: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "sync: XCreateIC failed");
+    XSetICFocus(ic);
+    XSync(display, True);
+
+    XEvent message = make_event(ClientMessage, win);
+    message.xclient.format = 32;
+
+    /* One event in each place: already converted, and still in SDL's queue or
+     * the wrapper's text queue.
+     */
+    XPutBackEvent(display, &message);
+    CHECK(XSendEvent(display, win, False, NoEventMask, &message),
+          "sync: XSendEvent failed");
+    XClearArea(display, win, 0, 0, 0, 0, True);
+    SDL_Event commit;
+    set_text_input_event(&commit, "stale");
+    CHECK(SDL_PushEvent(&commit) > 0, "sync: could not queue text");
+
+    XSync(display, False);
+    CHECK(XPending(display) >= 4, "sync: XSync without discard lost events");
+    XSync(display, True);
+    CHECK(XEventsQueued(display, QueuedAlready) == 0,
+          "sync: XSync discard left converted events");
+    CHECK(XPending(display) == 0, "sync: XSync discard left queued events");
+    struct pollfd wake = {ConnectionNumber(display), POLLIN, 0};
+    CHECK(poll(&wake, 1, 0) == 0, "sync: XSync discard left the pipe readable");
+
+    CHECK(XSendEvent(display, win, False, NoEventMask, &message),
+          "sync: XSendEvent after discard failed");
+    XEvent next;
+    CHECK(XCheckTypedEvent(display, ClientMessage, &next),
+          "sync: no delivery after discard");
+
+    /* SDL's queue is shared, so it is left alone while another display is open,
+     * and a thread that is not the event thread must not convert from it.
+     */
+    Display *other = XOpenDisplay(NULL);
+    CHECK(other, "sync: second XOpenDisplay failed");
+    CHECK(XSendEvent(display, win, False, NoEventMask, &message),
+          "sync: XSendEvent with two displays failed");
+    XSync(other, True);
+    CHECK(XCheckTypedEvent(display, ClientMessage, &next),
+          "sync: discard on one display took another's event");
+    XCloseDisplay(other);
+
+    CHECK(XSendEvent(display, win, False, NoEventMask, &message),
+          "sync: XSendEvent before worker sync failed");
+    pthread_t worker;
+    CHECK(!pthread_create(&worker, NULL, sync_discard_off_thread, display),
+          "sync: could not start worker");
+    pthread_join(worker, NULL);
+    CHECK(XCheckTypedEvent(display, ClientMessage, &next),
+          "sync: discard off the event thread converted SDL events");
+
+    /* A callback that syncs while its batch is being converted also drops the
+     * events behind it in that batch.
+     */
+    Bool synced = False;
+    XIMCallback startCb = {(XPointer) &synced, test_sync_in_preedit_start};
+    XVaNestedList attributes =
+        XVaCreateNestedList(0, XNPreeditStartCallback, &startCb, NULL);
+    CHECK(attributes, "sync: no preedit attributes");
+    XIC composing =
+        XCreateIC(im, XNInputStyle, XIMPreeditCallbacks | XIMStatusNothing,
+                  XNClientWindow, win, XNFocusWindow, win, XNPreeditAttributes,
+                  attributes, NULL);
+    XFree(attributes);
+    CHECK(composing, "sync: preedit XCreateIC failed");
+    XSetICFocus(composing);
+    XSync(display, True);
+    SDL_Event editing;
+    SDL_zero(editing);
+    editing.type = SDL_TEXTEDITING;
+    XC_SET_EDITING_EVENT(editing, "x");
+    set_text_input_event(&commit, "behind");
+    CHECK(SDL_PushEvent(&editing) > 0 && SDL_PushEvent(&commit) > 0,
+          "sync: could not queue preedit and text");
+    XPending(display);
+    CHECK(synced, "sync: preedit start callback did not run");
+    CHECK(!XCheckTypedEvent(display, KeyPress, &next),
+          "sync: discard from a callback left the rest of the batch");
+    CHECK(!XmbResetIC(composing),
+          "sync: preedit outlived the commit discarded from its callback");
+    XDestroyIC(composing);
+
+    /* The commit being converted when its own callback syncs goes too. */
+    synced = False;
+    XIMCallback doneCb = {(XPointer) &synced, test_sync_in_preedit_start};
+    attributes = XVaCreateNestedList(0, XNPreeditDoneCallback, &doneCb, NULL);
+    CHECK(attributes, "sync: no preedit-done attributes");
+    composing =
+        XCreateIC(im, XNInputStyle, XIMPreeditCallbacks | XIMStatusNothing,
+                  XNClientWindow, win, XNFocusWindow, win, XNPreeditAttributes,
+                  attributes, NULL);
+    XFree(attributes);
+    CHECK(composing, "sync: preedit-done XCreateIC failed");
+    XSetICFocus(composing);
+    XSync(display, True);
+    set_text_input_event(&commit, "own");
+    CHECK(SDL_PushEvent(&editing) > 0 && SDL_PushEvent(&commit) > 0,
+          "sync: could not queue preedit and its commit");
+    XPending(display);
+    CHECK(synced, "sync: preedit done callback did not run");
+    CHECK(!XCheckTypedEvent(display, KeyPress, &next),
+          "sync: the commit that synced was delivered");
+    XDestroyIC(composing);
+
+    /* An update raised while applying a deferred one is not lost either. */
+    int draws = 0;
+    XIMCallback drawCb = {(XPointer) &draws, test_sync_in_preedit_draw};
+    attributes = XVaCreateNestedList(0, XNPreeditDrawCallback, &drawCb, NULL);
+    CHECK(attributes, "sync: no preedit-draw attributes");
+    composing =
+        XCreateIC(im, XNInputStyle, XIMPreeditCallbacks | XIMStatusNothing,
+                  XNClientWindow, win, XNFocusWindow, win, XNPreeditAttributes,
+                  attributes, NULL);
+    XFree(attributes);
+    CHECK(composing, "sync: preedit-draw XCreateIC failed");
+    XSetICFocus(composing);
+    XSync(display, True);
+    CHECK(SDL_PushEvent(&editing) > 0, "sync: could not queue first update");
+    XPending(display);
+    CHECK(draws == 3, "sync: a nested preedit update was dropped");
+    XDestroyIC(composing);
+
+    /* XCB's own queue access must not let XSync drop what XCB owns. */
+    XPutBackEvent(display, &message);
+    libx11CompatSetEventQueueOwnerHook(sync_discard_xcb_owns);
+    libx11CompatBeginXcbEventAccess();
+    XSync(display, True);
+    libx11CompatEndXcbEventAccess();
+    libx11CompatSetEventQueueOwnerHook(NULL);
+    CHECK(XCheckTypedEvent(display, ClientMessage, &next),
+          "sync: discard reached a queue XCB owns");
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    XSync(display, True);
+    return 1;
+}
+
 static void test_reset_in_preedit_start(XIM context,
                                         XPointer client_data,
                                         XPointer call_data)
@@ -17779,6 +17971,7 @@ int main(void)
     run_test("preedit_preserves_client_content",
              test_preedit_preserves_client_content);
     run_test("event_serials_advance", test_event_serials_advance);
+    run_test("sync_discard", test_sync_discard);
     run_test("input_methods", test_input_methods);
     run_test("im_reset", test_im_reset);
     run_test("im_commit_ownership", test_im_commit_ownership);

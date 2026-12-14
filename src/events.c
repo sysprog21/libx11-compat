@@ -1410,6 +1410,23 @@ typedef struct DrainedEventTail {
 
 static COMPAT_THREAD_LOCAL DrainedEventTail *drainedEventTail;
 
+/* An IM commit's text lives in the global commit table keyed by the id stored
+ * in xkey.subwindow. When its synthetic KeyPress is discarded instead of
+ * delivered, release that entry so it does not linger until eviction. Real keys
+ * leave subwindow None, so the keycode==0 guard keeps this from touching a
+ * normal KeyPress whose subwindow is a child window.
+ */
+static void releaseDiscardedImCommit(const XEvent *event)
+{
+    if (event->type == KeyPress && event->xkey.keycode == 0)
+        inputMethodConsumePendingText((unsigned long) event->xkey.subwindow);
+}
+
+/* Counts this thread's discards, so that a conversion can tell that one ran
+ * underneath it, from a preedit callback.
+ */
+static COMPAT_THREAD_LOCAL unsigned int discardGeneration;
+
 static int convertDrainedEvent(Display *display,
                                SDL_Event *batch,
                                int count,
@@ -1418,12 +1435,23 @@ static int convertDrainedEvent(Display *display,
 {
     if (batch[index].type == SDL_FIRSTEVENT)
         return -1;
+
+    /* Claim the slot before converting. A preedit callback can reach the same
+     * batch again through XSync, which must not convert this event twice.
+     */
+    SDL_Event event = batch[index];
+    batch[index].type = SDL_FIRSTEVENT;
     DrainedEventTail tail = {batch + index + 1, count - index - 1,
                              drainedEventTail};
     drainedEventTail = &tail;
-    int result = convertEventBehind(display, &batch[index], converted, True,
+    unsigned int generation = discardGeneration;
+    int result = convertEventBehind(display, &event, converted, True,
                                     tail.events, tail.count);
     drainedEventTail = tail.previous;
+    if (result == 0 && generation != discardGeneration) {
+        releaseDiscardedImCommit(converted);
+        return -1;
+    }
     return result;
 }
 
@@ -2270,16 +2298,28 @@ static Bool removeMatchingPutBackIfEvent(Display *display,
     return False;
 }
 
-/* An IM commit's text lives in the global commit table keyed by the id stored
- * in xkey.subwindow. When its synthetic KeyPress is discarded instead of
- * delivered, release that entry so it does not linger until eviction. Real keys
- * leave subwindow None, so the keycode==0 guard keeps this from touching a
- * normal KeyPress whose subwindow is a child window.
- */
-static void releaseDiscardedImCommit(const XEvent *event)
+/* Drop this display's already converted events, all of them for window None. */
+static void discardPutBackEvents(Display *display, Window window)
 {
-    if (event->type == KeyPress && event->xkey.keycode == 0)
-        inputMethodConsumePendingText((unsigned long) event->xkey.subwindow);
+    int removed = 0;
+    lockPutBackEvents();
+    PutBackEvent **link = &putBackEvents;
+    while (*link) {
+        PutBackEvent *node = *link;
+        if (node->display == display &&
+            (window == None || node->event.xany.window == window)) {
+            *link = node->next;
+            releaseDiscardedImCommit(&node->event);
+            free(node);
+            removed++;
+            continue;
+        }
+        link = &node->next;
+    }
+    unlockPutBackEvents();
+
+    while (removed-- > 0)
+        READ_EVENT_IN_PIPE(display);
 }
 
 void discardQueuedEventsForWindow(Display *display, Window window)
@@ -2296,24 +2336,7 @@ void discardQueuedEventsForWindow(Display *display, Window window)
      * nothing, and putBackEventsLock nests inside (display-then-fine-grained).
      */
     LockDisplay(display);
-    int removedPutBackEvents = 0;
-    lockPutBackEvents();
-    PutBackEvent **link = &putBackEvents;
-    while (*link) {
-        PutBackEvent *node = *link;
-        if (node->display == display && node->event.xany.window == window) {
-            *link = node->next;
-            releaseDiscardedImCommit(&node->event);
-            free(node);
-            removedPutBackEvents++;
-            continue;
-        }
-        link = &node->next;
-    }
-    unlockPutBackEvents();
-
-    while (removedPutBackEvents-- > 0)
-        READ_EVENT_IN_PIPE(display);
+    discardPutBackEvents(display, window);
 
     int qlen = 0;
     getEventQueueLength(&qlen);
@@ -5340,11 +5363,80 @@ void libx11CompatEndXcbEventAccess(void)
         xcbEventAccessDepth--;
 }
 
-static Bool xlibMayConsumeEvents(Display *display)
+static Bool xlibOwnsEventQueue(Display *display)
 {
     DisplayPredicateHook owner =
         atomic_load_explicit(&eventQueueOwnerHook, memory_order_acquire);
-    return xcbEventAccessDepth || !owner || owner(display) == 0;
+    return !owner || owner(display) == 0;
+}
+
+static Bool xlibMayConsumeEvents(Display *display)
+{
+    return xcbEventAccessDepth || xlibOwnsEventQueue(display);
+}
+
+/* Events drained by a caller further up this stack (XSync from a preedit
+ * callback) are older than anything still queued. Convert and drop them here;
+ * the outer loop then finds their slots claimed.
+ */
+static void discardDrainedTails(Display *display, DrainedEventTail *tail)
+{
+    if (!tail)
+        return;
+
+    /* Outer batches were drained first, so they are converted first. */
+    discardDrainedTails(display, tail->previous);
+    for (int i = 0; i < tail->count; i++) {
+        XEvent converted;
+        if (convertDrainedEvent(display, tail->events, tail->count, i,
+                                &converted) == 0)
+            releaseDiscardedImCommit(&converted);
+    }
+}
+
+/* SDL's queue is shared by every display and its events name no owner, so a
+ * second open display makes it unsafe to claim them for one of them.
+ */
+static Bool isOnlyTrackedDisplay(void)
+{
+    lockTrackedDisplays();
+    Bool only = trackedDisplays.length == 1;
+    unlockTrackedDisplays();
+    return only;
+}
+
+void discardAllQueuedEvents(Display *display)
+{
+    /* XSync is Xlib's even while XCB is being served, so the access XCB grants
+     * itself does not count here.
+     */
+    if (!xlibOwnsEventQueue(display))
+        return;
+    pumpEventsSafe();
+    LockDisplay(display);
+
+    /* Convert before dropping: conversion is what updates input and window
+     * state and runs the internal requests that travel through the same queue.
+     * It calls into SDL, so only the event thread does it; other callers, and
+     * clients with several displays, drop just what was already converted for
+     * this one.
+     */
+    if (onMainEventThread() && isOnlyTrackedDisplay()) {
+        discardGeneration++;
+        discardDrainedTails(display, drainedEventTail);
+
+        /* Converting can queue follow-on events, so repeat, but not forever for
+         * a source that posts continuously.
+         */
+        for (int round = 0; round < 4; round++) {
+            drainSdlEventsToPutBack(display);
+            int queued = 0;
+            if (!getEventQueueLength(&queued) || queued <= 0)
+                break;
+        }
+    }
+    discardPutBackEvents(display, None);
+    UnlockDisplay(display);
 }
 
 int XNextEvent(Display *display, XEvent *event_return)
