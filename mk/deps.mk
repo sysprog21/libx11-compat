@@ -44,4 +44,9 @@ endif
 $(ALL_DEPS):
 	@:
 
+# Cleaning needs no header tracking. Reading the depfiles would make Make
+# bring their prerequisites up to date first, restaging sources only to
+# delete them.
+ifneq ($(filter-out clean distclean clean-% %-clean,$(or $(MAKECMDGOALS),all)),)
 -include $(ALL_DEPS)
+endif
