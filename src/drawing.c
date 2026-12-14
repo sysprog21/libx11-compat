@@ -7628,18 +7628,16 @@ int XFillRectangles(Display *display,
      * draws nothing leaves it False and keeps the child-repaint post-step.
      */
     Bool childrenPunched = False;
-    if (gContext->fillStyle == FillSolid) {
-        LOG("Fill_style is %s\n", "FillSolid");
-        /* Covers both the renderer fill and the software raster path. */
-        fillRectsWithStyle(renderer, gc, d, sdlRectangles, validRectangles);
-        childrenPunched = clipByChildren;
-    } else if (gContext->fillStyle == FillTiled) {
-        LOG("Fill_style is %s\n", "FillTiled");
-        if (!tileFillUsable(display, d, gc)) {
+    if (gContext->fillStyle == FillSolid || gContext->fillStyle == FillTiled) {
+        LOG("Fill_style is %s\n",
+            gContext->fillStyle == FillSolid ? "FillSolid" : "FillTiled");
+        if (gContext->fillStyle == FillTiled &&
+            !tileFillUsable(display, d, gc)) {
             SDL_FreeSurface(shapeBase);
             free(heapRectangles);
             return 0;
         }
+        /* Covers both the renderer fill and the software raster path. */
         if (!fillRectsWithStyle(renderer, gc, d, sdlRectangles,
                                 validRectangles)) {
             handleError(0, display, d, 0, BadAlloc, 0);

@@ -312,9 +312,9 @@ void freeTextStamps(void);
 /* Single-slot (renderer, gc, generation) cache. The shim is single threaded and
  * tends to issue runs of draw calls against one renderer with the same GC, so a
  * one-deep cache catches most redundant pushes. applySdlDrawState pushes the
- * requested blend mode + color only when the cached state diverges;
- * invalidateGcStateCache is called from XFreeGC so stale GC pointers don't fool
- * a future generation match.
+ * color and SDL_BLENDMODE_NONE (core X drawing never blends) only when the
+ * cached state diverges; invalidateGcStateCache is called from XFreeGC so stale
+ * GC pointers don't fool a future generation match.
  */
 void applySdlDrawState(SDL_Renderer *renderer, GC gc, unsigned long color);
 void invalidateGcStateCache(GC gc);
