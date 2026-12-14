@@ -437,19 +437,16 @@ KeyCode XKeysymToKeycode(Display *display, KeySym keysym)
     /* Reverse scan for keysyms carried by several SDL keys (SDLK_RETURN and
      * SDLK_RETURN2 both map to XK_Return; likewise Delete/Clear/Cancel/KP
      * separators). Prefer the ASCII/physical key (SDL keycode < 0x80) in a
-     * first pass, then fall back to the scancode keys, mirroring the
-     * ASCII-first preference XkbKeycodeToKeysym uses in the forward direction.
-     * This matters because real events for these keys arrive as the low-byte
-     * keycode (Return is keycode 13 via keycodeForSdlKeycode(SDLK_RETURN)); if
-     * XKeysymToKeycode returned the secondary scancode keycode instead, a Motif
-     * grab or translation keyed by XKeysymToKeycode(XK_Return) would never
-     * match the physical key.
+     * first pass, then fall back to the scancode keys. This matters because
+     * real events for these keys arrive as the low-byte keycode (Return is
+     * keycode 13 via keycodeForSdlKeycode(SDLK_RETURN)); if XKeysymToKeycode
+     * returned the secondary scancode keycode instead, a Motif grab or
+     * translation keyed by XKeysymToKeycode(XK_Return) would never match the
+     * physical key.
      *
-     * Both passes gate on the round-trip: X keycodes are the low byte of the
-     * SDL keycode, so a 0x4000xxxx scancode key can alias onto an ASCII key
-     * (SDLK_EXECUTE 0x40000074 truncates to 116, exactly SDLK_t). Only accept a
-     * keycode that maps back to this keysym; otherwise it belongs to the ASCII
-     * key and returning it would misbind the special key onto it.
+     * Both passes gate on the round-trip: a key outside the table's scancode
+     * range maps to its low byte, which can belong to another key. Only accept
+     * a keycode that maps back to this keysym.
      */
     for (int pass = 0; pass < 2; pass++) {
         for (int i = SDL_KEYCODE_TO_KEYSYM_LENGTH - 1; i >= 0; i--) {
@@ -543,22 +540,16 @@ static KeySym baseKeysymForKeycode(KeyCode keycode)
         }
     }
 
-    /* Several SDL keycodes can share a low byte: an ASCII key (< 0x80, whose
-     * keycode is its own low byte) and a 0x4000xxxx scancode key that truncates
-     * onto it (e.g. SDLK_RETURN 0x0d and SDLK_AC_HOME 0x4000010d both hit
-     * keycode 13). Prefer the ASCII key so its canonical keysym wins; otherwise
-     * a plain-reverse scan would return the scancode key's keysym (XK_Home for
-     * Return) and swallow it. This mirrors the round-trip guard
-     * XKeysymToKeycode uses in the reverse direction. Fall back to the reverse
-     * scan for keycodes that only a scancode key provides.
+    /* Several SDL keycodes share a low byte, so only a key that maps to this
+     * keycode counts: a 0x4000xxxx scancode key has its own keycode from 128 up
+     * and would otherwise also show at its low byte (XK_Find at 12, F8 at 'A').
      */
     for (int i = SDL_KEYCODE_TO_KEYSYM_LENGTH - 1; i >= 0; i--) {
-        if (SDLKeycodeToKeySym[i].keycode < 0x80 &&
-            (SDLKeycodeToKeySym[i].keycode & 0xFF) == keycode)
-            return SDLKeycodeToKeySym[i].keysym;
-    }
-    for (int i = SDL_KEYCODE_TO_KEYSYM_LENGTH - 1; i >= 0; i--) {
-        if ((SDLKeycodeToKeySym[i].keycode & 0xFF) == keycode)
+        /* The low-byte test keeps this off keycodeForSdlKeycode's table scan.
+         */
+        int candidate = SDLKeycodeToKeySym[i].keycode;
+        if ((candidate & 0xFF) == keycode &&
+            keycodeForSdlKeycode(candidate) == keycode)
             return SDLKeycodeToKeySym[i].keysym;
     }
     LOG("%s: Got unimplemented keycode %c\n", __func__, keycode);
