@@ -5863,14 +5863,16 @@ int XEventsQueued(Display *display, int mode)
         return 0;
     if (mode == QueuedAlready) {
         /* With several displays, qlen counts events that may prove to be
-         * another's, and XNextEvent would block on those. Convert them first.
+         * another's, and XNextEvent would block on those. Convert them first,
+         * or off the event thread count only what is already this display's.
          */
         lockWake();
         Bool shared = trackedDisplays.length > 1;
         unlockWake();
-        if (shared && onMainEventThread())
-            return drainSdlEventsToPutBack(display);
-        return displayEventQueueLength(display);
+        if (!shared)
+            return displayEventQueueLength(display);
+        return onMainEventThread() ? drainSdlEventsToPutBack(display)
+                                   : countPutBackEvents(display);
     }
     if (mode == QueuedAfterFlush) {
         pumpEventsSafe();

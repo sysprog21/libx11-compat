@@ -13013,10 +13013,11 @@ static int sync_discard_xcb_owns(Display *display)
     return 1;
 }
 
-static Bool connection_readable(Display *display)
+/* poll's result, so a check for quiet does not pass on an error. */
+static int connection_readable(Display *display)
 {
     struct pollfd wake = {ConnectionNumber(display), POLLIN, 0};
-    return poll(&wake, 1, 0) == 1;
+    return poll(&wake, 1, 0);
 }
 
 static int test_sync_discard(Display *display)
@@ -13054,7 +13055,7 @@ static int test_sync_discard(Display *display)
     CHECK(XEventsQueued(display, QueuedAlready) == 0,
           "sync: XSync discard left converted events");
     CHECK(XPending(display) == 0, "sync: XSync discard left queued events");
-    CHECK(!connection_readable(display),
+    CHECK(connection_readable(display) == 0,
           "sync: XSync discard left the pipe readable");
 
     CHECK(XSendEvent(display, win, False, NoEventMask, &message),
@@ -13193,6 +13194,18 @@ static Bool send_message(Display *from, Window to, long tag)
     return XSendEvent(from, to, False, NoEventMask, &message) != 0;
 }
 
+typedef struct {
+    Display *display;
+    int queued;
+} CountArgs;
+
+static void *count_queued(void *data)
+{
+    CountArgs *args = data;
+    args->queued = XEventsQueued(args->display, QueuedAlready);
+    return NULL;
+}
+
 /* SDL has one event queue for every display, so each event has to find the one
  * it is for, whichever drains it.
  */
@@ -13224,8 +13237,8 @@ static int test_event_ownership(Display *display)
     CHECK(send_message(display, win, 3), "owner: send failed");
     CHECK(!XCheckTypedEvent(other, ClientMessage, &event),
           "owner: the wrong display took an event");
-    CHECK(connection_readable(display), "owner: owner was not woken");
-    CHECK(!connection_readable(other),
+    CHECK(connection_readable(display) == 1, "owner: owner was not woken");
+    CHECK(connection_readable(other) == 0,
           "owner: an event woke a display it is not for");
     CHECK(take_message(display, 3), "owner: event lost to another drain");
 
@@ -13272,11 +13285,19 @@ static int test_event_ownership(Display *display)
     CHECK(XEventsQueued(display, QueuedAlready) == 0,
           "owner: QueuedAlready counted another display's event");
     CHECK(take_message(other, 12), "owner: counting lost an event");
+    CHECK(send_message(display, theirs, 14), "owner: send failed");
+    CountArgs count = {display, -1};
+    pthread_t counter;
+    CHECK(pthread_create(&counter, NULL, count_queued, &count) == 0,
+          "owner: thread creation failed");
+    pthread_join(counter, NULL);
+    CHECK(count.queued == 0, "owner: a worker counted another display's event");
+    CHECK(take_message(other, 14), "owner: a worker's count lost an event");
 
     /* A closed display's events and claims go with it. */
     CHECK(send_message(display, theirs, 13), "owner: send failed");
     XCloseDisplay(other);
-    CHECK(!connection_readable(display),
+    CHECK(connection_readable(display) == 0,
           "owner: a closed display's event left the pipe readable");
     CHECK(XEventsQueued(display, QueuedAlready) == 0,
           "owner: a closed display's event is still counted");
