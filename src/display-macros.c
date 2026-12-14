@@ -238,7 +238,8 @@ int XProtocolRevision(Display *display)
 
 int XQLength(Display *display)
 {
-    return QLength(display);
+    /* Not the bare qlen, which counts events that may be another display's. */
+    return XEventsQueued(display, QueuedAlready);
 }
 
 Window XRootWindow(Display *display, int screen_number)

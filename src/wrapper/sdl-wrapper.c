@@ -147,6 +147,9 @@ SDL_WRAP_VOID(SDL_DestroyTexture, (SDL_Texture * texture), (texture))
 SDL_WRAP_VOID(SDL_DestroyWindow, (SDL_Window * window), (window))
 SDL_WRAP_VOID(SDL_DisableScreenSaver, (void), ())
 SDL_WRAP_VOID(SDL_EnableScreenSaver, (void), ())
+SDL_WRAP_VOID(SDL_FilterEvents,
+              (SDL_EventFilter filter, void *userdata),
+              (filter, userdata))
 SDL_WRAP(int,
          SDL_FillRect,
          (SDL_Surface * dst, const SDL_Rect *rect, Uint32 color),

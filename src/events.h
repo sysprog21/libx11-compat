@@ -49,6 +49,8 @@
 #define HAS_EVENT_MASK(window, mask) \
     ((GET_WINDOW_STRUCT(window)->eventMask & mask) == mask)
 
+/* Names an open display for window event routing; 0 is none. */
+unsigned int eventDisplayId(Display *display);
 int initEventPipe(Display *display);
 void closeEventPipe(Display *display);
 void captureMainEventThreadIfUnset(void);

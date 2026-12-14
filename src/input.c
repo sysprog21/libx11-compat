@@ -232,6 +232,7 @@ int XSelectInput(Display *display, Window window, long event_mask)
     // https://tronche.com/gui/x/xlib/event-handling/XSelectInput.html
     TYPE_CHECK(window, WINDOW, display, 0);
     GET_WINDOW_STRUCT(window)->eventMask = event_mask;
+    GET_WINDOW_STRUCT(window)->selector = eventDisplayId(display);
     LOG("%s: window=%lu mask=0x%lx keyPress=0x%lx keyRelease=0x%lx "
         "exposure=0x%lx structure=0x%lx property=0x%lx\n",
         __func__, window, event_mask, event_mask & KeyPressMask,
