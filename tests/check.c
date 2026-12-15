@@ -17,6 +17,9 @@
 #include <X11/keysym.h>
 #include <X11/cursorfont.h>
 #include "sdl-compat.h"
+#ifndef LIBX11_COMPAT_SDL3
+#include <SDL_syswm.h>
+#endif
 #include <limits.h>
 #include <poll.h>
 #include <wchar.h>
@@ -13988,6 +13991,74 @@ static int test_im_commit_ownership(Display *display)
     return 1;
 }
 
+#if defined(__linux__) && !defined(LIBX11_COMPAT_SDL3)
+/* Queue an SDL_SYSWMEVENT in SDL's own queue. SDL2 cannot save the text queued
+ * ahead of a stop while one is pending, so a stop that keeps the queue is
+ * skipped and text input stays on.
+ */
+static Bool queue_syswm_event(void)
+{
+    static SDL_SysWMmsg message;
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = SDL_SYSWMEVENT;
+    event.syswm.msg = &message;
+    return push_native_sdl_event(&event);
+}
+
+/* A window that selects key events while no context is focused must turn the
+ * host's text input off, or each key arrives twice, as a KeyPress and as a
+ * text event. The stop is the plain one: the keeping stop is skipped when SDL
+ * cannot save the queue, and nothing is waiting for text then.
+ */
+static int test_im_key_selection_stops_text_input(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    Window other = XCreateSimpleWindow(display, root, 80, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None && other != None, "im-key-select: windows failed");
+    CHECK(XMapWindow(display, win), "im-key-select: map failed");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-key-select: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "im-key-select: XCreateIC failed");
+    XSetICFocus(ic);
+    CHECK(SDL_IsTextInputActive(),
+          "im-key-select: a focused context did not start text input");
+    XUnsetICFocus(ic);
+
+    if (!queue_syswm_event()) {
+        puts(
+            "skip im_key_selection_stops_text_input (sdl2-compat cannot "
+            "queue SDL_SYSWMEVENT)");
+        XDestroyIC(ic);
+        XCloseIM(im);
+        XDestroyWindow(display, other);
+        XDestroyWindow(display, win);
+        return 1;
+    }
+    SDL_StartTextInput();
+    XSelectInput(display, win, KeyPressMask);
+    CHECK(!SDL_IsTextInputActive(),
+          "im-key-select: XSelectInput left text input running");
+
+    XSelectInput(display, other, KeyPressMask);
+    SDL_StartTextInput();
+    CHECK(XMapWindow(display, other), "im-key-select: second map failed");
+    CHECK(!SDL_IsTextInputActive(),
+          "im-key-select: XMapWindow left text input running");
+
+    SDL_FlushEvent(SDL_SYSWMEVENT);
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, other);
+    XDestroyWindow(display, win);
+    return 1;
+}
+#endif
+
 static int test_input_methods(Display *display)
 {
     XIM im = XOpenIM(display, NULL, NULL, NULL);
@@ -18403,6 +18474,10 @@ int main(void)
     run_test("event_serials_advance", test_event_serials_advance);
     run_test("sync_discard", test_sync_discard);
     run_test("event_ownership", test_event_ownership);
+#if defined(__linux__) && !defined(LIBX11_COMPAT_SDL3)
+    run_test("im_key_selection_stops_text_input",
+             test_im_key_selection_stops_text_input);
+#endif
     run_test("input_methods", test_input_methods);
     run_test("im_reset", test_im_reset);
     run_test("im_commit_ownership", test_im_commit_ownership);

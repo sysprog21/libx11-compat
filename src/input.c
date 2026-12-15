@@ -243,8 +243,7 @@ int XSelectInput(Display *display, Window window, long event_mask)
         /* Suppress SDL_TEXTINPUT so each key produces a single XKey event
          * instead of doubling up with a translated text event.
          */
-        inputMethodNoteTextInputStopped();
-        SDL_StopTextInput();
+        inputMethodStopHostTextInput();
     }
 
     /* Previously this also called setKeyboardFocus(window) whenever

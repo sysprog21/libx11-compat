@@ -1489,8 +1489,7 @@ static int mapWindowImpl(Display *display, Window window)
              * from the active Motif dialog and prevented popup shells from
              * finishing their map sequence.
              */
-            inputMethodNoteTextInputStopped();
-            SDL_StopTextInput();
+            inputMethodStopHostTextInput();
         }
 
         /* First top-level mapping is the canonical "window is up" signal for an
