@@ -4689,6 +4689,7 @@ static Bool convertWindowEvent(Display *display,
                  !isParent(eventWindow, currentFocus)))
                 syncKeyboardFocusFromHost(eventWindow);
         }
+        inputMethodStartTextInputOnFocus(sdlEvent->window.windowID);
         /* fallthrough */
     case SDL_WINDOWEVENT_FOCUS_LOST:
         if (XC_WINDOW_SUBEVENT(sdlEvent) == SDL_WINDOWEVENT_FOCUS_LOST) {
@@ -4798,6 +4799,12 @@ static int convertSdlEvent(Display *display,
 #endif
         if (shouldSuppressIMTextKeydown(display, sdlEvent, behind, behindCount))
             return -1;
+        /* The key proves its window holds the host keyboard focus even when
+         * SDL sent no focus event for it, so a context still waiting for text
+         * input starts it now. This key was decided before the start and is
+         * delivered as typed.
+         */
+        inputMethodStartTextInputOnKey(sdlEvent->key.windowID);
         type = KeyPress;
         LOG("SDL_KEYDOWN for winId %d\n", sdlEvent->key.windowID);
     case SDL_KEYUP:

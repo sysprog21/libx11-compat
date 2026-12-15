@@ -672,9 +672,9 @@ static inline void xc_SetTextInputRect(const SDL_Rect *rect)
  * before the zero-argument SDL_StartTextInput/SDL_StopTextInput macros below,
  * which would reject a one-argument call.
  */
-static inline void xc_StartTextInputOn(SDL_Window *w)
+static inline bool xc_StartTextInputOn(SDL_Window *w)
 {
-    SDL_StartTextInput(w);
+    return SDL_StartTextInput(w);
 }
 
 static inline void xc_StopTextInputOn(SDL_Window *w)

@@ -13605,8 +13605,27 @@ static void test_destroy_ic_in_preedit_done(XIM context,
     XDestroyIC((XIC) context);
 }
 
+/* A mapped window that holds the host keyboard focus. SDL3 runs text input on
+ * that window, so a context focused with no such window has no text input to
+ * commit from.
+ */
+static Window open_host_focus_window(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    if (win == None || !XMapWindow(display, win))
+        return None;
+    SDL_Window *sdlWindow = GET_WINDOW_STRUCT(win)->sdlWindow;
+    SDL_RaiseWindow(sdlWindow);
+    if (SDL_GetKeyboardFocus() != sdlWindow)
+        return None;
+    return win;
+}
+
 static int test_im_reset(Display *display)
 {
+    Window focusWindow = open_host_focus_window(display);
+    CHECK(focusWindow != None, "reset test could not take the host focus");
     CHECK(!XDisplayOfIM(NULL) && !XLocaleOfIM(NULL) && !XIMOfIC(NULL) &&
               !XmbResetIC(NULL) && !XwcResetIC(NULL) && !Xutf8ResetIC(NULL),
           "IM accessors or reset rejected null input");
@@ -13844,6 +13863,7 @@ static int test_im_reset(Display *display)
           "reentrant reset did not clear preedit before destroying its IC");
     XFree(reentered);
     XCloseIM(im);
+    XDestroyWindow(display, focusWindow);
     return 1;
 }
 
@@ -13858,6 +13878,8 @@ static void test_refocus_in_preedit_done(XIM context,
 
 static int test_im_commit_ownership(Display *display)
 {
+    Window focusWindow = open_host_focus_window(display);
+    CHECK(focusWindow != None, "ownership test could not take the host focus");
     XIM first = XOpenIM(display, NULL, NULL, NULL);
     XIM second = XOpenIM(display, NULL, NULL, NULL);
     CHECK(first && second, "could not open two IMs");
@@ -13988,6 +14010,7 @@ static int test_im_commit_ownership(Display *display)
     XDestroyIC(sibling);
     XDestroyIC(other);
     XCloseIM(second);
+    XDestroyWindow(display, focusWindow);
     return 1;
 }
 
@@ -14059,6 +14082,342 @@ static int test_im_key_selection_stops_text_input(Display *display)
 }
 #endif
 
+/* Feed one keydown for @window with @modifiers through the converter, with the
+ * events already drained behind it (none when behindCount is 0).
+ */
+static int convert_keydown_with_mod_behind(Display *display,
+                                           Window window,
+                                           SDL_Keycode keycode,
+                                           SDL_Keymod modifiers,
+                                           const SDL_Event *behind,
+                                           int behindCount,
+                                           XEvent *out)
+{
+    SDL_Event keyEvent;
+    SDL_zero(keyEvent);
+    keyEvent.type = SDL_KEYDOWN;
+    keyEvent.key.windowID =
+        SDL_GetWindowID(GET_WINDOW_STRUCT(window)->sdlWindow);
+    XC_EVENT_SET_KEYSYM(&keyEvent, keycode);
+    XC_EVENT_SET_KEYMOD(&keyEvent, modifiers);
+    return convertEventBehind(display, &keyEvent, out, True, behind,
+                              behindCount);
+}
+
+/* Feed one printable keydown for @window through the converter, with the
+ * events already drained behind it (none when behindCount is 0).
+ */
+static int convert_plain_keydown_behind(Display *display,
+                                        Window window,
+                                        SDL_Keycode keycode,
+                                        const SDL_Event *behind,
+                                        int behindCount,
+                                        XEvent *out)
+{
+    return convert_keydown_with_mod_behind(display, window, keycode, 0, behind,
+                                           behindCount, out);
+}
+
+/* Feed one printable keydown for @window through the converter. */
+static int convert_plain_keydown(Display *display,
+                                 Window window,
+                                 SDL_Keycode keycode,
+                                 XEvent *out)
+{
+    return convert_plain_keydown_behind(display, window, keycode, NULL, 0, out);
+}
+
+/* Whether the host would send a commit for a printable key now: SDL2 runs
+ * text input for the whole application, SDL3 only on the focused window.
+ */
+static Bool host_text_input_running(void)
+{
+#ifdef LIBX11_COMPAT_SDL3
+    SDL_Window *focused = SDL_GetKeyboardFocus();
+    return focused && SDL_TextInputActive(focused);
+#else
+    return SDL_IsTextInputActive();
+#endif
+}
+
+/* Feed a FOCUS_LOST or FOCUS_GAINED for @window through the converter. */
+static void convert_focus_event(Display *display,
+                                SDL_Window *window,
+                                int subevent)
+{
+    XEvent out;
+    SDL_Event windowEvent;
+    SDL_zero(windowEvent);
+    XC_INIT_WINDOW_EVENT(&windowEvent);
+    windowEvent.window.windowID = SDL_GetWindowID(window);
+    XC_SET_WINDOW_SUBEVENT(&windowEvent, subevent);
+    convertEvent(display, &windowEvent, &out, True);
+}
+
+/* A client that makes its input context at start-up, before its window is
+ * shown, has the context focused while no window holds the host's keyboard
+ * focus, so the host cannot start text input yet and sends no commit for the
+ * keys typed then. Those keys must not wait for a commit that never comes:
+ * once the window is shown and the client focuses the context again (on its
+ * FocusIn), the next key's commit was paired with the stale wait and typed a
+ * second time, so the first letter after switching to the window came out
+ * doubled.
+ */
+static int test_im_keys_before_host_text_input(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None, "im-before-host: window creation failed");
+    XSelectInput(display, win, KeyPressMask | FocusChangeMask);
+    CHECK(SDL_GetKeyboardFocus() == NULL,
+          "im-before-host: a window already holds the host keyboard focus");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-before-host: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "im-before-host: XCreateIC failed");
+
+    XEvent out;
+    CHECK(convert_plain_keydown(display, win, SDLK_a, &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_a,
+          "im-before-host: a key typed before text input was not delivered");
+
+    /* A host whose text input already runs (SDL2's is application-wide)
+     * sends this key's commit; SDL3 with no focused window sends none.
+     */
+    SDL_Event commit;
+    if (host_text_input_running()) {
+        set_text_input_event(&commit, "a");
+        CHECK(convertEvent(display, &commit, &out, True) == -1,
+              "im-before-host: a running host's commit was delivered twice");
+    }
+
+    CHECK(XMapWindow(display, win), "im-before-host: map failed");
+    XSetICFocus(ic);
+    CHECK(convert_plain_keydown(display, win, SDLK_b, &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_b,
+          "im-before-host: the first key with text input was not delivered");
+    set_text_input_event(&commit, "b");
+    CHECK(convertEvent(display, &commit, &out, True) == -1,
+          "im-before-host: the first key's commit was delivered a second "
+          "time");
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    return 1;
+}
+
+/* A client that focuses its input context at start-up, before any window
+ * holds the host's keyboard focus, must get text input started when a window
+ * gains focus. The start at XSetICFocus had no window to run on (SDL3), and
+ * nothing retried it, so a layout or input method that only composes through
+ * commits typed nothing until the client focused the context a second time.
+ */
+static int test_im_starts_text_input_on_focus_gain(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None, "im-focus-gain: window creation failed");
+    XSelectInput(display, win, KeyPressMask | FocusChangeMask);
+    CHECK(SDL_GetKeyboardFocus() == NULL,
+          "im-focus-gain: a window already holds the host keyboard focus");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-focus-gain: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "im-focus-gain: XCreateIC failed");
+    XSetICFocus(ic);
+    /* SDL3 has no window to run text input on yet; SDL2's runs for the whole
+     * application from the start of the context's focus.
+     */
+#ifdef LIBX11_COMPAT_SDL3
+    CHECK(!inputMethodHasActiveTextInput(),
+          "im-focus-gain: text input reported running with no focused window");
+#else
+    CHECK(inputMethodHasActiveTextInput(),
+          "im-focus-gain: application-wide text input did not start");
+#endif
+
+    CHECK(XMapWindow(display, win), "im-focus-gain: map failed");
+    SDL_RaiseWindow(GET_WINDOW_STRUCT(win)->sdlWindow);
+    CHECK(SDL_GetKeyboardFocus() != NULL,
+          "im-focus-gain: the window did not take the host keyboard focus");
+
+    XEvent out;
+    convert_focus_event(display, GET_WINDOW_STRUCT(win)->sdlWindow,
+                        SDL_WINDOWEVENT_FOCUS_GAINED);
+    CHECK(inputMethodHasActiveTextInput() && host_text_input_running(),
+          "im-focus-gain: focus gain did not start the text input the IC "
+          "asked for");
+
+    SDL_Event commit;
+    set_text_input_event(&commit, "\xd0\x96");
+    CHECK(
+        convertEvent(display, &commit, &out, True) == 0 && out.type == KeyPress,
+        "im-focus-gain: a Cyrillic commit was not delivered");
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    return 1;
+}
+
+/* SDL sends no focus event for a window that is born with keyboard focus, so
+ * a context focused before that window existed never sees a focus gain and its
+ * text input was never started. A key from the window shows that it holds the
+ * focus: the context starts text input then, and the commits that follow are
+ * delivered.
+ */
+static int test_im_starts_text_input_on_born_focused_window(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None, "im-born-focused: window creation failed");
+    XSelectInput(display, win, KeyPressMask | FocusChangeMask);
+    CHECK(SDL_GetKeyboardFocus() == NULL,
+          "im-born-focused: a window already holds the host keyboard focus");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-born-focused: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "im-born-focused: XCreateIC failed");
+    XSetICFocus(ic);
+
+    CHECK(XMapWindow(display, win), "im-born-focused: map failed");
+    SDL_RaiseWindow(GET_WINDOW_STRUCT(win)->sdlWindow);
+    CHECK(SDL_GetKeyboardFocus() != NULL,
+          "im-born-focused: the window did not take the host keyboard focus");
+
+    /* No focus event is converted: the window was born focused. */
+    XEvent out;
+    CHECK(convert_plain_keydown(display, win, SDLK_a, &out) == 0 &&
+              out.type == KeyPress && out.xkey.keycode == SDLK_a,
+          "im-born-focused: the first key was not delivered");
+    CHECK(inputMethodHasActiveTextInput() && host_text_input_running(),
+          "im-born-focused: a key from the window did not start text input");
+
+    SDL_Event commit;
+    set_text_input_event(&commit, "\xd0\x96");
+    CHECK(
+        convertEvent(display, &commit, &out, True) == 0 && out.type == KeyPress,
+        "im-born-focused: a Cyrillic commit was not delivered");
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    return 1;
+}
+
+/* Text input runs on one window under SDL3. With the context focused while
+ * window A runs it, moving the host focus to window B must start it on B too,
+ * or a layout or input method that composes through commits goes silent there.
+ */
+static int test_im_text_input_follows_window_focus(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window winA = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    Window winB = XCreateSimpleWindow(display, root, 80, 0, 64, 64, 0, 0, 0);
+    CHECK(winA != None && winB != None,
+          "im-focus-move: window creation failed");
+    XSelectInput(display, winA, KeyPressMask | FocusChangeMask);
+    XSelectInput(display, winB, KeyPressMask | FocusChangeMask);
+    CHECK(XMapWindow(display, winA), "im-focus-move: map A failed");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-focus-move: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, winA, XNFocusWindow, winA, NULL);
+    CHECK(ic, "im-focus-move: XCreateIC failed");
+    SDL_Window *sdlA = GET_WINDOW_STRUCT(winA)->sdlWindow;
+    SDL_RaiseWindow(sdlA);
+    CHECK(SDL_GetKeyboardFocus() == sdlA,
+          "im-focus-move: window A did not take the host keyboard focus");
+    XSetICFocus(ic);
+    CHECK(host_text_input_running(),
+          "im-focus-move: text input did not start on window A");
+
+    CHECK(XUnmapWindow(display, winA), "im-focus-move: unmap A failed");
+    CHECK(XMapWindow(display, winB), "im-focus-move: map B failed");
+    SDL_Window *sdlB = GET_WINDOW_STRUCT(winB)->sdlWindow;
+    CHECK(sdlB != NULL, "im-focus-move: window B has no host window");
+    SDL_RaiseWindow(sdlB);
+    CHECK(SDL_GetKeyboardFocus() == sdlB,
+          "im-focus-move: window B did not take the host keyboard focus");
+    convert_focus_event(display, sdlA, SDL_WINDOWEVENT_FOCUS_LOST);
+    convert_focus_event(display, sdlB, SDL_WINDOWEVENT_FOCUS_GAINED);
+    CHECK(host_text_input_running(),
+          "im-focus-move: text input did not start on window B");
+
+    XEvent out;
+    SDL_Event commit;
+    set_text_input_event(&commit, "\xd0\x96");
+    CHECK(
+        convertEvent(display, &commit, &out, True) == 0 && out.type == KeyPress,
+        "im-focus-move: a Cyrillic commit on window B was not delivered");
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, winA);
+    XDestroyWindow(display, winB);
+    return 1;
+}
+
+static void *hostSendsCommitsThread(void *result)
+{
+    *(Bool *) result = inputMethodHasActiveTextInput();
+    return NULL;
+}
+
+/* The XTest replay thread asks whether the host sends commits for the key it
+ * is faking. SDL3 allows its keyboard-focus and text-input queries on the main
+ * thread only, so the answer is the library's own flag, kept by the main
+ * thread, and does not depend on which window SDL has focused at that moment.
+ * With the window hidden SDL has no focused window, yet the context still
+ * owns running text input: the replay thread must keep seeing that.
+ */
+static int test_im_commit_flag_is_readable_off_main_thread(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    CHECK(win != None, "im-thread-flag: window creation failed");
+    XSelectInput(display, win, KeyPressMask | FocusChangeMask);
+    CHECK(XMapWindow(display, win), "im-thread-flag: map failed");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-thread-flag: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "im-thread-flag: XCreateIC failed");
+    XSetICFocus(ic);
+    CHECK(host_text_input_running(),
+          "im-thread-flag: host text input did not start on a shown window");
+
+    Bool seen = False;
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, hostSendsCommitsThread, &seen) == 0,
+          "im-thread-flag: thread creation failed");
+    pthread_join(thread, NULL);
+    CHECK(seen, "im-thread-flag: the replay thread did not see text input");
+
+    CHECK(XUnmapWindow(display, win), "im-thread-flag: unmap failed");
+    CHECK(SDL_GetKeyboardFocus() == NULL,
+          "im-thread-flag: hiding the window left a focused window");
+    seen = False;
+    CHECK(pthread_create(&thread, NULL, hostSendsCommitsThread, &seen) == 0,
+          "im-thread-flag: second thread creation failed");
+    pthread_join(thread, NULL);
+    CHECK(seen, "im-thread-flag: the replay thread asked SDL for the focus");
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    return 1;
+}
+
 static int test_input_methods(Display *display)
 {
     XIM im = XOpenIM(display, NULL, NULL, NULL);
@@ -14122,8 +14481,17 @@ static int test_input_methods(Display *display)
     {
         /* xwpe creates an IC and immediately calls XmbLookupString without an
          * explicit XSetICFocus. Treat the first IC as focused so SDL text input
-         * is live for that legacy pattern.
+         * is live for that legacy pattern. SDL3 runs it on the window that
+         * holds the host keyboard focus, so the client window takes it first.
          */
+#ifdef LIBX11_COMPAT_SDL3
+        CHECK(XMapWindow(display, client), "first IC client map failed");
+        SDL_Window *sdlClient = GET_WINDOW_STRUCT(client)->sdlWindow;
+        SDL_RaiseWindow(sdlClient);
+        CHECK(SDL_GetKeyboardFocus() == sdlClient,
+              "first IC client did not take the host keyboard focus");
+        convert_focus_event(display, sdlClient, SDL_WINDOWEVENT_FOCUS_GAINED);
+#endif
         SDL_Event textEvent;
         set_text_input_event(&textEvent, "u");
         XEvent out;
@@ -18478,6 +18846,16 @@ int main(void)
     run_test("im_key_selection_stops_text_input",
              test_im_key_selection_stops_text_input);
 #endif
+    run_test("im_keys_before_host_text_input",
+             test_im_keys_before_host_text_input);
+    run_test("im_starts_text_input_on_focus_gain",
+             test_im_starts_text_input_on_focus_gain);
+    run_test("im_starts_text_input_on_born_focused_window",
+             test_im_starts_text_input_on_born_focused_window);
+    run_test("im_text_input_follows_window_focus",
+             test_im_text_input_follows_window_focus);
+    run_test("im_commit_flag_is_readable_off_main_thread",
+             test_im_commit_flag_is_readable_off_main_thread);
     run_test("input_methods", test_input_methods);
     run_test("im_reset", test_im_reset);
     run_test("im_commit_ownership", test_im_commit_ownership);
