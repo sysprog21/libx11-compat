@@ -14366,6 +14366,169 @@ static int test_im_text_input_follows_window_focus(Display *display)
     return 1;
 }
 
+/* Whether host text input runs on one SDL window: per window under SDL3,
+ * application-wide under SDL2 (the window is ignored).
+ */
+static Bool host_text_input_running_on(SDL_Window *window)
+{
+#ifdef LIBX11_COMPAT_SDL3
+    return SDL_TextInputActive(window);
+#else
+    (void) window;
+    return SDL_IsTextInputActive();
+#endif
+}
+
+/* Text input is stopped on the window it ran on whenever it moves or ends.
+ * Moving focus from A to B must leave A stopped, and an unset or destroyed
+ * context must leave every window stopped, or the host keeps committing text
+ * into a window that no context listens to. A focus-gain event queued for a
+ * window that has since lost focus must not start text input on it, and the
+ * recorded window may be destroyed before the context goes.
+ */
+static int test_im_text_input_stops_on_every_window(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window winA = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    Window winB = XCreateSimpleWindow(display, root, 80, 0, 64, 64, 0, 0, 0);
+    CHECK(winA != None && winB != None, "im-stop-all: window creation failed");
+    XSelectInput(display, winA, KeyPressMask | FocusChangeMask);
+    XSelectInput(display, winB, KeyPressMask | FocusChangeMask);
+    CHECK(XMapWindow(display, winA), "im-stop-all: map A failed");
+    SDL_Window *sdlA = GET_WINDOW_STRUCT(winA)->sdlWindow;
+    CHECK(sdlA, "im-stop-all: window A has no host window");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-stop-all: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, winA, XNFocusWindow, winA, NULL);
+    CHECK(ic, "im-stop-all: XCreateIC failed");
+
+    SDL_RaiseWindow(sdlA);
+    CHECK(SDL_GetKeyboardFocus() == sdlA,
+          "im-stop-all: window A did not take the host keyboard focus");
+    XSetICFocus(ic);
+    CHECK(host_text_input_running_on(sdlA),
+          "im-stop-all: text input did not start on window A");
+
+    CHECK(XMapWindow(display, winB), "im-stop-all: map B failed");
+    SDL_Window *sdlB = GET_WINDOW_STRUCT(winB)->sdlWindow;
+    CHECK(sdlB, "im-stop-all: window B has no host window");
+    SDL_RaiseWindow(sdlB);
+    CHECK(SDL_GetKeyboardFocus() == sdlB,
+          "im-stop-all: window B did not take the host keyboard focus");
+    convert_focus_event(display, sdlA, SDL_WINDOWEVENT_FOCUS_LOST);
+    convert_focus_event(display, sdlB, SDL_WINDOWEVENT_FOCUS_GAINED);
+    CHECK(host_text_input_running_on(sdlB),
+          "im-stop-all: text input did not start on window B");
+#ifdef LIBX11_COMPAT_SDL3
+    CHECK(!host_text_input_running_on(sdlA),
+          "im-stop-all: text input kept running on window A after the move");
+#endif
+
+    XUnsetICFocus(ic);
+    CHECK(!inputMethodHasActiveTextInput(),
+          "im-stop-all: the flag stayed set after the context lost focus");
+    CHECK(!host_text_input_running_on(sdlB),
+          "im-stop-all: text input kept running on window B after the unset");
+    CHECK(XUnmapWindow(display, winA) && XMapWindow(display, winA),
+          "im-stop-all: remap A failed");
+    SDL_RaiseWindow(sdlA);
+#ifdef LIBX11_COMPAT_SDL3
+    CHECK(SDL_GetKeyboardFocus() == sdlA,
+          "im-stop-all: window A did not regain the host keyboard focus");
+#endif
+    CHECK(!host_text_input_running_on(sdlA),
+          "im-stop-all: text input came back on window A after the unset");
+
+    /* A gain event for A that waited in the queue while B took focus. */
+    CHECK(XUnmapWindow(display, winB) && XMapWindow(display, winB),
+          "im-stop-all: remap B failed");
+    SDL_RaiseWindow(sdlB);
+#ifdef LIBX11_COMPAT_SDL3
+    CHECK(SDL_GetKeyboardFocus() == sdlB,
+          "im-stop-all: window B did not regain the host keyboard focus");
+#endif
+    XSetICFocus(ic);
+    CHECK(host_text_input_running_on(sdlB),
+          "im-stop-all: text input did not start on window B again");
+    convert_focus_event(display, sdlA, SDL_WINDOWEVENT_FOCUS_GAINED);
+#ifdef LIBX11_COMPAT_SDL3
+    CHECK(!host_text_input_running_on(sdlA),
+          "im-stop-all: a stale focus gain started text input on window A");
+#endif
+    XUnsetICFocus(ic);
+    CHECK(!host_text_input_running_on(sdlB),
+          "im-stop-all: the stale gain left window B running after the unset");
+
+    /* The recorded window goes away before the context does. */
+    XSetICFocus(ic);
+    CHECK(host_text_input_running_on(sdlB),
+          "im-stop-all: text input did not start on window B a third time");
+    XDestroyWindow(display, winB);
+    XDestroyIC(ic);
+    CHECK(!inputMethodHasActiveTextInput(),
+          "im-stop-all: the flag stayed set after the context was destroyed");
+#ifdef LIBX11_COMPAT_SDL3
+    CHECK(SDL_GetKeyboardFocus() == NULL,
+          "im-stop-all: a destroyed window kept the host keyboard focus");
+#endif
+
+    XCloseIM(im);
+    XDestroyWindow(display, winA);
+    return 1;
+}
+
+/* A window born focused sends no focus event, so its first key is the only
+ * sign that text input must move to it. With the context focused while window
+ * A runs text input, a key from B must start it on B, or a layout or input
+ * method that composes through commits goes silent there.
+ */
+static int test_im_key_moves_text_input_to_its_window(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window winA = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
+    Window winB = XCreateSimpleWindow(display, root, 80, 0, 64, 64, 0, 0, 0);
+    CHECK(winA != None && winB != None, "im-key-move: window creation failed");
+    XSelectInput(display, winA, KeyPressMask | FocusChangeMask);
+    XSelectInput(display, winB, KeyPressMask | FocusChangeMask);
+    CHECK(XMapWindow(display, winA), "im-key-move: map A failed");
+
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "im-key-move: XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, winA, XNFocusWindow, winA, NULL);
+    CHECK(ic, "im-key-move: XCreateIC failed");
+    SDL_Window *sdlA = GET_WINDOW_STRUCT(winA)->sdlWindow;
+    SDL_RaiseWindow(sdlA);
+    XSetICFocus(ic);
+    CHECK(host_text_input_running_on(sdlA),
+          "im-key-move: text input did not start on window A");
+
+    CHECK(XMapWindow(display, winB), "im-key-move: map B failed");
+    SDL_Window *sdlB = GET_WINDOW_STRUCT(winB)->sdlWindow;
+    SDL_RaiseWindow(sdlB);
+    CHECK(SDL_GetKeyboardFocus() == sdlB,
+          "im-key-move: window B did not take the host keyboard focus");
+
+    /* No focus event is converted: the key is the first sign B has focus. */
+    XEvent out;
+    CHECK(convert_plain_keydown(display, winB, SDLK_a, &out) == 0,
+          "im-key-move: the key from window B was not delivered");
+    CHECK(host_text_input_running_on(sdlB),
+          "im-key-move: a key from window B did not start text input there");
+#ifdef LIBX11_COMPAT_SDL3
+    CHECK(!host_text_input_running_on(sdlA),
+          "im-key-move: text input kept running on window A");
+#endif
+
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, winB);
+    XDestroyWindow(display, winA);
+    return 1;
+}
+
 static void *hostSendsCommitsThread(void *result)
 {
     *(Bool *) result = inputMethodHasActiveTextInput();
@@ -18854,6 +19017,10 @@ int main(void)
              test_im_starts_text_input_on_born_focused_window);
     run_test("im_text_input_follows_window_focus",
              test_im_text_input_follows_window_focus);
+    run_test("im_text_input_stops_on_every_window",
+             test_im_text_input_stops_on_every_window);
+    run_test("im_key_moves_text_input_to_its_window",
+             test_im_key_moves_text_input_to_its_window);
     run_test("im_commit_flag_is_readable_off_main_thread",
              test_im_commit_flag_is_readable_off_main_thread);
     run_test("input_methods", test_input_methods);
