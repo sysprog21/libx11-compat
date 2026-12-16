@@ -29,8 +29,8 @@ static XIC focusedInputConnection = NULL;
 static XIC pendingFocusTarget = NULL;
 
 /* True while the focused IC has host text input running. The main thread
- * writes it; the XTest replay thread reads it, so every access is atomic and
- * the readers never ask SDL, whose text-input calls are main-thread only.
+ * writes it and any thread may read it, so every access is atomic and the
+ * readers never ask SDL, whose text-input calls are main-thread only.
  */
 static int focusedTextInputActive = 0;
 
@@ -297,6 +297,18 @@ Bool inputMethodHasFocusedIC(void)
 Bool inputMethodHasActiveTextInput(void)
 {
     return textInputActive();
+}
+
+Bool inputMethodOwnsKeysOf(Uint32 windowId)
+{
+    if (!textInputActive() || !textInputMethod)
+        return False;
+#ifdef LIBX11_COMPAT_SDL3
+    return windowId == textInputWindowId; /* SDL3: text input is per window */
+#else
+    (void) windowId; /* SDL2: text input is application-wide */
+    return True;
+#endif
 }
 
 XIM inputMethodTextOwner(const SDL_Event *event)

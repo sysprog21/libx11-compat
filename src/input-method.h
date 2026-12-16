@@ -106,6 +106,12 @@ Bool inputMethodHasActiveTextInput(void);
  * when no method is waiting for it.
  */
 XIM inputMethodTextOwner(const SDL_Event *event);
+
+/* True when host text input runs for a method on the window, so SDL made text
+ * for the keys typed in it: the input method owns its text keys, and they are
+ * not delivered. SDL2 text input is application-wide, SDL3's is per window.
+ */
+Bool inputMethodOwnsKeysOf(Uint32 windowId);
 Bool inputMethodHasActivePreedit(void);
 void inputMethodStopHostTextInput(void);
 

@@ -13806,8 +13806,12 @@ static int test_im_reset(Display *display)
     XC_EVENT_SET_KEYSYM(&typedKey, SDLK_q);
     XC_EVENT_SET_KEYMOD(&typedKey, 0);
     XC_EVENT_SET_KEY_PRESSED(&typedKey, True);
+    XC_EVENT_SET_SCANCODE(&typedKey, SDL_GetScancodeFromKey(SDLK_q));
+    typedKey.key.windowID =
+        SDL_GetWindowID(GET_WINDOW_STRUCT(focusWindow)->sdlWindow);
     SDL_Event typedText = committed;
     XC_SET_TEXT_EVENT(typedText, "q");
+    typedText.text.windowID = typedKey.key.windowID;
     CHECK(SDL_PushEvent(&typedKey) > 0 && SDL_PushEvent(&typedText) > 0,
           "could not queue a key and its commit");
     XUnsetICFocus(ic);
@@ -14166,6 +14170,8 @@ typedef struct {
     unsigned int keycode;
     unsigned int state;
     Window window;
+    KeySym keysym;
+    Status status;
     char text[8];
 } ClientKey;
 
@@ -14193,10 +14199,9 @@ static void client_note_key(ClientKeys *client, XIC ic, XEvent *event)
     key->state = event->xkey.state;
     key->window = event->xkey.window;
     if (event->type == KeyPress) {
-        Status status;
-        int length =
-            Xutf8LookupString(ic, &event->xkey, key->text,
-                              (int) sizeof(key->text) - 1, NULL, &status);
+        int length = Xutf8LookupString(ic, &event->xkey, key->text,
+                                       (int) sizeof(key->text) - 1,
+                                       &key->keysym, &key->status);
         key->text[length > 0 ? length : 0] = '\0';
     }
 }
@@ -14229,6 +14234,15 @@ static int client_press_count(const ClientKeys *client)
     for (int i = 0; i < client->count; i++)
         presses += client->keys[i].type == KeyPress;
     return presses;
+}
+
+/* The nth KeyPress the client got, counting from 0. */
+static const ClientKey *client_press(const ClientKeys *client, int n)
+{
+    for (int i = 0; i < client->count; i++)
+        if (client->keys[i].type == KeyPress && n-- == 0)
+            return &client->keys[i];
+    return &client->keys[CLIENT_KEY_SLOTS - 1];
 }
 
 static int client_release_count(const ClientKeys *client)
@@ -14289,6 +14303,25 @@ static void set_text_made_at(SDL_Event *event, const char *text, Uint64 madeAt)
     event->text.timestamp = madeAt;
 }
 
+/* A keydown converted with its text queued behind it, as the host makes them
+ * together; the commit carries the time it was made.
+ */
+static void type_key_with_text(Display *display,
+                               XIC ic,
+                               ClientKeys *client,
+                               Window win,
+                               SDL_Keycode key,
+                               const char *text)
+{
+    SDL_Event keydown, commit;
+    set_keydown_event(&keydown, win, key);
+    keydown.key.timestamp = XC_NOW_EVENT_TS();
+    set_text_made_at(&commit, text, XC_NOW_EVENT_TS());
+    commit.text.windowID = keydown.key.windowID;
+    client_feed(display, ic, client, &keydown);
+    client_feed(display, ic, client, &commit);
+}
+
 /* A client that makes its input context at start-up, before its window is
  * shown, has the context focused while no window holds the host's keyboard
  * focus, so the host cannot start text input yet and sends no commit for the
@@ -14313,30 +14346,30 @@ static int test_im_keys_before_host_text_input(Display *display)
                        XNClientWindow, win, XNFocusWindow, win, NULL);
     CHECK(ic, "im-before-host: XCreateIC failed");
 
-    XEvent out;
-    CHECK(convert_plain_keydown(display, win, SDLK_a, &out) == 0 &&
-              out.type == KeyPress && out.xkey.keycode == SDLK_a,
-          "im-before-host: a key typed before text input was not delivered");
-
-    /* A host whose text input already runs (SDL2's is application-wide)
-     * sends this key's commit; SDL3 with no focused window sends none.
+    /* SDL2's text input is application-wide and already runs, so the host
+     * makes this key's text; SDL3 with no focused window makes none, and the
+     * key is delivered as typed. Either way the client gets "a" once.
      */
-    SDL_Event commit;
-    if (host_text_input_running()) {
-        set_text_input_event(&commit, "a");
-        CHECK(convertEvent(display, &commit, &out, True) == -1,
-              "im-before-host: a running host's commit was delivered twice");
-    }
-
+    ClientKeys client = {0};
     CHECK(XMapWindow(display, win), "im-before-host: map failed");
+    SDL_Event keydown;
+    set_keydown_event(&keydown, win, SDLK_a);
+    Bool hostMadeText = host_text_input_running();
+    client_feed(display, ic, &client, &keydown);
+    if (hostMadeText) {
+        SDL_Event commit;
+        set_text_made_at(&commit, "a", XC_NOW_EVENT_TS());
+        commit.text.windowID = keydown.key.windowID;
+        client_feed(display, ic, &client, &commit);
+    }
+    CHECK(!strcmp(client_text(&client), "a"),
+          "im-before-host: a key typed before text input was not typed once");
+
     XSetICFocus(ic);
-    CHECK(convert_plain_keydown(display, win, SDLK_b, &out) == 0 &&
-              out.type == KeyPress && out.xkey.keycode == SDLK_b,
-          "im-before-host: the first key with text input was not delivered");
-    set_text_input_event(&commit, "b");
-    CHECK(convertEvent(display, &commit, &out, True) == -1,
-          "im-before-host: the first key's commit was delivered a second "
-          "time");
+    type_key_with_text(display, ic, &client, win, SDLK_b, "b");
+    CHECK(
+        !strcmp(client_text(&client), "ab") && client_press_count(&client) == 2,
+        "im-before-host: the first key with text input was not typed once");
 
     XDestroyIC(ic);
     XCloseIM(im);
@@ -14428,10 +14461,24 @@ static int test_im_starts_text_input_on_born_focused_window(Display *display)
           "im-born-focused: the window did not take the host keyboard focus");
 
     /* No focus event is converted: the window was born focused. */
+    /* SDL3's text input starts per window, so the first key was made without
+     * text and is delivered as typed; SDL2's runs for the whole application,
+     * so its text comes with it.
+     */
     XEvent out;
-    CHECK(convert_plain_keydown(display, win, SDLK_a, &out) == 0 &&
-              out.type == KeyPress && out.xkey.keycode == SDLK_a,
-          "im-born-focused: the first key was not delivered");
+    ClientKeys first = {0};
+    SDL_Event firstKey;
+    set_keydown_event(&firstKey, win, SDLK_a);
+    Bool hostMadeText = host_text_input_running();
+    client_feed(display, ic, &first, &firstKey);
+    if (hostMadeText) {
+        SDL_Event firstText;
+        set_text_made_at(&firstText, "a", XC_NOW_EVENT_TS());
+        firstText.text.windowID = firstKey.key.windowID;
+        client_feed(display, ic, &first, &firstText);
+    }
+    CHECK(!strcmp(client_text(&first), "a"),
+          "im-born-focused: the first key was not typed once");
     CHECK(inputMethodHasActiveTextInput() && host_text_input_running(),
           "im-born-focused: a key from the window did not start text input");
 
@@ -14648,8 +14695,7 @@ static int test_im_key_moves_text_input_to_its_window(Display *display)
 
     /* No focus event is converted: the key is the first sign B has focus. */
     XEvent out;
-    CHECK(convert_plain_keydown(display, winB, SDLK_a, &out) == 0,
-          "im-key-move: the key from window B was not delivered");
+    convert_plain_keydown(display, winB, SDLK_a, &out);
     CHECK(host_text_input_running_on(sdlB),
           "im-key-move: a key from window B did not start text input there");
 #ifdef LIBX11_COMPAT_SDL3
@@ -14713,24 +14759,6 @@ static void im_row_close(Display *display, ImRow *row)
     if (row->im)
         XCloseIM(row->im);
     XDestroyWindow(display, row->win);
-}
-
-/* A keydown converted with its text queued behind it, as the host makes them
- * together; the commit carries the time it was made.
- */
-static void type_key_with_text(Display *display,
-                               XIC ic,
-                               ClientKeys *client,
-                               Window win,
-                               SDL_Keycode key,
-                               const char *text)
-{
-    SDL_Event keydown, commit;
-    set_keydown_event(&keydown, win, key);
-    keydown.key.timestamp = XC_NOW_EVENT_TS();
-    set_text_made_at(&commit, text, XC_NOW_EVENT_TS());
-    client_feed(display, ic, client, &keydown);
-    client_feed(display, ic, client, &commit);
 }
 
 /* Keys SDL generated before the client focused its context were made without
@@ -14902,6 +14930,396 @@ static int test_im_move_waits_for_queued_keys(Display *display)
 }
 #endif
 
+/* The row's window, context and the client's view, for the rows that type
+ * through a focused context.
+ */
+typedef struct {
+    ImRow im;
+    ClientKeys client;
+} TypingRow;
+
+static Bool typing_row_open(Display *display, TypingRow *row)
+{
+    memset(row, 0, sizeof(*row));
+    if (!im_row_open(display, &row->im))
+        return False;
+    XSetICFocus(row->im.ic);
+    return inputMethodHasActiveTextInput() && host_text_input_running();
+}
+
+static void typing_row_close(Display *display, TypingRow *row)
+{
+    im_row_close(display, &row->im);
+}
+
+/* A key transition of the row's window with the layout's keysym. */
+static void typing_key(Display *display,
+                       TypingRow *row,
+                       SDL_Keycode key,
+                       SDL_Keymod modifiers,
+                       Bool up)
+{
+    SDL_Event event;
+    set_keydown_event(&event, row->im.win, key);
+    XC_EVENT_SET_KEYMOD(&event, modifiers);
+    event.key.timestamp = XC_NOW_EVENT_TS();
+    if (up)
+        event.type = SDL_KEYUP;
+    client_feed(display, row->im.ic, &row->client, &event);
+}
+
+/* A commit of the host's text for the row's window. */
+static void typing_text(Display *display, TypingRow *row, const char *text)
+{
+    SDL_Event event;
+    set_text_made_at(&event, text, XC_NOW_EVENT_TS());
+    event.text.windowID =
+        SDL_GetWindowID(GET_WINDOW_STRUCT(row->im.win)->sdlWindow);
+    client_feed(display, row->im.ic, &row->client, &event);
+}
+
+/* Every KeyPress is answered by a KeyRelease of the same key, press first. */
+static Bool client_pairs_press_and_release(const ClientKeys *client)
+{
+    if (client->count % 2)
+        return False;
+    for (int i = 0; i < client->count; i += 2) {
+        const ClientKey *press = &client->keys[i];
+        const ClientKey *release = &client->keys[i + 1];
+        if (press->type != KeyPress || release->type != KeyRelease ||
+            press->keycode != release->keycode ||
+            press->state != release->state)
+            return False;
+    }
+    return True;
+}
+
+/* A text key is the input method's: the client gets its text once, whether the
+ * host makes the text with the key, before it, or in a later pump, and a held
+ * key types once per repeat.
+ */
+static int test_im_text_key_is_typed_once(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-typed-once: setup failed");
+    typing_key(display, &row, SDLK_a, 0, False);
+    typing_text(display, &row, "a");
+    typing_key(display, &row, SDLK_a, 0, True);
+    CHECK(!strcmp(client_text(&row.client), "a") &&
+              client_press_count(&row.client) == 1,
+          "im-typed-once: a key and its text were not typed once");
+
+    /* The text before its key. */
+    typing_text(display, &row, "b");
+    typing_key(display, &row, SDLK_b, 0, False);
+    typing_key(display, &row, SDLK_b, 0, True);
+    CHECK(!strcmp(client_text(&row.client), "ab"),
+          "im-typed-once: text before its key was not typed once");
+
+    /* A held key repeats its keydown and its text, and releases once. */
+    for (int repeat = 0; repeat < 3; repeat++) {
+        typing_key(display, &row, SDLK_c, 0, False);
+        typing_text(display, &row, "c");
+    }
+    typing_key(display, &row, SDLK_c, 0, True);
+    CHECK(!strcmp(client_text(&row.client), "abccc"),
+          "im-typed-once: a held key did not type once per repeat");
+    typing_row_close(display, &row);
+    return 1;
+}
+
+/* The client reads whole presses and releases. The physical release of a key
+ * the input method took is not delivered, so a host that sends the text after
+ * the keyup gives no release before the press, and one that sends no keydown
+ * at all (the input method took the key) gives no press without a release.
+ */
+static int test_im_owned_key_gives_whole_press_and_release(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-pairs: setup failed");
+
+    /* Keydown, keyup, then the text in a later pump. */
+    typing_key(display, &row, SDLK_a, 0, False);
+    typing_key(display, &row, SDLK_a, 0, True);
+    typing_text(display, &row, "a");
+    CHECK(row.client.count == 2 && client_pairs_press_and_release(&row.client),
+          "im-pairs: a late host gave a release before its press");
+
+    /* The input method took the key: only the text. */
+    typing_text(display, &row, "b");
+    CHECK(row.client.count == 4 && client_pairs_press_and_release(&row.client),
+          "im-pairs: text with no key gave a press with no release");
+
+    /* German Shift+7 commits "/": one key for the press and the release. */
+    typing_key(display, &row, SDLK_7, KMOD_SHIFT, False);
+    typing_text(display, &row, "/");
+    typing_key(display, &row, SDLK_7, KMOD_SHIFT, True);
+    CHECK(row.client.count == 6 &&
+              client_pairs_press_and_release(&row.client) &&
+              !strcmp(client_press(&row.client, 2)->text, "/"),
+          "im-pairs: a layout's text gave mismatched keys");
+
+    /* A raw key (Left) keeps its own release, and a release with no key taken
+     * is raw.
+     */
+    typing_key(display, &row, SDLK_LEFT, 0, False);
+    typing_key(display, &row, SDLK_LEFT, 0, True);
+    CHECK(row.client.count == 8 &&
+              row.client.keys[7].keycode == row.client.keys[6].keycode,
+          "im-pairs: a key the client owns lost its release");
+    typing_row_close(display, &row);
+    return 1;
+}
+
+/* Which key the text belongs to is never asked. Keys typed ahead of their text
+ * are typed once each, in order, however many.
+ */
+static int test_im_keys_ahead_of_their_commits(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-ahead: setup failed");
+    const char keys[] = "abcd";
+    for (int i = 0; i < 4; i++)
+        typing_key(display, &row, (SDL_Keycode) keys[i], 0, False);
+    for (int i = 0; i < 4; i++)
+        typing_text(display, &row, (char[]) {keys[i], '\0'});
+    CHECK(!strcmp(client_text(&row.client), "abcd") &&
+              client_press_count(&row.client) == 4,
+          "im-ahead: four keys ahead of their text were not typed once");
+
+    /* Past any bound a table of waiting keys could have. */
+    memset(&row.client, 0, sizeof(row.client));
+    enum { AHEAD = 40 };
+    for (int i = 0; i < AHEAD; i++)
+        typing_key(display, &row, SDLK_a + (i % 2), 0, False);
+    for (int i = 0; i < AHEAD; i++)
+        typing_text(display, &row, i % 2 ? "b" : "a");
+    CHECK(client_press_count(&row.client) == AHEAD,
+          "im-ahead: keys far ahead of their text were not typed once");
+    typing_row_close(display, &row);
+    return 1;
+}
+
+/* The text is the host layout's, never the keymap's: a key and its text that
+ * differ type the text, and a late text is not taken for another key.
+ */
+static int test_im_layout_text_replaces_the_key(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-layout: setup failed");
+
+    /* German Shift+7 is "/", AZERTY Shift+7 is "&"... */
+    typing_key(display, &row, SDLK_7, KMOD_SHIFT, False);
+    typing_text(display, &row, "/");
+    CHECK(!strcmp(client_text(&row.client), "/"),
+          "im-layout: Shift+7 on a German layout did not type '/'");
+
+    /* Russian layout, host that commits late: both keys, then both texts. */
+    memset(&row.client, 0, sizeof(row.client));
+    typing_key(display, &row, SDLK_h, 0, False);
+    typing_key(display, &row, SDLK_b, 0, False);
+    typing_text(display, &row, "\xd1\x80");
+    typing_text(display, &row, "\xd0\xb8");
+    CHECK(!strcmp(client_text(&row.client), "\xd1\x80\xd0\xb8"),
+          "im-layout: late Russian text was typed with a Latin key");
+
+    /* German Shift+0 and Shift+9, texts late: "=" then ")". */
+    memset(&row.client, 0, sizeof(row.client));
+    typing_key(display, &row, SDLK_0, KMOD_SHIFT, False);
+    typing_text(display, &row, "=");
+    typing_key(display, &row, SDLK_9, KMOD_SHIFT, False);
+    typing_text(display, &row, ")");
+    CHECK(!strcmp(client_text(&row.client), "=)"),
+          "im-layout: late layout text left a stale key behind");
+    typing_row_close(display, &row);
+    return 1;
+}
+
+/* A key typed before text input started is delivered as typed. It must leave
+ * nothing behind that a later key's text could be taken for.
+ */
+static int test_im_key_before_text_input_leaves_nothing(Display *display)
+{
+    ImRow im;
+    CHECK(im_row_open(display, &im), "im-before: setup failed");
+    ClientKeys client = {0};
+    SDL_Event key;
+    set_keydown_event(&key, im.win, SDLK_7);
+    XC_EVENT_SET_KEYMOD(&key, KMOD_SHIFT);
+    client_feed(display, im.ic, &client, &key);
+    CHECK(client_press_count(&client) == 1,
+          "im-before: a key typed before text input was not delivered");
+
+    XSetICFocus(im.ic);
+    type_key_with_text(display, im.ic, &client, im.win, SDLK_6, "&");
+    CHECK(client_press_count(&client) == 2 &&
+              !strcmp(client_press(&client, 1)->text, "&"),
+          "im-before: a stale key took the text of the next one");
+    im_row_close(display, &im);
+    return 1;
+}
+
+/* A commit with no key of its own is typed: an input method candidate, an
+ * emoji from a palette, and text of another window.
+ */
+static int test_im_text_without_a_key(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-no-key: setup failed");
+    typing_key(display, &row, SDLK_a, 0, False);
+    typing_text(display, &row, "!");
+    typing_text(display, &row, "a");
+    typing_text(display, &row, "\xf0\x9f\x98\x80");
+    CHECK(!strcmp(client_text(&row.client), "!a\xf0\x9f\x98\x80") &&
+              client_press_count(&row.client) == 3,
+          "im-no-key: text with no key was not typed");
+    typing_row_close(display, &row);
+    return 1;
+}
+
+/* A dead key and the key it composes with are both the input method's, and the
+ * client gets the composed letter, with or without a composition event.
+ */
+static int test_im_dead_key_types_the_composed_letter(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-dead: setup failed");
+    typing_key(display, &row, SDLK_QUOTE, 0, False);
+    typing_key(display, &row, SDLK_e, 0, False);
+    typing_text(display, &row, "\xc3\xa9");
+    CHECK(!strcmp(client_text(&row.client), "\xc3\xa9") &&
+              client_press_count(&row.client) == 1,
+          "im-dead: a dead key without a composition typed its accent");
+
+    SDL_Event editing;
+    SDL_zero(editing);
+    editing.type = SDL_TEXTEDITING;
+    XC_SET_EDITING_EVENT(editing, "\xc2\xb4");
+    XEvent ignored;
+    convertEvent(display, &editing, &ignored, True);
+    typing_key(display, &row, SDLK_e, 0, False);
+    XC_SET_EDITING_EVENT(editing, "");
+    convertEvent(display, &editing, &ignored, True);
+    typing_text(display, &row, "\xc3\xa9");
+    CHECK(!strcmp(client_text(&row.client), "\xc3\xa9\xc3\xa9"),
+          "im-dead: a dead key with a composition typed its accent");
+    typing_row_close(display, &row);
+    return 1;
+}
+
+/* A key that makes no text, or that is a shortcut, is the client's, and so is
+ * every key with no focused context.
+ */
+static int test_im_keys_without_text_stay_raw(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-raw: setup failed");
+    typing_key(display, &row, SDLK_c, KMOD_CTRL, False);
+    typing_key(display, &row, SDLK_c, KMOD_CTRL, True);
+    typing_key(display, &row, SDLK_LEFT, 0, False);
+    typing_key(display, &row, SDLK_RETURN, 0, False);
+    typing_key(display, &row, SDLK_a, KMOD_ALT, False);
+    CHECK(client_press_count(&row.client) == 4,
+          "im-raw: a shortcut or a key with no text was not delivered");
+
+    XUnsetICFocus(row.im.ic);
+    SDL_Delay(2); /* text is the departed context's only if made before it */
+    memset(&row.client, 0, sizeof(row.client));
+    typing_key(display, &row, SDLK_a, 0, False);
+    typing_text(display, &row, "a");
+    CHECK(!strcmp(client_text(&row.client), "a") &&
+              client_press_count(&row.client) == 1,
+          "im-raw: with no context the key was not delivered once");
+    typing_row_close(display, &row);
+    return 1;
+}
+
+/* One ASCII character is the key that types it: keycode and ShiftMask of the
+ * keymap, read back by the lookup as the character, its keysym and
+ * XLookupBoth. Other text keeps keycode 0 and the commit.
+ */
+static int test_im_ascii_text_is_a_key_event(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-ascii: setup failed");
+    static const struct {
+        const char *text;
+        KeySym keysym;
+        unsigned int state;
+    } rows[] = {
+        {"a", XK_a, 0},     {"A", XK_A, ShiftMask},
+        {"/", XK_slash, 0}, {"&", XK_ampersand, ShiftMask},
+        {" ", XK_space, 0},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        typing_text(display, &row, rows[i].text);
+        const ClientKey *key = client_press(&row.client, (int) i);
+        CHECK(key->keycode == XKeysymToKeycode(display, rows[i].keysym) &&
+                  key->state == rows[i].state &&
+                  key->keysym == rows[i].keysym && key->status == XLookupBoth &&
+                  !strcmp(key->text, rows[i].text),
+              "im-ascii: an ASCII commit was not the key that types it");
+    }
+    typing_text(display, &row, "\xc3\xa9");
+    const ClientKey *accent = client_press(&row.client, 5);
+    CHECK(accent->keycode == 0 && !strcmp(accent->text, "\xc3\xa9"),
+          "im-ascii: non-ASCII text lost its commit form");
+    CHECK(client_pairs_press_and_release(&row.client) || row.client.count % 2,
+          "im-ascii: presses and releases are out of order");
+    typing_row_close(display, &row);
+    return 1;
+}
+
+/* The key that types a commit is routed as a raw key: a passive grab on it
+ * takes it, and a window the client set the focus to gets it.
+ */
+static int test_im_ascii_text_is_routed_like_a_key(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-route: setup failed");
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window grabber = XCreateSimpleWindow(display, root, 80, 0, 64, 64, 0, 0, 0);
+    CHECK(grabber != None, "im-route: grab window failed");
+    XSelectInput(display, grabber, KeyPressMask | KeyReleaseMask);
+    KeyCode q = XKeysymToKeycode(display, XK_q);
+    XGrabKey(display, q, 0, grabber, False, GrabModeAsync, GrabModeAsync);
+    typing_key(display, &row, SDLK_q, 0, False);
+    typing_text(display, &row, "q");
+    CHECK(row.client.count == 2 && row.client.keys[0].window == grabber,
+          "im-route: a passive grab did not take the key of a commit");
+    XUngrabKey(display, q, 0, grabber);
+
+    /* The client moved the keyboard focus itself: the commit follows it. */
+    XSetInputFocus(display, row.im.win, RevertToParent, CurrentTime);
+    memset(&row.client, 0, sizeof(row.client));
+    typing_text(display, &row, "w");
+    CHECK(row.client.count == 2 && row.client.keys[0].window == row.im.win,
+          "im-route: a commit did not go to the focus window");
+    XDestroyWindow(display, grabber);
+    typing_row_close(display, &row);
+    return 1;
+}
+
+/* A key XTest injects has no host input method behind it: it is delivered as
+ * typed under a focused context, and so is its release.
+ */
+static int test_im_injected_key_is_never_owned(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-injected: setup failed");
+    SDL_Event down, up;
+    set_keydown_event(&down, row.im.win, SDLK_a);
+    XC_EVENT_SET_SYNTHETIC_KEY(&down);
+    up = down;
+    up.type = SDL_KEYUP;
+    client_feed(display, row.im.ic, &row.client, &down);
+    client_feed(display, row.im.ic, &row.client, &up);
+    CHECK(row.client.count == 2 && client_pairs_press_and_release(&row.client),
+          "im-injected: an injected key was taken by the input method");
+    typing_row_close(display, &row);
+    return 1;
+}
+
 static void *hostSendsCommitsThread(void *result)
 {
     *(Bool *) result = inputMethodHasActiveTextInput();
@@ -15030,18 +15448,22 @@ static int test_input_methods(Display *display)
 #endif
         SDL_Event textEvent;
         set_text_input_event(&textEvent, "u");
-        XEvent out;
-        CHECK(convertEvent(display, &textEvent, &out, True) == 0 &&
-                  out.type == KeyPress && out.xkey.keycode == 0,
+        ClientKeys typed = {0};
+        client_feed(display, ic, &typed, &textEvent);
+        CHECK(client_press_count(&typed) == 1,
               "first XCreateIC did not enable IM text input");
-        char buf[4] = {0};
-        KeySym keysym = NoSymbol;
-        Status status = XLookupNone;
-        int n =
-            XmbLookupString(ic, &out.xkey, buf, sizeof(buf), &keysym, &status);
-        CHECK(
-            n == 1 && buf[0] == 'u' && keysym == XK_u && status == XLookupBoth,
-            "first XCreateIC auto-focus did not expose committed text");
+
+        /* One ASCII character reaches the client as the key that types it, so
+         * the lookup reads the text, its keysym and XLookupBoth as it does for
+         * a commit.
+         */
+        CHECK(typed.keys[0].keycode == XKeysymToKeycode(display, XK_u) &&
+                  typed.keys[0].keycode != 0,
+              "first XCreateIC text did not arrive as the key that types it");
+        CHECK(!strcmp(typed.keys[0].text, "u") &&
+                  typed.keys[0].keysym == XK_u &&
+                  typed.keys[0].status == XLookupBoth,
+              "first XCreateIC auto-focus did not expose committed text");
     }
 
     GC preeditGc = XCreateGC(display, client, 0, NULL);
@@ -15170,19 +15592,21 @@ static int test_input_methods(Display *display)
 
         SDL_Event commitAfterReturn;
         set_text_input_event(&commitAfterReturn, "z");
-        XEvent committed;
-        CHECK(
-            convertEvent(display, &commitAfterReturn, &committed, True) == 0 &&
-                committed.type == KeyPress && committed.xkey.keycode == 0,
-            "preedit Return commit did not produce IM KeyPress");
-        char commitBuf[4] = {0};
-        KeySym commitKeysym = NoSymbol;
-        Status commitStatus = XLookupNone;
-        int commitLen =
-            XmbLookupString(ic, &committed.xkey, commitBuf, sizeof(commitBuf),
-                            &commitKeysym, &commitStatus);
-        CHECK(commitLen == 1 && commitBuf[0] == 'z' && commitKeysym == XK_z &&
-                  commitStatus == XLookupBoth,
+        commitAfterReturn.text.windowID = returnDuringPreedit.key.windowID;
+        ClientKeys committed = {0};
+        client_feed(display, ic, &committed, &commitAfterReturn);
+        CHECK(client_press_count(&committed) == 1,
+              "preedit Return commit did not produce IM KeyPress");
+
+        /* One ASCII character is the key that types it; its lookup still
+         * reads the text, the keysym and XLookupBoth.
+         */
+        CHECK(committed.keys[0].keycode == XKeysymToKeycode(display, XK_z) &&
+                  committed.keys[0].keycode != 0,
+              "preedit Return commit was not the key that types it");
+        CHECK(!strcmp(committed.keys[0].text, "z") &&
+                  committed.keys[0].keysym == XK_z &&
+                  committed.keys[0].status == XLookupBoth,
               "preedit Return commit was not readable through XmbLookupString");
     }
 
@@ -15216,89 +15640,92 @@ static int test_input_methods(Display *display)
         CHECK(!XSetICValues(ic2, XNClientWindow, replacementClient, NULL),
               "XSetICValues failed for second IC client window");
 
-        /* Verify that text input still works on the focused IC: ASCII keydown
-         * is delivered raw, and the paired SDL_TEXTINPUT is suppressed.
+        /* Text input still runs for the focused IC: a text key is the input
+         * method's, and the client gets its text once, from the commit.
          */
+        SDL_Window *typingWindow =
+            GET_WINDOW_STRUCT(replacementClient)->sdlWindow;
         SDL_Event keyEvent;
         SDL_zero(keyEvent);
         keyEvent.type = SDL_KEYDOWN;
-        keyEvent.key.windowID =
-            SDL_GetWindowID(GET_WINDOW_STRUCT(client)->sdlWindow);
+        keyEvent.key.windowID = SDL_GetWindowID(typingWindow);
         XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_a);
         XC_EVENT_SET_KEYMOD(&keyEvent, 0);
-        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
+        ClientKeys typed = {0};
+        client_feed(display, ic, &typed, &keyEvent);
+        SDL_Event textEvent;
+        set_text_input_event(&textEvent, "a");
+        textEvent.text.windowID = keyEvent.key.windowID;
+        client_feed(display, ic, &typed, &textEvent);
+        CHECK(!strcmp(client_text(&typed), "a") &&
+                  client_press_count(&typed) == 1,
               "setting client window on a non-focused IC disabled active IM "
               "text input");
-        SDL_Event duplicateText;
-        set_text_input_event(&duplicateText, "a");
-        CHECK(convertEvent(display, &duplicateText, &ignored, True) == -1,
-              "duplicate ASCII SDL_TEXTINPUT survived non-focused IC change");
         XDestroyIC(ic2);
     }
     {
+        SDL_Window *typingWindow =
+            GET_WINDOW_STRUCT(replacementClient)->sdlWindow;
         SDL_Event keyEvent;
         SDL_zero(keyEvent);
         keyEvent.type = SDL_KEYDOWN;
-        keyEvent.key.windowID =
-            SDL_GetWindowID(GET_WINDOW_STRUCT(client)->sdlWindow);
+        keyEvent.key.windowID = SDL_GetWindowID(typingWindow);
         XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_a);
         XC_EVENT_SET_KEYMOD(&keyEvent, 0);
-        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0 &&
-                  ignored.type == KeyPress && ignored.xkey.keycode == SDLK_a,
-              "plain ASCII SDL_KEYDOWN under IC focus was not delivered raw");
-        SDL_Event duplicateText;
-        set_text_input_event(&duplicateText, "a");
-        CHECK(convertEvent(display, &duplicateText, &ignored, True) == -1,
-              "duplicate ASCII SDL_TEXTINPUT was not suppressed after raw key");
-        set_text_input_event(&duplicateText, "a");
-        CHECK(convertEvent(display, &duplicateText, &ignored, True) == 0 &&
-                  ignored.type == KeyPress && ignored.xkey.keycode == 0,
-              "repeated ASCII SDL_TEXTINPUT was suppressed after duplicate");
-        char repeatedBuf[4] = {0};
-        KeySym repeatedKeysym = NoSymbol;
-        Status repeatedStatus = XLookupNone;
-        CHECK(
-            XmbLookupString(ic, &ignored.xkey, repeatedBuf, sizeof(repeatedBuf),
-                            &repeatedKeysym, &repeatedStatus) == 1 &&
-                repeatedBuf[0] == 'a' && repeatedKeysym == XK_a &&
-                repeatedStatus == XLookupBoth,
-            "repeated ASCII SDL_TEXTINPUT did not commit text");
+        CHECK(inputMethodOwnsKeysOf(keyEvent.key.windowID),
+              "text input does not run on the window the keys come from");
 
-        set_text_input_event(&duplicateText, "b");
-        CHECK(convertEvent(display, &duplicateText, &ignored, True) == 0 &&
-                  ignored.type == KeyPress && ignored.xkey.keycode == 0,
-              "leading ASCII SDL_TEXTINPUT did not commit text");
-        char leadingBuf[4] = {0};
-        KeySym leadingKeysym = NoSymbol;
-        Status leadingStatus = XLookupNone;
-        CHECK(XmbLookupString(ic, &ignored.xkey, leadingBuf, sizeof(leadingBuf),
-                              &leadingKeysym, &leadingStatus) == 1 &&
-                  leadingBuf[0] == 'b' && leadingKeysym == XK_b &&
-                  leadingStatus == XLookupBoth,
-              "leading ASCII SDL_TEXTINPUT was not readable");
-        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_b);
-        XC_EVENT_SET_KEYMOD(&keyEvent, 0);
+        /* Each text key reaches the client once, as the key that types its
+         * text: the key is the input method's and is not delivered, and the
+         * commit of one ASCII character is the key event.
+         */
+        SDL_Event text;
+        ClientKeys typed = {0};
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_a);
         CHECK(convertEvent(display, &keyEvent, &ignored, True) == -1,
-              "matching keydown after ASCII SDL_TEXTINPUT was not suppressed");
+              "plain ASCII SDL_KEYDOWN under IC focus was delivered");
+        set_text_input_event(&text, "a");
+        text.text.windowID = keyEvent.key.windowID;
+        client_feed(display, ic, &typed, &text);
+        CHECK(!strcmp(client_text(&typed), "a") &&
+                  typed.keys[0].keycode == XKeysymToKeycode(display, XK_a) &&
+                  typed.keys[0].keysym == XK_a &&
+                  typed.keys[0].status == XLookupBoth,
+              "ASCII SDL_TEXTINPUT after a key was not typed once");
+
+        /* A commit with no key of its own (an input method candidate) is
+         * typed too.
+         */
+        set_text_input_event(&text, "b");
+        text.text.windowID = keyEvent.key.windowID;
+        client_feed(display, ic, &typed, &text);
+        XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_b);
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == -1,
+              "matching keydown after ASCII SDL_TEXTINPUT was delivered");
+        CHECK(!strcmp(client_text(&typed), "ab") &&
+                  client_press_count(&typed) == 2,
+              "leading ASCII SDL_TEXTINPUT did not commit text once");
 
         XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_1);
         XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_SHIFT);
-        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0 &&
-                  ignored.type == KeyPress && ignored.xkey.keycode == SDLK_1,
-              "shifted ASCII SDL_KEYDOWN under IC focus was not delivered raw");
-        set_text_input_event(&duplicateText, "!");
-        CHECK(convertEvent(display, &duplicateText, &ignored, True) == -1,
-              "duplicate shifted ASCII SDL_TEXTINPUT was not suppressed");
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == -1,
+              "shifted ASCII SDL_KEYDOWN under IC focus was delivered");
+        set_text_input_event(&text, "!");
+        text.text.windowID = keyEvent.key.windowID;
+        client_feed(display, ic, &typed, &text);
+        CHECK(!strcmp(client_text(&typed), "ab!") &&
+                  client_press(&typed, 2)->state == ShiftMask,
+              "shifted ASCII SDL_TEXTINPUT was not the shifted key");
 
         XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_a);
         XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_CAPS);
-        CHECK(
-            convertEvent(display, &keyEvent, &ignored, True) == 0 &&
-                ignored.type == KeyPress && ignored.xkey.keycode == SDLK_a,
-            "CapsLock ASCII SDL_KEYDOWN under IC focus was not delivered raw");
-        set_text_input_event(&duplicateText, "A");
-        CHECK(convertEvent(display, &duplicateText, &ignored, True) == -1,
-              "duplicate CapsLock ASCII SDL_TEXTINPUT was not suppressed");
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == -1,
+              "CapsLock ASCII SDL_KEYDOWN under IC focus was delivered");
+        set_text_input_event(&text, "A");
+        text.text.windowID = keyEvent.key.windowID;
+        client_feed(display, ic, &typed, &text);
+        CHECK(!strcmp(client_text(&typed), "ab!A"),
+              "CapsLock ASCII SDL_TEXTINPUT was not typed once");
 
         XC_EVENT_SET_KEYMOD(&keyEvent, 0);
 
@@ -15311,14 +15738,16 @@ static int test_input_methods(Display *display)
               "keypad punctuation under IC focus produced duplicate KeyPress");
 
         XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_a);
-        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
-              "ASCII keydown before suppressed key was not delivered raw");
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == -1,
+              "ASCII keydown before suppressed key was delivered");
         XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_KP_1);
         CHECK(convertEvent(display, &keyEvent, &ignored, True) == -1,
-              "keypad key after raw ASCII was not suppressed");
-        set_text_input_event(&duplicateText, "a");
-        CHECK(convertEvent(display, &duplicateText, &ignored, True) == -1,
-              "raw ASCII duplicate marker was suppressed from the ring");
+              "keypad key after ASCII was not suppressed");
+        set_text_input_event(&text, "a");
+        text.text.windowID = keyEvent.key.windowID;
+        client_feed(display, ic, &typed, &text);
+        CHECK(!strcmp(client_text(&typed), "ab!Aa"),
+              "text of the keys before it was not typed once");
 
         /* Non-ASCII printable keys also arrive as SDL_TEXTINPUT, so their raw
          * keydown must be suppressed too (Latin-1 and arbitrary Unicode).
@@ -15368,8 +15797,8 @@ static int test_input_methods(Display *display)
               "second Alt chord SDL_KEYDOWN was not delivered");
         XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_a);
         XC_EVENT_SET_KEYMOD(&keyEvent, 0);
-        CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0,
-              "plain key after an Alt chord was not delivered");
+        CHECK(convertEvent(display, &keyEvent, &ignored, True) == -1,
+              "plain key after an Alt chord was delivered");
         set_text_input_event(&chordText, "\xc3\xa5");
         CHECK(convertEvent(display, &chordText, &ignored, True) == 0 &&
                   ignored.xkey.keycode == 0,
@@ -15441,9 +15870,11 @@ static int test_input_methods(Display *display)
         CHECK(convertEvent(display, &keyEvent, &ignored, True) == -1,
               "Option-l with a queued commit was delivered as a KeyPress");
         SDL_FlushEvent(SDL_TEXTINPUT);
-        CHECK(convertEvent(display, &chordText, &ignored, True) == 0 &&
-                  ignored.type == KeyPress && ignored.xkey.keycode == 0 &&
-                  !(ignored.xkey.state & Mod1Mask),
+        chordText.text.windowID = keyEvent.key.windowID;
+        ClientKeys option = {0};
+        client_feed(display, ic, &option, &chordText);
+        CHECK(!strcmp(client_text(&option), "@") &&
+                  !(client_press(&option, 0)->state & Mod1Mask),
               "the commit of Option-l was not delivered without Mod1Mask");
         /* With no commit queued the chord is delivered as it always was. */
         CHECK(convertEvent(display, &keyEvent, &ignored, True) == 0 &&
@@ -15470,8 +15901,9 @@ static int test_input_methods(Display *display)
         CHECK(convertEvent(display, &keyEvent, &ignored, True) == -1,
               "right Option kept Meta when only the left one was asked");
         SDL_FlushEvent(SDL_TEXTINPUT);
-        CHECK(convertEvent(display, &chordText, &ignored, True) == 0 &&
-                  ignored.xkey.keycode == 0,
+        ClientKeys rightOption = {0};
+        client_feed(display, ic, &rightOption, &chordText);
+        CHECK(!strcmp(client_text(&rightOption), "@"),
               "the commit of the right Option was not delivered");
 
         /* The retrieval paths drain SDL's queue into their own batch before
@@ -15483,6 +15915,7 @@ static int test_input_methods(Display *display)
         XC_EVENT_SET_KEYSYM(&keyEvent, SDLK_l);
         XC_EVENT_SET_KEYMOD(&keyEvent, KMOD_LALT);
         XEvent batched;
+        KeyCode atKeycode = XKeysymToKeycode(display, XK_at);
         for (int path = 0; path < 3; path++) {
             while (XCheckTypedEvent(display, KeyPress, &batched))
                 ;
@@ -15491,21 +15924,21 @@ static int test_input_methods(Display *display)
             SDL_PushEvent(&chordText);
             if (path == 0)
                 CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
-                          batched.xkey.keycode == 0 &&
+                          batched.xkey.keycode == atKeycode &&
                           !(batched.xkey.state & Mod1Mask),
                       "XCheckTypedEvent delivered the Option keydown "
                       "before its commit");
             else if (path == 1) {
                 XPending(display);
                 CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
-                          batched.xkey.keycode == 0 &&
+                          batched.xkey.keycode == atKeycode &&
                           !(batched.xkey.state & Mod1Mask),
                       "XPending delivered the Option keydown before its "
                       "commit");
             } else
                 CHECK(XCheckIfEvent(display, &batched, anyKeyPressPredicate,
                                     NULL) &&
-                          batched.xkey.keycode == 0 &&
+                          batched.xkey.keycode == atKeycode &&
                           !(batched.xkey.state & Mod1Mask),
                       "XCheckIfEvent delivered the Option keydown before its "
                       "commit");
@@ -15533,7 +15966,7 @@ static int test_input_methods(Display *display)
                   (batched.xkey.state & Mod1Mask),
               "Option keydown lost its chord to the text of a later key");
         CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
-                  batched.xkey.keycode == SDLK_a,
+                  batched.xkey.keycode == XKeysymToKeycode(display, XK_a),
               "the later key was not delivered once");
         CHECK(!XCheckTypedEvent(display, KeyPress, &batched),
               "the later key produced an extra KeyPress");
@@ -15647,7 +16080,7 @@ static int test_input_methods(Display *display)
                   (batched.xkey.state & Mod1Mask),
               "off macOS the Alt chord lost its Mod1Mask KeyPress");
         CHECK(XCheckTypedEvent(display, KeyPress, &batched) &&
-                  batched.xkey.keycode == 0,
+                  batched.xkey.keycode == atKeycode,
               "off macOS the backend text was dropped");
         libx11CompatForceOptionPolicyForTest(-1);
         libx11CompatSetOptionAsMeta(0);
@@ -15658,15 +16091,18 @@ static int test_input_methods(Display *display)
         SDL_zero(selectedKeyEvent);
         selectedKeyEvent.type = SDL_KEYDOWN;
         selectedKeyEvent.key.windowID =
-            SDL_GetWindowID(GET_WINDOW_STRUCT(client)->sdlWindow);
+            SDL_GetWindowID(GET_WINDOW_STRUCT(replacementClient)->sdlWindow);
         XC_EVENT_SET_KEYSYM(&selectedKeyEvent, SDLK_a);
         XC_EVENT_SET_KEYMOD(&selectedKeyEvent, 0);
-        CHECK(convertEvent(display, &selectedKeyEvent, &ignored, True) == 0,
-              "XSelectInput disabled active IM text input");
-        SDL_Event duplicateText;
-        set_text_input_event(&duplicateText, "a");
-        CHECK(convertEvent(display, &duplicateText, &ignored, True) == -1,
-              "XSelectInput left duplicate ASCII text input active");
+        ClientKeys selected = {0};
+        client_feed(display, ic, &selected, &selectedKeyEvent);
+        SDL_Event selectedText;
+        set_text_input_event(&selectedText, "a");
+        selectedText.text.windowID = selectedKeyEvent.key.windowID;
+        client_feed(display, ic, &selected, &selectedText);
+        CHECK(!strcmp(client_text(&selected), "a") &&
+                  client_press_count(&selected) == 1,
+              "XSelectInput disturbed active IM text input");
     }
     XSetICFocus(ic);
     while (XCheckTypedEvent(display, KeyRelease, &ignored))
@@ -15676,9 +16112,9 @@ static int test_input_methods(Display *display)
         set_text_input_event(&textEvent, "z");
         SDL_PushEvent(&textEvent);
         XEvent out;
-        CHECK(
-            next_typed_event(display, KeyPress, &out) && out.xkey.keycode == 0,
-            "SDL_TEXTINPUT under IC focus did not produce IM KeyPress");
+        CHECK(next_typed_event(display, KeyPress, &out) &&
+                  out.xkey.keycode == XKeysymToKeycode(display, XK_z),
+              "SDL_TEXTINPUT under IC focus did not produce the KeyPress");
         if (i == 0) {
             CHECK(areaIsUniform(display, client, area.x, area.y, area.width,
                                 area.height),
@@ -15794,8 +16230,8 @@ static int test_input_methods(Display *display)
          * commit; reproduce that batch conversion here.
          */
         SDL_Event firstText, secondText;
-        set_text_input_event(&firstText, "a");
-        set_text_input_event(&secondText, "b");
+        set_text_input_event(&firstText, "\xc3\xa1");
+        set_text_input_event(&secondText, "\xc3\xa9");
         XEvent firstOut, secondOut;
         CHECK(convertEvent(display, &firstText, &firstOut, True) == 0 &&
                   convertEvent(display, &secondText, &secondOut, True) == 0,
@@ -15805,12 +16241,12 @@ static int test_input_methods(Display *display)
         KeySym batchKeysym = NoSymbol;
         int n = Xutf8LookupString(ic, &firstOut.xkey, buf, sizeof(buf),
                                   &batchKeysym, &batchStatus);
-        CHECK(n == 1 && buf[0] == 'a',
+        CHECK(n == 2 && !memcmp(buf, "\xc3\xa1", 2),
               "batched IM commits collapsed: first commit lost");
         buf[0] = '\0';
         n = Xutf8LookupString(ic, &secondOut.xkey, buf, sizeof(buf),
                               &batchKeysym, &batchStatus);
-        CHECK(n == 1 && buf[0] == 'b',
+        CHECK(n == 2 && !memcmp(buf, "\xc3\xa9", 2),
               "batched IM commits collapsed: second commit wrong");
     }
     {
@@ -15820,8 +16256,8 @@ static int test_input_methods(Display *display)
          * a plain FIFO would return them swapped.
          */
         SDL_Event firstText, secondText;
-        set_text_input_event(&firstText, "p");
-        set_text_input_event(&secondText, "q");
+        set_text_input_event(&firstText, "\xc3\xb1");
+        set_text_input_event(&secondText, "\xc3\xb3");
         XEvent firstOut, secondOut;
         CHECK(convertEvent(display, &firstText, &firstOut, True) == 0 &&
                   convertEvent(display, &secondText, &secondOut, True) == 0,
@@ -15831,11 +16267,11 @@ static int test_input_methods(Display *display)
         KeySym ks = NoSymbol;
         int n =
             Xutf8LookupString(ic, &secondOut.xkey, buf, sizeof(buf), &ks, &st);
-        CHECK(n == 1 && buf[0] == 'q',
+        CHECK(n == 2 && !memcmp(buf, "\xc3\xb3", 2),
               "out-of-order IM lookup fetched the wrong commit");
         buf[0] = '\0';
         n = Xutf8LookupString(ic, &firstOut.xkey, buf, sizeof(buf), &ks, &st);
-        CHECK(n == 1 && buf[0] == 'p',
+        CHECK(n == 2 && !memcmp(buf, "\xc3\xb1", 2),
               "out-of-order IM lookup lost the earlier commit");
     }
     XUnsetICFocus(ic);
@@ -15861,18 +16297,14 @@ static int test_input_methods(Display *display)
           "callback-style IC did not receive visible preedit callbacks");
     SDL_Event commitEvent;
     set_text_input_event(&commitEvent, "x");
-    CHECK(convertEvent(display, &commitEvent, &ignored, True) != -1 &&
-              ignored.type == KeyPress,
+    ClientKeys callbackKeys = {0};
+    client_feed(display, callbackIC, &callbackKeys, &commitEvent);
+    CHECK(client_press_count(&callbackKeys) == 1,
           "callback-style SDL_TEXTINPUT did not commit through XIM");
     CHECK(preeditDoneCount == 1, "commit did not finish active preedit");
-    Status callbackStatus = XLookupNone;
-    KeySym callbackKeysym = NoSymbol;
-    char callbackBuf[4] = {0};
-    int callbackLen = Xutf8LookupString(callbackIC, &ignored.xkey, callbackBuf,
-                                        sizeof(callbackBuf), &callbackKeysym,
-                                        &callbackStatus);
-    CHECK(callbackLen == 1 && callbackBuf[0] == 'x' && callbackKeysym == XK_x &&
-              callbackStatus == XLookupBoth,
+    CHECK(!strcmp(client_press(&callbackKeys, 0)->text, "x") &&
+              client_press(&callbackKeys, 0)->keysym == XK_x &&
+              client_press(&callbackKeys, 0)->status == XLookupBoth,
           "callback-style committed text was not available to lookup");
 
     /* A plain commit with no preedit in progress (events.c still clears preedit
@@ -15881,17 +16313,12 @@ static int test_input_methods(Display *display)
     int drawBeforePlainCommit = preeditDrawCount;
     SDL_Event plainCommit;
     set_text_input_event(&plainCommit, "y");
-    CHECK(convertEvent(display, &plainCommit, &ignored, True) != -1 &&
-              ignored.type == KeyPress,
+    client_feed(display, callbackIC, &callbackKeys, &plainCommit);
+    CHECK(client_press_count(&callbackKeys) == 2,
           "plain callback-style SDL_TEXTINPUT did not commit through XIM");
     CHECK(preeditDrawCount == drawBeforePlainCommit,
           "plain commit fired a spurious empty preedit draw callback");
-    callbackStatus = XLookupNone;
-    callbackBuf[0] = '\0';
-    callbackLen = Xutf8LookupString(callbackIC, &ignored.xkey, callbackBuf,
-                                    sizeof(callbackBuf), &callbackKeysym,
-                                    &callbackStatus);
-    CHECK(callbackLen == 1 && callbackBuf[0] == 'y',
+    CHECK(!strcmp(client_press(&callbackKeys, 1)->text, "y"),
           "plain callback-style commit text was not available to lookup");
     XUnsetICFocus(callbackIC);
     XDestroyIC(callbackIC);
@@ -19406,6 +19833,25 @@ int main(void)
     run_test("im_move_waits_for_queued_keys",
              test_im_move_waits_for_queued_keys);
 #endif
+    run_test("im_text_key_is_typed_once", test_im_text_key_is_typed_once);
+    run_test("im_owned_key_gives_whole_press_and_release",
+             test_im_owned_key_gives_whole_press_and_release);
+    run_test("im_keys_ahead_of_their_commits",
+             test_im_keys_ahead_of_their_commits);
+    run_test("im_layout_text_replaces_the_key",
+             test_im_layout_text_replaces_the_key);
+    run_test("im_key_before_text_input_leaves_nothing",
+             test_im_key_before_text_input_leaves_nothing);
+    run_test("im_text_without_a_key", test_im_text_without_a_key);
+    run_test("im_dead_key_types_the_composed_letter",
+             test_im_dead_key_types_the_composed_letter);
+    run_test("im_keys_without_text_stay_raw",
+             test_im_keys_without_text_stay_raw);
+    run_test("im_ascii_text_is_a_key_event", test_im_ascii_text_is_a_key_event);
+    run_test("im_ascii_text_is_routed_like_a_key",
+             test_im_ascii_text_is_routed_like_a_key);
+    run_test("im_injected_key_is_never_owned",
+             test_im_injected_key_is_never_owned);
     run_test("im_commit_flag_is_readable_off_main_thread",
              test_im_commit_flag_is_readable_off_main_thread);
     run_test("input_methods", test_input_methods);
