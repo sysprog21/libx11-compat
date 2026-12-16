@@ -14170,6 +14170,8 @@ typedef struct {
     unsigned int keycode;
     unsigned int state;
     Window window;
+    Window subwindow;
+    int x, y;
     KeySym keysym;
     Status status;
     char text[8];
@@ -14198,6 +14200,9 @@ static void client_note_key(ClientKeys *client, XIC ic, XEvent *event)
     key->keycode = event->xkey.keycode;
     key->state = event->xkey.state;
     key->window = event->xkey.window;
+    key->subwindow = event->xkey.subwindow;
+    key->x = event->xkey.x;
+    key->y = event->xkey.y;
     if (event->type == KeyPress) {
         int length = Xutf8LookupString(ic, &event->xkey, key->text,
                                        (int) sizeof(key->text) - 1,
@@ -15071,6 +15076,37 @@ static int test_im_owned_key_gives_whole_press_and_release(Display *display)
     return 1;
 }
 
+/* A held key the input method takes gives the client a whole press and
+ * release per repeat, and its physical release is not delivered, also when
+ * it comes from a focus loss.
+ */
+static int test_im_held_key_gives_whole_pairs(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-held: setup failed");
+    for (int repeat = 0; repeat < 3; repeat++) {
+        typing_key(display, &row, SDLK_c, 0, False);
+        typing_text(display, &row, "c");
+    }
+    typing_key(display, &row, SDLK_c, 0, True);
+    CHECK(row.client.count == 6 && client_pairs_press_and_release(&row.client),
+          "im-held: a held key did not give a press and release per repeat");
+
+    /* Focus lost while the key is held: SDL resets the keyboard with a keyup,
+     * which is the release of a key the input method took.
+     */
+    memset(&row.client, 0, sizeof(row.client));
+    typing_key(display, &row, SDLK_d, 0, False);
+    typing_text(display, &row, "d");
+    convert_focus_event(display, GET_WINDOW_STRUCT(row.im.win)->sdlWindow,
+                        SDL_WINDOWEVENT_FOCUS_LOST);
+    typing_key(display, &row, SDLK_d, 0, True);
+    CHECK(row.client.count == 2 && client_pairs_press_and_release(&row.client),
+          "im-held: the keyup of a focus loss was delivered");
+    typing_row_close(display, &row);
+    return 1;
+}
+
 /* Which key the text belongs to is never asked. Keys typed ahead of their text
  * are typed once each, in order, however many.
  */
@@ -15264,7 +15300,12 @@ static int test_im_ascii_text_is_a_key_event(Display *display)
     const ClientKey *accent = client_press(&row.client, 5);
     CHECK(accent->keycode == 0 && !strcmp(accent->text, "\xc3\xa9"),
           "im-ascii: non-ASCII text lost its commit form");
-    CHECK(client_pairs_press_and_release(&row.client) || row.client.count % 2,
+    /* Each ASCII commit is a press and its release; the last text is one
+     * press with no release, as an input method commit is.
+     */
+    ClientKeys asciiKeys = row.client;
+    asciiKeys.count = row.client.count - 1;
+    CHECK(row.client.count == 11 && client_pairs_press_and_release(&asciiKeys),
           "im-ascii: presses and releases are out of order");
     typing_row_close(display, &row);
     return 1;
@@ -15297,6 +15338,99 @@ static int test_im_ascii_text_is_routed_like_a_key(Display *display)
           "im-route: a commit did not go to the focus window");
     XDestroyWindow(display, grabber);
     typing_row_close(display, &row);
+    return 1;
+}
+
+/* Type Left, then q with its text, and say whether the client got the q press
+ * where it got the Left press: same window, child and position.
+ */
+static Bool typed_key_lands_like_raw_key(Display *display, TypingRow *row)
+{
+    memset(&row->client, 0, sizeof(row->client));
+    typing_key(display, row, SDLK_LEFT, 0, False);
+    typing_key(display, row, SDLK_LEFT, 0, True);
+    typing_key(display, row, SDLK_q, 0, False);
+    typing_text(display, row, "q");
+    typing_key(display, row, SDLK_q, 0, True);
+    if (row->client.count != 4 || row->client.keys[0].keysym != XK_Left)
+        return False;
+    const ClientKey *raw = &row->client.keys[0];
+    const ClientKey *typed = &row->client.keys[2];
+    return !strcmp(typed->text, "q") && typed->window == raw->window &&
+           typed->subwindow == raw->subwindow && typed->x == raw->x &&
+           typed->y == raw->y && row->client.keys[3].window == raw->window;
+}
+
+/* Under an active keyboard grab the key that types a commit goes where a raw
+ * key goes: to the grab window, or with owner_events to the focus window
+ * first, as Motif menus expect.
+ */
+static int test_im_ascii_text_follows_an_active_grab(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-grab: setup failed");
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window grabber = XCreateSimpleWindow(display, root, 80, 0, 64, 64, 0, 0, 0);
+    Window child =
+        XCreateSimpleWindow(display, row.im.win, 0, 0, 32, 32, 0, 0, 0);
+    CHECK(grabber != None && child != None, "im-grab: windows failed");
+    XSelectInput(display, grabber, KeyPressMask | KeyReleaseMask);
+    XMapWindow(display, child);
+    XSetInputFocus(display, row.im.win, RevertToParent, CurrentTime);
+
+    XGrabKeyboard(display, grabber, False, GrabModeAsync, GrabModeAsync,
+                  CurrentTime);
+    CHECK(typed_key_lands_like_raw_key(display, &row) &&
+              row.client.keys[2].window == grabber,
+          "im-grab: without owner_events the key of a commit missed the grab");
+    XUngrabKeyboard(display, CurrentTime);
+
+    XGrabKeyboard(display, grabber, True, GrabModeAsync, GrabModeAsync,
+                  CurrentTime);
+    CHECK(typed_key_lands_like_raw_key(display, &row) &&
+              row.client.keys[2].window == row.im.win,
+          "im-grab: with owner_events the key of a commit missed the focus");
+    XUngrabKeyboard(display, CurrentTime);
+
+    XDestroyWindow(display, grabber);
+    typing_row_close(display, &row);
+    return 1;
+}
+
+/* SDL sends no focus event for a window born with keyboard focus, so the
+ * library has no focus window when the first letter is typed. The key that
+ * types its text must reach the window, as a raw key does, not the root.
+ */
+static int test_im_ascii_text_reaches_a_born_focused_window(Display *display)
+{
+    ImRow row;
+    CHECK(im_row_open(display, &row), "im-born-letter: setup failed");
+    XSetICFocus(row.ic);
+    CHECK(inputMethodHasActiveTextInput() && host_text_input_running(),
+          "im-born-letter: text input did not start");
+
+    /* Earlier rows leave a focus behind; this window was never announced. */
+    XSync(display, True);
+    syncKeyboardFocusFromHost(None);
+    CHECK(
+        getKeyboardFocusKind() == FocusKindNone && !isKeyboardFocusFromClient(),
+        "im-born-letter: the library still has a focus window");
+
+    ClientKeys client = {0};
+    SDL_Event key;
+    set_keydown_event(&key, row.win, SDLK_a);
+    client_feed(display, row.ic, &client, &key);
+    SDL_Event text;
+    set_text_made_at(&text, "a", XC_NOW_EVENT_TS());
+    text.text.windowID = key.key.windowID;
+    client_feed(display, row.ic, &client, &text);
+    key.type = SDL_KEYUP;
+    client_feed(display, row.ic, &client, &key);
+    CHECK(client.count == 2 && !strcmp(client_text(&client), "a") &&
+              client.keys[0].window == row.win &&
+              client.keys[1].window == row.win,
+          "im-born-letter: the first letter did not reach the window");
+    im_row_close(display, &row);
     return 1;
 }
 
@@ -19836,6 +19970,8 @@ int main(void)
     run_test("im_text_key_is_typed_once", test_im_text_key_is_typed_once);
     run_test("im_owned_key_gives_whole_press_and_release",
              test_im_owned_key_gives_whole_press_and_release);
+    run_test("im_held_key_gives_whole_pairs",
+             test_im_held_key_gives_whole_pairs);
     run_test("im_keys_ahead_of_their_commits",
              test_im_keys_ahead_of_their_commits);
     run_test("im_layout_text_replaces_the_key",
@@ -19850,6 +19986,10 @@ int main(void)
     run_test("im_ascii_text_is_a_key_event", test_im_ascii_text_is_a_key_event);
     run_test("im_ascii_text_is_routed_like_a_key",
              test_im_ascii_text_is_routed_like_a_key);
+    run_test("im_ascii_text_follows_an_active_grab",
+             test_im_ascii_text_follows_an_active_grab);
+    run_test("im_ascii_text_reaches_a_born_focused_window",
+             test_im_ascii_text_reaches_a_born_focused_window);
     run_test("im_injected_key_is_never_owned",
              test_im_injected_key_is_never_owned);
     run_test("im_commit_flag_is_readable_off_main_thread",
