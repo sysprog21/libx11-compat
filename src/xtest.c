@@ -281,15 +281,16 @@ int XTestFakeKeyEvent(Display *display,
     ev.key.windowID = winId;
     XC_EVENT_SET_KEY_PRESSED(&ev, is_press);
 
-    /* A tagged key is never the input method's: no host input method saw it,
-     * so it has no text to wait for and is delivered as typed.
-     */
-    XC_EVENT_SET_SYNTHETIC_KEY(&ev);
     XC_EVENT_SET_KEYMOD(&ev, fakeHeldMods);
     int sdlKeycode = sdlKeycodeForKeycode((KeyCode) keycode);
     XC_EVENT_SET_KEYSYM(&ev, (SDL_Keycode) sdlKeycode);
     XC_EVENT_SET_SCANCODE(&ev,
                           SDL_GetScancodeFromKey((SDL_Keycode) sdlKeycode));
+
+    /* A marked key is never the input method's: no host input method saw it,
+     * so it has no text to wait for and is delivered as typed.
+     */
+    xcMarkSyntheticKey(&ev);
     int rc = pushFakeEvent(display, &ev);
     if (rc)
         fakeHeldMods = nextMods;

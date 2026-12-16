@@ -3275,6 +3275,71 @@ static Bool takeOwnedKeyRelease(const SDL_Event *event)
     return True;
 }
 
+#ifdef LIBX11_COMPAT_SDL3
+
+/** xcMarkSyntheticKey - Tag a key XTest injects so the client gets it raw.
+ *
+ * The tag is the keyboard id of the event, which SDL3 hands back unchanged.
+ */
+void xcMarkSyntheticKey(SDL_Event *event)
+{
+    event->key.which = XC_SYNTHETIC_KEYBOARD_ID;
+}
+
+static Bool keyEventIsSynthetic(const SDL_Event *event)
+{
+    return event->key.which == XC_SYNTHETIC_KEYBOARD_ID;
+}
+
+#else /* SDL2 */
+
+/* The injected keydowns still in the SDL queue, by scancode. SDL2 events carry
+ * no field that survives sdl2-compat, which converts every pushed event to
+ * SDL3 and back and rewrites what it does not know, so the mark lives here,
+ * outside the event.
+ */
+static atomic_int pendingSyntheticKeydowns[OWNED_KEY_SLOTS];
+
+/** xcMarkSyntheticKey - Count an injected keydown before it is pushed.
+ *
+ * Typing through XTest under a focused input context reaches the client as
+ * the keys that were typed. Only keydowns are counted: a release is never
+ * dropped unless its key was owned, and an injected key never is.
+ */
+void xcMarkSyntheticKey(SDL_Event *event)
+{
+    int slot = ownedKeySlot(event);
+    if (event->type == SDL_KEYDOWN && slot >= 0)
+        atomic_fetch_add(&pendingSyntheticKeydowns[slot], 1);
+}
+
+/* Take one pending count for the scancode, never going below zero. */
+static Bool takePendingSyntheticKeydown(int slot)
+{
+    int pending = atomic_load(&pendingSyntheticKeydowns[slot]);
+    while (pending > 0) {
+        if (atomic_compare_exchange_weak(&pendingSyntheticKeydowns[slot],
+                                         &pending, pending - 1))
+            return True;
+    }
+    return False;
+}
+
+/* A keydown is injected when it consumes a pending count of its scancode. A
+ * keyup is never injected here: it was never owned, so it is delivered. The
+ * cost is that a real key with the same scancode, pressed while an injected
+ * one is still queued, takes the count and is delivered raw once, as a raw
+ * key was before the input method owned text keys.
+ */
+static Bool keyEventIsSynthetic(const SDL_Event *event)
+{
+    int slot = ownedKeySlot(event);
+    return event->type == SDL_KEYDOWN && slot >= 0 &&
+           takePendingSyntheticKeydown(slot);
+}
+
+#endif
+
 /* The one ASCII character a commit carries, or 0 for any other text. */
 static char singleAsciiChar(const char *text)
 {
@@ -3529,10 +3594,11 @@ void libx11CompatInjectMouse(int kind, int x, int y, int button)
  * only while no keydown waits.
  */
 static Bool keydownBelongsToInputMethod(const SDL_Event *event,
+                                        Bool injected,
                                         Bool textKey,
                                         SDL_Keymod modifiers)
 {
-    if (XC_EVENT_KEY_IS_SYNTHETIC(event))
+    if (injected)
         return False;
     if (!textKey || (modifiers & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)))
         return False;
@@ -3540,6 +3606,7 @@ static Bool keydownBelongsToInputMethod(const SDL_Event *event,
 }
 
 static Bool shouldSuppressIMTextKeydown(const SDL_Event *event,
+                                        Bool injected,
                                         const SDL_Event *behind,
                                         int behindCount)
 {
@@ -3632,7 +3699,7 @@ static Bool shouldSuppressIMTextKeydown(const SDL_Event *event,
             return True;
     }
 #endif
-    if (!keydownBelongsToInputMethod(event, textKey, modifiers))
+    if (!keydownBelongsToInputMethod(event, injected, textKey, modifiers))
         return False;
     setKeyOwned(event, True);
     return True;
@@ -4192,19 +4259,26 @@ static Bool deliverAsciiCommitAsKey(Display *display,
     press.xkey.root = SCREEN_WINDOW;
     press.xkey.state = state;
     press.xkey.keycode = keycode;
-    Window eventWindow = None;
-    if (!routeKeyEvent(display, &press, KeyPress, textEvent->text.windowID,
-                       XC_EVENT_TIME_MS(textEvent->text.timestamp),
-                       &eventWindow))
-        return True;
     XEvent release = press;
     release.xkey.type = KeyRelease;
-    press.xany.window = eventWindow;
-    release.xany.window = eventWindow;
+    Uint32 windowId = textEvent->text.windowID;
+    Time timeMs = XC_EVENT_TIME_MS(textEvent->text.timestamp);
+    Window pressWindow = None;
+    if (!routeKeyEvent(display, &press, KeyPress, windowId, timeMs,
+                       &pressWindow))
+        return True;
+    press.xany.window = pressWindow;
 
     /* Behind whatever the converter queued before, in the order typed. */
     appendPutBackEvent(display, &press);
-    appendPutBackEvent(display, &release);
+
+    /* The release is routed as a raw release is, by KeyReleaseMask. */
+    Window releaseWindow = None;
+    if (routeKeyEvent(display, &release, KeyRelease, windowId, timeMs,
+                      &releaseWindow)) {
+        release.xany.window = releaseWindow;
+        appendPutBackEvent(display, &release);
+    }
     return True;
 }
 
@@ -4951,7 +5025,11 @@ static int convertSdlEvent(Display *display,
         if (shouldSuppressDuplicateWasmKeydown(sdlEvent))
             return -1;
 #endif
-        if (shouldSuppressIMTextKeydown(sdlEvent, behind, behindCount))
+        /* Asked once per keydown, before any exit, so an injected key's
+         * mark is always used up.
+         */
+        if (shouldSuppressIMTextKeydown(sdlEvent, keyEventIsSynthetic(sdlEvent),
+                                        behind, behindCount))
             return -1;
         setKeyOwned(sdlEvent, False);
         /* The key proves its window holds the host keyboard focus even when
@@ -4973,8 +5051,7 @@ static int convertSdlEvent(Display *display,
             /* The client got this key as a whole press and release with its
              * text, or will get it with the commit still to come.
              */
-            if (!XC_EVENT_KEY_IS_SYNTHETIC(sdlEvent) &&
-                takeOwnedKeyRelease(sdlEvent))
+            if (!keyEventIsSynthetic(sdlEvent) && takeOwnedKeyRelease(sdlEvent))
                 return -1;
             type = KeyRelease;
         }

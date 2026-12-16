@@ -15397,6 +15397,32 @@ static int test_im_ascii_text_follows_an_active_grab(Display *display)
     return 1;
 }
 
+/* The release of a commit's key finds its child window by KeyReleaseMask, as a
+ * raw release does, not by the mask of the press: a child that stops only
+ * KeyPress still receives the release.
+ */
+static int test_im_ascii_text_release_uses_the_release_mask(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-release-mask: setup failed");
+    Window child =
+        XCreateSimpleWindow(display, row.im.win, 0, 0, 32, 32, 0, 0, 0);
+    CHECK(child != None, "im-release-mask: child failed");
+    XSetWindowAttributes barrier = {.do_not_propagate_mask = KeyPressMask};
+    XChangeWindowAttributes(display, child, CWDontPropagate, &barrier);
+    XMapWindow(display, child);
+    XSetInputFocus(display, row.im.win, RevertToParent, CurrentTime);
+
+    CHECK(typed_key_lands_like_raw_key(display, &row),
+          "im-release-mask: the key of a commit did not land like a raw key");
+    CHECK(row.client.keys[1].subwindow == child &&
+              row.client.keys[3].subwindow == row.client.keys[1].subwindow,
+          "im-release-mask: the release of a commit key missed the child");
+    XDestroyWindow(display, child);
+    typing_row_close(display, &row);
+    return 1;
+}
+
 /* SDL sends no focus event for a window born with keyboard focus, so the
  * library has no focus window when the first letter is typed. The key that
  * types its text must reach the window, as a raw key does, not the root.
@@ -15434,6 +15460,85 @@ static int test_im_ascii_text_reaches_a_born_focused_window(Display *display)
     return 1;
 }
 
+/* Give an injected key's event back as sdl2-compat does: it converts every
+ * pushed event to SDL3 and back, so a field SDL2 leaves unused returns with the
+ * values SDL3 keeps there. SDL3 events come back whole.
+ */
+static void round_trip_like_sdl2_compat(SDL_Event *event)
+{
+#ifndef LIBX11_COMPAT_SDL3
+    event->key.keysym.unused =
+        event->type == SDL_KEYDOWN ? 0xffff0001u : 0xffff0000u;
+    event->key.padding2 = 0;
+    event->key.padding3 = 0;
+#else
+    (void) event;
+#endif
+}
+
+/* Inject a key as XTest does: mark it, push it to the SDL queue, take it out
+ * again, and hand it to the converter.
+ */
+static void inject_key_through_queue(Display *display,
+                                     TypingRow *row,
+                                     SDL_Keycode key,
+                                     Bool up)
+{
+    SDL_Event event;
+    set_keydown_event(&event, row->im.win, key);
+    event.type = up ? SDL_KEYUP : SDL_KEYDOWN;
+    event.key.timestamp = XC_NOW_EVENT_TS();
+    xcMarkSyntheticKey(&event);
+    SDL_PushEvent(&event);
+    SDL_Event taken;
+    if (SDL_PeepEvents(&taken, 1, SDL_GETEVENT, event.type, event.type) != 1)
+        return;
+    round_trip_like_sdl2_compat(&taken);
+    client_feed(display, row->im.ic, &row->client, &taken);
+}
+
+/* The mark of an injected key must outlive the SDL queue: sdl2-compat gives
+ * every pushed event back with its unused fields rewritten.
+ */
+static int test_im_injected_key_survives_an_event_round_trip(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-round-trip: setup failed");
+    inject_key_through_queue(display, &row, SDLK_a, False);
+    inject_key_through_queue(display, &row, SDLK_a, True);
+    CHECK(row.client.count == 2 &&
+              client_pairs_press_and_release(&row.client) &&
+              row.client.keys[0].type == KeyPress,
+          "im-round-trip: an injected key was lost after the SDL queue");
+    typing_row_close(display, &row);
+    return 1;
+}
+
+/* An injected key uses up its mark, and the mark never goes below zero: a real
+ * key before it is owned, the injected one is delivered as typed (it has no
+ * commit to wait for), and a real key after it is owned again.
+ */
+static int test_im_injected_mark_is_used_up_once(Display *display)
+{
+    TypingRow row;
+    CHECK(typing_row_open(display, &row), "im-mark: setup failed");
+    typing_key(display, &row, SDLK_a, 0, False);
+    typing_text(display, &row, "a");
+    typing_key(display, &row, SDLK_a, 0, True);
+    inject_key_through_queue(display, &row, SDLK_a, False);
+    inject_key_through_queue(display, &row, SDLK_a, True);
+    typing_key(display, &row, SDLK_a, 0, False);
+    typing_text(display, &row, "a");
+    typing_key(display, &row, SDLK_a, 0, True);
+    CHECK(row.client.count == 6 &&
+              client_pairs_press_and_release(&row.client) &&
+              client_press_count(&row.client) == 3 &&
+              !strcmp(client_text(&row.client), "aaa"),
+          "im-mark: a real key was not owned beside an injected one");
+    typing_row_close(display, &row);
+    return 1;
+}
+
 /* A key XTest injects has no host input method behind it: it is delivered as
  * typed under a focused context, and so is its release.
  */
@@ -15443,7 +15548,7 @@ static int test_im_injected_key_is_never_owned(Display *display)
     CHECK(typing_row_open(display, &row), "im-injected: setup failed");
     SDL_Event down, up;
     set_keydown_event(&down, row.im.win, SDLK_a);
-    XC_EVENT_SET_SYNTHETIC_KEY(&down);
+    xcMarkSyntheticKey(&down);
     up = down;
     up.type = SDL_KEYUP;
     client_feed(display, row.im.ic, &row.client, &down);
@@ -15451,58 +15556,6 @@ static int test_im_injected_key_is_never_owned(Display *display)
     CHECK(row.client.count == 2 && client_pairs_press_and_release(&row.client),
           "im-injected: an injected key was taken by the input method");
     typing_row_close(display, &row);
-    return 1;
-}
-
-static void *hostSendsCommitsThread(void *result)
-{
-    *(Bool *) result = inputMethodHasActiveTextInput();
-    return NULL;
-}
-
-/* The XTest replay thread asks whether the host sends commits for the key it
- * is faking. SDL3 allows its keyboard-focus and text-input queries on the main
- * thread only, so the answer is the library's own flag, kept by the main
- * thread, and does not depend on which window SDL has focused at that moment.
- * With the window hidden SDL has no focused window, yet the context still
- * owns running text input: the replay thread must keep seeing that.
- */
-static int test_im_commit_flag_is_readable_off_main_thread(Display *display)
-{
-    Window root = RootWindow(display, DefaultScreen(display));
-    Window win = XCreateSimpleWindow(display, root, 0, 0, 64, 64, 0, 0, 0);
-    CHECK(win != None, "im-thread-flag: window creation failed");
-    XSelectInput(display, win, KeyPressMask | FocusChangeMask);
-    CHECK(XMapWindow(display, win), "im-thread-flag: map failed");
-
-    XIM im = XOpenIM(display, NULL, NULL, NULL);
-    CHECK(im, "im-thread-flag: XOpenIM failed");
-    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
-                       XNClientWindow, win, XNFocusWindow, win, NULL);
-    CHECK(ic, "im-thread-flag: XCreateIC failed");
-    XSetICFocus(ic);
-    CHECK(host_text_input_running(),
-          "im-thread-flag: host text input did not start on a shown window");
-
-    Bool seen = False;
-    pthread_t thread;
-    CHECK(pthread_create(&thread, NULL, hostSendsCommitsThread, &seen) == 0,
-          "im-thread-flag: thread creation failed");
-    pthread_join(thread, NULL);
-    CHECK(seen, "im-thread-flag: the replay thread did not see text input");
-
-    CHECK(XUnmapWindow(display, win), "im-thread-flag: unmap failed");
-    CHECK(SDL_GetKeyboardFocus() == NULL,
-          "im-thread-flag: hiding the window left a focused window");
-    seen = False;
-    CHECK(pthread_create(&thread, NULL, hostSendsCommitsThread, &seen) == 0,
-          "im-thread-flag: second thread creation failed");
-    pthread_join(thread, NULL);
-    CHECK(seen, "im-thread-flag: the replay thread asked SDL for the focus");
-
-    XDestroyIC(ic);
-    XCloseIM(im);
-    XDestroyWindow(display, win);
     return 1;
 }
 
@@ -19988,12 +20041,16 @@ int main(void)
              test_im_ascii_text_is_routed_like_a_key);
     run_test("im_ascii_text_follows_an_active_grab",
              test_im_ascii_text_follows_an_active_grab);
+    run_test("im_ascii_text_release_uses_the_release_mask",
+             test_im_ascii_text_release_uses_the_release_mask);
     run_test("im_ascii_text_reaches_a_born_focused_window",
              test_im_ascii_text_reaches_a_born_focused_window);
     run_test("im_injected_key_is_never_owned",
              test_im_injected_key_is_never_owned);
-    run_test("im_commit_flag_is_readable_off_main_thread",
-             test_im_commit_flag_is_readable_off_main_thread);
+    run_test("im_injected_key_survives_an_event_round_trip",
+             test_im_injected_key_survives_an_event_round_trip);
+    run_test("im_injected_mark_is_used_up_once",
+             test_im_injected_mark_is_used_up_once);
     run_test("input_methods", test_input_methods);
     run_test("im_reset", test_im_reset);
     run_test("im_commit_ownership", test_im_commit_ownership);

@@ -834,10 +834,6 @@ static inline int xc_GetDesktopDisplayMode(int displayIndex,
  * SDL_TOUCH_MOUSEID, so that no host keyboard id equals the tag.
  */
 #define XC_SYNTHETIC_KEYBOARD_ID ((SDL_KeyboardID) 0xffffffffu)
-#define XC_EVENT_SET_SYNTHETIC_KEY(ev) \
-    ((ev)->key.which = XC_SYNTHETIC_KEYBOARD_ID)
-#define XC_EVENT_KEY_IS_SYNTHETIC(ev) \
-    ((ev)->key.which == XC_SYNTHETIC_KEYBOARD_ID)
 #define XC_EVENT_SET_KEY_PRESSED(ev, p) ((ev)->key.down = (p))
 #define XC_EVENT_SET_BUTTON_PRESSED(ev, p) ((ev)->button.down = (p))
 #define XC_EVENT_TIME_MS(ts) ((Uint32) SDL_NS_TO_MS(ts))
@@ -902,12 +898,6 @@ static inline SDL_Renderer *xc_CreateRenderer(SDL_Window *win, Uint32 flags)
 #define XC_EVENT_SET_SCANCODE(ev, v) ((ev)->key.keysym.scancode = (v))
 #define XC_EVENT_SCANCODE(ev) ((ev)->key.keysym.scancode)
 
-/* XTest tags the keys it injects in the field SDL2 leaves unused. */
-#define XC_SYNTHETIC_KEYBOARD_ID ((Uint32) 0xffffffffu)
-#define XC_EVENT_SET_SYNTHETIC_KEY(ev) \
-    ((ev)->key.keysym.unused = XC_SYNTHETIC_KEYBOARD_ID)
-#define XC_EVENT_KEY_IS_SYNTHETIC(ev) \
-    ((ev)->key.keysym.unused == XC_SYNTHETIC_KEYBOARD_ID)
 #define XC_EVENT_SET_KEY_PRESSED(ev, p) \
     ((ev)->key.state = (p) ? SDL_PRESSED : SDL_RELEASED)
 #define XC_EVENT_SET_BUTTON_PRESSED(ev, p) \
