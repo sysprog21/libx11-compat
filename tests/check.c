@@ -14154,6 +14154,141 @@ static void convert_focus_event(Display *display,
     convertEvent(display, &windowEvent, &out, True);
 }
 
+/* What a client reads for a run of SDL events: every key event the converter
+ * delivers, in order, with the text its lookup gives. The rows below assert
+ * this and never the converter's return value for a single event, so a row
+ * does not encode the mechanism that produced the key.
+ */
+enum { CLIENT_KEY_SLOTS = 96 };
+
+typedef struct {
+    int type;
+    unsigned int keycode;
+    unsigned int state;
+    Window window;
+    char text[8];
+} ClientKey;
+
+typedef struct {
+    ClientKey keys[CLIENT_KEY_SLOTS];
+    int count;
+} ClientKeys;
+
+static Bool anyKeyEventPredicate(Display *display, XEvent *event, XPointer arg)
+{
+    (void) display;
+    (void) arg;
+    return event->type == KeyPress || event->type == KeyRelease;
+}
+
+static void client_note_key(ClientKeys *client, XIC ic, XEvent *event)
+{
+    if ((event->type != KeyPress && event->type != KeyRelease) ||
+        client->count >= CLIENT_KEY_SLOTS)
+        return;
+    ClientKey *key = &client->keys[client->count++];
+    memset(key, 0, sizeof(*key));
+    key->type = event->type;
+    key->keycode = event->xkey.keycode;
+    key->state = event->xkey.state;
+    key->window = event->xkey.window;
+    if (event->type == KeyPress) {
+        Status status;
+        int length =
+            Xutf8LookupString(ic, &event->xkey, key->text,
+                              (int) sizeof(key->text) - 1, NULL, &status);
+        key->text[length > 0 ? length : 0] = '\0';
+    }
+}
+
+/* Convert one SDL event as the event loop does and note what the client gets:
+ * the event itself, then anything the converter queued behind it.
+ */
+static void client_feed(Display *display,
+                        XIC ic,
+                        ClientKeys *client,
+                        SDL_Event *event)
+{
+    XEvent out;
+    memset(&out, 0, sizeof(out));
+    if (convertEvent(display, event, &out, True) == 0)
+        client_note_key(client, ic, &out);
+    /* Only what the converter queued. Reading the display's queue converts
+     * what waits in SDL's, so while a row keeps keydowns waiting there, what
+     * the converter queued is read by the first feed after they are gone.
+     */
+    if (inputMethodKeydownAwaitsConversion())
+        return;
+    while (XCheckIfEvent(display, &out, anyKeyEventPredicate, NULL))
+        client_note_key(client, ic, &out);
+}
+
+static int client_press_count(const ClientKeys *client)
+{
+    int presses = 0;
+    for (int i = 0; i < client->count; i++)
+        presses += client->keys[i].type == KeyPress;
+    return presses;
+}
+
+static int client_release_count(const ClientKeys *client)
+{
+    return client->count - client_press_count(client);
+}
+
+/* The text of every KeyPress, concatenated. */
+static const char *client_text(const ClientKeys *client)
+{
+    static char text[CLIENT_KEY_SLOTS * 8];
+    text[0] = '\0';
+    for (int i = 0; i < client->count; i++)
+        if (client->keys[i].type == KeyPress)
+            strcat(text, client->keys[i].text);
+    return text;
+}
+
+static void set_keydown_event(SDL_Event *event, Window window, SDL_Keycode key)
+{
+    SDL_zero(*event);
+    event->type = SDL_KEYDOWN;
+    event->key.windowID = SDL_GetWindowID(GET_WINDOW_STRUCT(window)->sdlWindow);
+    XC_EVENT_SET_KEYSYM(event, key);
+    XC_EVENT_SET_SCANCODE(event, SDL_GetScancodeFromKey(key));
+}
+
+/* Queue a keydown in SDL, as the host does when a key is pressed. */
+static Bool queue_keydown(Window window, SDL_Keycode key)
+{
+    SDL_Event event;
+    set_keydown_event(&event, window, key);
+    event.key.timestamp = XC_NOW_EVENT_TS();
+    return SDL_PushEvent(&event) > 0;
+}
+
+/* Take the oldest queued keydown out of SDL, to convert it next. */
+static Bool take_queued_keydown(SDL_Event *event)
+{
+    return SDL_PeepEvents(event, 1, SDL_GETEVENT, SDL_KEYDOWN, SDL_KEYDOWN) ==
+           1;
+}
+
+/* Convert every keydown still queued in SDL, in order. */
+static void feed_queued_keydowns(Display *display, XIC ic, ClientKeys *client)
+{
+    SDL_Event event;
+    while (take_queued_keydown(&event))
+        client_feed(display, ic, client, &event);
+}
+
+/* A text event the host made at @madeAt: the clock reading taken before the
+ * state of the input method changed.
+ */
+static void set_text_made_at(SDL_Event *event, const char *text, Uint64 madeAt)
+{
+    set_text_input_event(event, text);
+    event->text.timestamp = madeAt;
+}
+
 /* A client that makes its input context at start-up, before its window is
  * shown, has the context focused while no window holds the host's keyboard
  * focus, so the host cannot start text input yet and sends no commit for the
@@ -14528,6 +14663,244 @@ static int test_im_key_moves_text_input_to_its_window(Display *display)
     XDestroyWindow(display, winA);
     return 1;
 }
+
+/* One window holding the host keyboard focus, with a method and a context for
+ * it that is not focused yet.
+ */
+typedef struct {
+    Window win;
+    XIM im;
+    XIC ic;
+} ImRow;
+
+static Bool im_row_open(Display *display, ImRow *row)
+{
+    row->win = open_host_focus_window(display);
+    if (row->win == None)
+        return False;
+    XSelectInput(display, row->win,
+                 KeyPressMask | KeyReleaseMask | FocusChangeMask);
+    row->im = XOpenIM(display, NULL, NULL, NULL);
+    if (!row->im)
+        return False;
+    row->ic =
+        XCreateIC(row->im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                  XNClientWindow, row->win, XNFocusWindow, row->win, NULL);
+    /* XCreateIC focuses the first context; a row decides when to focus it. */
+    if (row->ic)
+        XUnsetICFocus(row->ic);
+    XSync(display, True);
+
+    /* A composition event ends whatever an earlier row left half matched. */
+    SDL_Event clear;
+    XEvent ignored;
+    SDL_zero(clear);
+    clear.type = SDL_TEXTEDITING;
+    XC_SET_EDITING_EVENT(clear, "");
+    convertEvent(display, &clear, &ignored, True);
+    return row->ic != NULL && !inputMethodHasActiveTextInput();
+}
+
+static void im_row_close(Display *display, ImRow *row)
+{
+    SDL_Event event;
+    while (take_queued_keydown(&event)) {
+        /* nothing a row leaves queued may reach the next one */
+    }
+    XSync(display, True);
+    if (row->ic)
+        XDestroyIC(row->ic);
+    if (row->im)
+        XCloseIM(row->im);
+    XDestroyWindow(display, row->win);
+}
+
+/* A keydown converted with its text queued behind it, as the host makes them
+ * together; the commit carries the time it was made.
+ */
+static void type_key_with_text(Display *display,
+                               XIC ic,
+                               ClientKeys *client,
+                               Window win,
+                               SDL_Keycode key,
+                               const char *text)
+{
+    SDL_Event keydown, commit;
+    set_keydown_event(&keydown, win, key);
+    keydown.key.timestamp = XC_NOW_EVENT_TS();
+    set_text_made_at(&commit, text, XC_NOW_EVENT_TS());
+    client_feed(display, ic, client, &keydown);
+    client_feed(display, ic, client, &commit);
+}
+
+/* Keys SDL generated before the client focused its context were made without
+ * host text input, so they get no text. They must be delivered as typed, and
+ * text input must start only after the last of them is converted, or a key
+ * converted after the start is taken for the input method's and lost.
+ */
+static int test_im_start_waits_for_queued_keys(Display *display)
+{
+    ImRow row;
+    CHECK(im_row_open(display, &row), "im-start-waits: setup failed");
+    CHECK(queue_keydown(row.win, SDLK_a) && queue_keydown(row.win, SDLK_b),
+          "im-start-waits: could not queue the keys");
+    XSetICFocus(row.ic);
+    CHECK(!inputMethodHasActiveTextInput(),
+          "im-start-waits: text input started with keys queued");
+
+    ClientKeys client = {0};
+    SDL_Event event;
+    CHECK(take_queued_keydown(&event), "im-start-waits: first key missing");
+    CHECK(inputMethodKeydownAwaitsConversion(), "im-start-waits: b gone");
+    client_feed(display, row.ic, &client, &event);
+    CHECK(!inputMethodHasActiveTextInput(),
+          "im-start-waits: text input started before the last key");
+    CHECK(take_queued_keydown(&event), "im-start-waits: second key missing");
+    client_feed(display, row.ic, &client, &event);
+    CHECK(inputMethodHasActiveTextInput() && host_text_input_running(),
+          "im-start-waits: text input did not start after the last key");
+
+    type_key_with_text(display, row.ic, &client, row.win, SDLK_c, "c");
+    CHECK(!strcmp(client_text(&client), "abc") &&
+              client_press_count(&client) == 3,
+          "im-start-waits: the keys were not typed once each");
+    im_row_close(display, &row);
+    return 1;
+}
+
+/* The text of keys typed into a context that then lost focus is still the
+ * context's. Text input stays on until the last such key is converted, so each
+ * key is typed once, and then it stops.
+ */
+static int test_im_stop_waits_for_queued_keys(Display *display)
+{
+    ImRow row;
+    CHECK(im_row_open(display, &row), "im-stop-waits: setup failed");
+    XSetICFocus(row.ic);
+    CHECK(inputMethodHasActiveTextInput(),
+          "im-stop-waits: text input did not start");
+    Uint64 madeAt = XC_NOW_EVENT_TS();
+    SDL_Delay(2);
+    CHECK(queue_keydown(row.win, SDLK_a), "im-stop-waits: queueing failed");
+    XUnsetICFocus(row.ic);
+    CHECK(inputMethodHasActiveTextInput(),
+          "im-stop-waits: text input stopped with a key queued");
+
+    ClientKeys client = {0};
+    feed_queued_keydowns(display, row.ic, &client);
+    CHECK(!inputMethodHasActiveTextInput(),
+          "im-stop-waits: text input kept running after the last key");
+    SDL_Event commit;
+    set_text_made_at(&commit, "a", madeAt);
+    client_feed(display, row.ic, &client, &commit);
+    CHECK(
+        !strcmp(client_text(&client), "a") && client_press_count(&client) == 1,
+        "im-stop-waits: the key was not typed once");
+    im_row_close(display, &row);
+    return 1;
+}
+
+/* A window that selects key events while no context is focused asks for a
+ * plain stop. With the keys of the context that just lost focus still queued,
+ * that stop waits as well: it must not make them raw while their text is still
+ * owned by the context, which would type them twice.
+ */
+static int test_im_plain_stop_waits_for_queued_keys(Display *display)
+{
+    ImRow row;
+    CHECK(im_row_open(display, &row), "im-plain-stop: setup failed");
+    XSetICFocus(row.ic);
+    Uint64 madeAt = XC_NOW_EVENT_TS();
+    SDL_Delay(2);
+    CHECK(queue_keydown(row.win, SDLK_a), "im-plain-stop: queueing failed");
+    XUnsetICFocus(row.ic);
+    XSelectInput(display, row.win, KeyPressMask | KeyReleaseMask);
+    CHECK(inputMethodHasActiveTextInput(),
+          "im-plain-stop: the plain stop ran with a key queued");
+
+    ClientKeys client = {0};
+    feed_queued_keydowns(display, row.ic, &client);
+    SDL_Event commit;
+    set_text_made_at(&commit, "a", madeAt);
+    client_feed(display, row.ic, &client, &commit);
+    CHECK(!inputMethodHasActiveTextInput() && !host_text_input_running(),
+          "im-plain-stop: the stop did not apply after the last key");
+    CHECK(
+        !strcmp(client_text(&client), "a") && client_press_count(&client) == 1,
+        "im-plain-stop: the key was not typed once");
+    im_row_close(display, &row);
+    return 1;
+}
+
+/* Closing the method text input runs for ends the wait: nothing can take the
+ * text of the queued keys, so they are converted as typed and the text, which
+ * has no owner, is dropped.
+ */
+static int test_im_closed_method_ends_the_wait(Display *display)
+{
+    ImRow row;
+    CHECK(im_row_open(display, &row), "im-closed: setup failed");
+    XSetICFocus(row.ic);
+    Uint64 madeAt = XC_NOW_EVENT_TS();
+    SDL_Delay(2);
+    CHECK(queue_keydown(row.win, SDLK_a), "im-closed: queueing failed");
+    XUnsetICFocus(row.ic);
+    XDestroyIC(row.ic);
+    row.ic = NULL;
+    XCloseIM(row.im);
+    row.im = NULL;
+    CHECK(!inputMethodHasActiveTextInput(),
+          "im-closed: text input kept running for a closed method");
+
+    ClientKeys client = {0};
+    feed_queued_keydowns(display, NULL, &client);
+    SDL_Event commit;
+    set_text_made_at(&commit, "a", madeAt);
+    client_feed(display, NULL, &client, &commit);
+    CHECK(
+        !strcmp(client_text(&client), "a") && client_press_count(&client) == 1,
+        "im-closed: the key was not typed once");
+    im_row_close(display, &row);
+    return 1;
+}
+
+#ifdef LIBX11_COMPAT_SDL3
+/* SDL3 text input runs on one window. Moving it to another window changes what
+ * the keys already generated for the first window were made under, so it waits
+ * for them too, and then the keys of the first window are still typed once.
+ */
+static int test_im_move_waits_for_queued_keys(Display *display)
+{
+    ImRow row;
+    CHECK(im_row_open(display, &row), "im-move-waits: setup failed");
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window other = XCreateSimpleWindow(display, root, 80, 0, 64, 64, 0, 0, 0);
+    CHECK(other != None, "im-move-waits: second window failed");
+    XSelectInput(display, other, KeyPressMask | FocusChangeMask);
+    SDL_Window *sdlA = GET_WINDOW_STRUCT(row.win)->sdlWindow;
+    XSetICFocus(row.ic);
+    CHECK(host_text_input_running_on(sdlA),
+          "im-move-waits: text input did not start on window A");
+
+    CHECK(queue_keydown(row.win, SDLK_a), "im-move-waits: queueing failed");
+    CHECK(XMapWindow(display, other), "im-move-waits: map B failed");
+    SDL_Window *sdlB = GET_WINDOW_STRUCT(other)->sdlWindow;
+    SDL_RaiseWindow(sdlB);
+    CHECK(SDL_GetKeyboardFocus() == sdlB,
+          "im-move-waits: window B did not take the host focus");
+    convert_focus_event(display, sdlB, SDL_WINDOWEVENT_FOCUS_GAINED);
+    CHECK(host_text_input_running_on(sdlA) && !host_text_input_running_on(sdlB),
+          "im-move-waits: text input moved with a key of window A queued");
+
+    ClientKeys client = {0};
+    feed_queued_keydowns(display, row.ic, &client);
+    CHECK(host_text_input_running_on(sdlB) && !host_text_input_running_on(sdlA),
+          "im-move-waits: text input did not move after the last key");
+    XDestroyWindow(display, other);
+    im_row_close(display, &row);
+    return 1;
+}
+#endif
 
 static void *hostSendsCommitsThread(void *result)
 {
@@ -19021,6 +19394,18 @@ int main(void)
              test_im_text_input_stops_on_every_window);
     run_test("im_key_moves_text_input_to_its_window",
              test_im_key_moves_text_input_to_its_window);
+    run_test("im_start_waits_for_queued_keys",
+             test_im_start_waits_for_queued_keys);
+    run_test("im_stop_waits_for_queued_keys",
+             test_im_stop_waits_for_queued_keys);
+    run_test("im_plain_stop_waits_for_queued_keys",
+             test_im_plain_stop_waits_for_queued_keys);
+    run_test("im_closed_method_ends_the_wait",
+             test_im_closed_method_ends_the_wait);
+#ifdef LIBX11_COMPAT_SDL3
+    run_test("im_move_waits_for_queued_keys",
+             test_im_move_waits_for_queued_keys);
+#endif
     run_test("im_commit_flag_is_readable_off_main_thread",
              test_im_commit_flag_is_readable_off_main_thread);
     run_test("input_methods", test_input_methods);

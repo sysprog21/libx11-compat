@@ -1622,6 +1622,15 @@ Bool inputMethodQueuedCommitEndsPreedit(XIM method)
     return cleared && committed;
 }
 
+Bool inputMethodKeydownAwaitsConversion(void)
+{
+    for (DrainedEventTail *tail = drainedEventTail; tail; tail = tail->previous)
+        for (int i = 0; i < tail->count; i++)
+            if (tail->events[i].type == SDL_KEYDOWN)
+                return True;
+    return SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, SDL_KEYDOWN, SDL_KEYDOWN) > 0;
+}
+
 void inputMethodDiscardQueuedPreedit(void)
 {
     /* Reset may run from a callback while an event batch is being converted.
@@ -4767,8 +4776,15 @@ int convertEventBehind(Display *display,
                   sdlEvent->type <= SDL_LASTEVENT &&
                   (sdlEvent->user.code == INTERNAL_EVENT_CODE ||
                    sdlEvent->user.code == SEND_EVENT_CODE);
+    Bool isKeydown = sdlEvent->type == SDL_KEYDOWN;
     int result = convertSdlEvent(display, sdlEvent, xEvent, freeInternalEvents,
                                  behind, behindCount);
+
+    /* Whatever happened to the key, one keydown less waits, and that may let
+     * a start, move or stop of host text input apply.
+     */
+    if (isKeydown)
+        inputMethodSettleTextInput();
     if (result == 0 && !(posted && (xEvent->xany.display == display ||
                                     isTrackedDisplay(xEvent->xany.display)))) {
         xEvent->xany.display =

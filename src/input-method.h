@@ -108,6 +108,17 @@ Bool inputMethodHasActiveTextInput(void);
 XIM inputMethodTextOwner(const SDL_Event *event);
 Bool inputMethodHasActivePreedit(void);
 void inputMethodStopHostTextInput(void);
+
+/* Apply a start, move or stop of host text input that waited for the keydowns
+ * SDL had already generated. Cheap when nothing waits. Called after every
+ * keydown conversion; runs on the main event thread.
+ */
+void inputMethodSettleTextInput(void);
+
+/* True while a keydown SDL generated has not been converted yet, in a batch
+ * already drained or in SDL's queue.
+ */
+Bool inputMethodKeydownAwaitsConversion(void);
 void inputMethodStartTextInputOnFocus(Uint32 windowId);
 void inputMethodStartTextInputOnKey(Uint32 windowId);
 void inputMethodUnsetFocus(XIC inputConnection);
