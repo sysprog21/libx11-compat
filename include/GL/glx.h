@@ -75,6 +75,7 @@ typedef void (*__GLXextFuncPtr)(void);
 #define GLX_FBCONFIG_ID 0x8013
 #define GLX_RGBA_TYPE 0x8014
 #define GLX_VISUAL_ID 0x800B
+#define GLX_SCREEN 0x800C
 #define GLX_WINDOW_BIT 0x0001
 #define GLX_PIXMAP_BIT 0x0002
 #define GLX_PBUFFER_BIT 0x0004
@@ -184,6 +185,10 @@ extern GLXPixmap glXCreateGLXPixmap(Display *dpy,
                                     XVisualInfo *vis,
                                     Pixmap pixmap);
 extern void glXDestroyGLXPixmap(Display *dpy, GLXPixmap pix);
+extern int glXQueryContext(Display *dpy,
+                           GLXContext ctx,
+                           int attribute,
+                           int *value);
 extern void glXQueryDrawable(Display *dpy,
                              GLXDrawable draw,
                              int attribute,

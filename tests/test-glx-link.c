@@ -69,6 +69,10 @@ int main(void)
     glXUseXFont(None, 0, 0, 0);
     (void) glXGetProcAddress((const unsigned char *) "glClear");
     CHECK(glXGetProcAddressARB(NULL) == NULL, "glXGetProcAddressARB(NULL)");
+    int qval = -1;
+    CHECK(glXQueryContext(dpy, NULL, GLX_SCREEN, &qval) == GLX_BAD_CONTEXT &&
+              qval == -1,
+          "glXQueryContext rejects NULL context without clobbering value");
 
     /* The GLX string queries must never return NULL, for any name. A real
      * client (glxinfo) strlen's the result without a NULL check, so NULL is a
@@ -99,6 +103,9 @@ int main(void)
           "glXGetProcAddress resolves a glX* entry point without a provider");
     CHECK(glXGetProcAddress((const unsigned char *) "glXUseXFont") != NULL,
           "glXGetProcAddress resolves glXUseXFont");
+    CHECK(glXGetProcAddress((const unsigned char *) "glXQueryContext") ==
+              (__GLXextFuncPtr) glXQueryContext,
+          "glXGetProcAddress resolves glXQueryContext");
     CHECK(glXGetProcAddress((const unsigned char *) "glXNoSuchEntry") == NULL,
           "glXGetProcAddress returns NULL for an unknown glX name");
 
@@ -131,6 +138,10 @@ int main(void)
              */
             if (ctx) {
                 CHECK(glXIsDirect(dpy, ctx), "glXIsDirect reports direct");
+                qval = -1;
+                CHECK(glXQueryContext(dpy, ctx, GLX_SCREEN, &qval) == 0 &&
+                          qval == screen,
+                      "glXQueryContext reports context screen");
                 glXDestroyContext(dpy, ctx);
             }
             XFree(vis);

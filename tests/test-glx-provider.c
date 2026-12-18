@@ -405,6 +405,112 @@ int main(void)
         glXCreateContextAttribsARB(dpy, fbs[0], NULL, True, es3Attribs);
     CHECK(es3 != NULL && lastClientVersion() == 3,
           "MAJOR=3 maps to an EGL ES3 client version");
+
+    /* glXQueryContext: verify screen, render type, distinct FBConfig IDs, error
+     * codes without clobbering *value, and lazy (unrealized) classic context
+     * queries without forcing EGL context creation.
+     */
+    int qVal = -1;
+    CHECK(glXQueryContext(dpy, NULL, GLX_SCREEN, &qVal) == GLX_BAD_CONTEXT &&
+              qVal == -1,
+          "glXQueryContext rejects NULL context without clobbering value");
+    CHECK(glXQueryContext(dpy, es3, GLX_SCREEN, NULL) == GLX_BAD_VALUE,
+          "glXQueryContext rejects NULL output pointer");
+    qVal = -1;
+    CHECK(glXQueryContext(dpy, es3, 0x9999, &qVal) == GLX_BAD_ATTRIBUTE &&
+              qVal == -1,
+          "glXQueryContext rejects unknown attribute without clobbering value");
+    qVal = -1;
+    CHECK(glXQueryContext(dpy, es3, GLX_SCREEN, &qVal) == 0 && qVal == screen,
+          "glXQueryContext reports context screen");
+    qVal = -1;
+    CHECK(glXQueryContext(dpy, es3, GLX_RENDER_TYPE, &qVal) == 0 &&
+              qVal == GLX_RGBA_TYPE,
+          "glXQueryContext reports GLX_RGBA_TYPE");
+    int fbScreen = -1, expectedFbId = -1;
+    CHECK(glXGetFBConfigAttrib(dpy, fbs[0], GLX_SCREEN, &fbScreen) == 0 &&
+              fbScreen == screen,
+          "glXGetFBConfigAttrib GLX_SCREEN");
+    CHECK(
+        glXGetFBConfigAttrib(dpy, fbs[0], GLX_FBCONFIG_ID, &expectedFbId) == 0,
+        "glXGetFBConfigAttrib GLX_FBCONFIG_ID");
+    qVal = -1;
+    CHECK(glXQueryContext(dpy, es3, GLX_FBCONFIG_ID, &qVal) == 0 &&
+              qVal == expectedFbId,
+          "glXQueryContext GLX_FBCONFIG_ID matches FBConfig");
+
+    int nfb2 = 0;
+    GLXFBConfig *fbs2 = glXChooseFBConfig(dpy, screen, fbAttribs, &nfb2);
+    CHECK(fbs2 != NULL && nfb2 > 0, "second glXChooseFBConfig");
+    int fb2Id = -1;
+    CHECK(glXGetFBConfigAttrib(dpy, fbs2[0], GLX_FBCONFIG_ID, &fb2Id) == 0 &&
+              fb2Id != expectedFbId,
+          "distinct FBConfig gets a distinct GLX_FBCONFIG_ID");
+    GLXContext ctx2 =
+        glXCreateNewContext(dpy, fbs2[0], GLX_RGBA_TYPE, NULL, True);
+    CHECK(ctx2 != NULL, "glXCreateNewContext for second FBConfig");
+    qVal = -1;
+    CHECK(glXQueryContext(dpy, ctx2, GLX_FBCONFIG_ID, &qVal) == 0 &&
+              qVal == fb2Id,
+          "glXQueryContext reports context-specific GLX_FBCONFIG_ID");
+    glXDestroyContext(dpy, ctx2);
+    XFree(fbs2);
+
+    if (ScreenCount(dpy) > 1) {
+        int altScreen = (screen == 0) ? 1 : 0;
+        int nAlt = 0;
+        GLXFBConfig *altFbs =
+            glXChooseFBConfig(dpy, altScreen, fbAttribs, &nAlt);
+        CHECK(altFbs != NULL && nAlt > 0,
+              "glXChooseFBConfig on alternate screen");
+        int altFbScreen = -1;
+        CHECK(glXGetFBConfigAttrib(dpy, altFbs[0], GLX_SCREEN, &altFbScreen) ==
+                      0 &&
+                  altFbScreen == altScreen,
+              "glXGetFBConfigAttrib reports alternate GLX_SCREEN");
+        GLXContext altCtx =
+            glXCreateNewContext(dpy, altFbs[0], GLX_RGBA_TYPE, NULL, True);
+        CHECK(altCtx != NULL, "glXCreateNewContext on alternate screen");
+        qVal = -1;
+        CHECK(glXQueryContext(dpy, altCtx, GLX_SCREEN, &qVal) == 0 &&
+                  qVal == altScreen,
+              "glXQueryContext reports alternate context screen");
+        glXDestroyContext(dpy, altCtx);
+        XFree(altFbs);
+    }
+
+    int lazyAttribs[] = {GLX_RGBA, GLX_RED_SIZE, 8, None};
+    XVisualInfo *lazyVis = glXChooseVisual(dpy, screen, lazyAttribs);
+    CHECK(lazyVis != NULL, "glXChooseVisual for lazy glXQueryContext");
+    int liveBeforeLazy = liveContexts();
+    GLXContext lazyCtx = glXCreateContext(dpy, lazyVis, NULL, True);
+    CHECK(lazyCtx != NULL, "glXCreateContext for lazy glXQueryContext");
+    qVal = -1;
+    CHECK(
+        glXQueryContext(dpy, lazyCtx, GLX_SCREEN, &qVal) == 0 && qVal == screen,
+        "glXQueryContext reports screen on unrealized lazy context");
+    qVal = -1;
+    CHECK(glXQueryContext(dpy, lazyCtx, GLX_RENDER_TYPE, &qVal) == 0 &&
+              qVal == GLX_RGBA_TYPE,
+          "glXQueryContext GLX_RENDER_TYPE on unrealized lazy context");
+    int lazyFbId = -1;
+    CHECK(glXQueryContext(dpy, lazyCtx, GLX_FBCONFIG_ID, &lazyFbId) == 0 &&
+              lazyFbId > 0 && lazyFbId != expectedFbId && lazyFbId != fb2Id,
+          "glXQueryContext GLX_FBCONFIG_ID on unrealized lazy context");
+    CHECK(liveContexts() == liveBeforeLazy,
+          "glXQueryContext does not eagerly create an EGL context");
+    CHECK(glXMakeCurrent(dpy, win, lazyCtx),
+          "realize lazy context after glXQueryContext");
+    CHECK(liveContexts() == liveBeforeLazy + 1,
+          "glXMakeCurrent realizes the lazy EGL context");
+    qVal = -1;
+    CHECK(glXQueryContext(dpy, lazyCtx, GLX_FBCONFIG_ID, &qVal) == 0 &&
+              qVal == lazyFbId,
+          "glXQueryContext GLX_FBCONFIG_ID matches after realization");
+    CHECK(glXMakeCurrent(dpy, None, NULL), "release realized lazy context");
+    glXDestroyContext(dpy, lazyCtx);
+    XFree(lazyVis);
+
     glXDestroyContext(dpy, es3);
 
     /* GLX 1.3 pbuffer lifecycle: create an offscreen drawable, query its size,

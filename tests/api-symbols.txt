@@ -682,6 +682,7 @@ glXGetVisualFromFBConfig
 glXIsDirect
 glXMakeContextCurrent
 glXMakeCurrent
+glXQueryContext
 glXQueryDrawable
 glXQueryExtension
 glXQueryExtensionsString
