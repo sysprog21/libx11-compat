@@ -331,6 +331,7 @@ static void repaintBoundingMask(Display *display, Window dest)
         return;
     SDL_SetRenderDrawBlendMode(destRenderer, SDL_BLENDMODE_NONE);
     SDL_SetRenderDrawColor(destRenderer, 0, 0, 0, 255);
+    invalidateSdlDrawStateCache();
     unsigned int maxY =
         window->h > (unsigned int) INT_MAX ? (unsigned int) INT_MAX : window->h;
     unsigned int maxX =

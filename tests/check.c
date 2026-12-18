@@ -16623,6 +16623,33 @@ static int test_shape_mask(Display *display)
           "shape: hole still preserved after mask removed");
     XDestroyImage(readback2);
 
+    /* repaintBoundingMask mutates the renderer's SDL draw color to black.
+     * Reusing the same unmodified GC afterwards must still draw red instead of
+     * inheriting black from a stale SDL draw-state cache entry.
+     */
+    XShapeCombineMask(display, window, ShapeBounding, 0, 0, mask, ShapeSet);
+    CHECK(XFillRectangle(display, window, gc, 0, 0, W, H),
+          "shape: post-combine cached-GC fill failed");
+    XImage *cacheCheck1 =
+        XGetImage(display, window, 0, 0, W, H, AllPlanes, ZPixmap);
+    CHECK(cacheCheck1, "shape: post-combine cache-check XGetImage failed");
+    CHECK(XGetPixel(cacheCheck1, 1, 1) == after,
+          "shape: XShapeCombineMask poisoned SDL draw state cache");
+    XDestroyImage(cacheCheck1);
+
+    /* Seed the draw cache with the red GC via an inside-mask fill. */
+    CHECK(XFillRectangle(display, window, gc, 0, 0, HOLE_X, HOLE_Y),
+          "shape: pre-offset cache-seed fill failed");
+    XShapeOffsetShape(display, window, ShapeBounding, 1, 0);
+    CHECK(XFillRectangle(display, window, gc, 0, 0, W, H),
+          "shape: post-offset cached-GC fill failed");
+    XImage *cacheCheck2 =
+        XGetImage(display, window, 0, 0, W, H, AllPlanes, ZPixmap);
+    CHECK(cacheCheck2, "shape: post-offset cache-check XGetImage failed");
+    CHECK(XGetPixel(cacheCheck2, 2, 1) == after,
+          "shape: XShapeOffsetShape poisoned SDL draw state cache");
+    XDestroyImage(cacheCheck2);
+
     XFreePixmap(display, smallMask);
     XFreePixmap(display, sparseMask);
     XFreePixmap(display, mask);
