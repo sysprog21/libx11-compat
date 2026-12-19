@@ -668,6 +668,25 @@ static inline void xc_SetTextInputRect(const SDL_Rect *rect)
         SDL_SetTextInputArea(w, rect, 0);
 }
 
+/* Per-window forms for the text-input owner in input-method.c. They sit
+ * before the zero-argument SDL_StartTextInput/SDL_StopTextInput macros below,
+ * which would reject a one-argument call.
+ */
+static inline bool xc_StartTextInputOn(SDL_Window *w)
+{
+    return SDL_StartTextInput(w);
+}
+
+static inline void xc_StopTextInputOn(SDL_Window *w)
+{
+    SDL_StopTextInput(w);
+}
+
+static inline void xc_SetTextInputRectOn(SDL_Window *w, const SDL_Rect *rect)
+{
+    SDL_SetTextInputArea(w, rect, 0);
+}
+
 static inline void xc_ClearComposition(void)
 {
     SDL_Window *window = SDL_GetKeyboardFocus();
@@ -809,6 +828,12 @@ static inline int xc_GetDesktopDisplayMode(int displayIndex,
 #define XC_EVENT_SET_KEYMOD(ev, v) ((ev)->key.mod = (v))
 #define XC_EVENT_SET_KEYSYM(ev, v) ((ev)->key.key = (v))
 #define XC_EVENT_SET_SCANCODE(ev, v) ((ev)->key.scancode = (v))
+#define XC_EVENT_SCANCODE(ev) ((ev)->key.scancode)
+
+/* XTest tags the keys it injects, as it tags its pointer events with
+ * SDL_TOUCH_MOUSEID, so that no host keyboard id equals the tag.
+ */
+#define XC_SYNTHETIC_KEYBOARD_ID ((SDL_KeyboardID) 0xffffffffu)
 #define XC_EVENT_SET_KEY_PRESSED(ev, p) ((ev)->key.down = (p))
 #define XC_EVENT_SET_BUTTON_PRESSED(ev, p) ((ev)->button.down = (p))
 #define XC_EVENT_TIME_MS(ts) ((Uint32) SDL_NS_TO_MS(ts))
@@ -871,6 +896,8 @@ static inline SDL_Renderer *xc_CreateRenderer(SDL_Window *win, Uint32 flags)
 #define XC_EVENT_SET_KEYMOD(ev, v) ((ev)->key.keysym.mod = (v))
 #define XC_EVENT_SET_KEYSYM(ev, v) ((ev)->key.keysym.sym = (v))
 #define XC_EVENT_SET_SCANCODE(ev, v) ((ev)->key.keysym.scancode = (v))
+#define XC_EVENT_SCANCODE(ev) ((ev)->key.keysym.scancode)
+
 #define XC_EVENT_SET_KEY_PRESSED(ev, p) \
     ((ev)->key.state = (p) ? SDL_PRESSED : SDL_RELEASED)
 #define XC_EVENT_SET_BUTTON_PRESSED(ev, p) \

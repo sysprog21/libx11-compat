@@ -183,6 +183,11 @@ void libx11CompatSetOptionAsMeta(int sides);
  */
 void libx11CompatForceOptionPolicyForTest(int mode);
 
+/* Mark a key event XTest is about to push as injected, so the input method
+ * never owns it. Call it once the scancode is set and before SDL_PushEvent.
+ */
+void xcMarkSyntheticKey(SDL_Event *event);
+
 /* Event-queue hooks for a sibling shim that shares this Display. The owner hook
  * reports whether Xlib may still consume events; the cancel hook lets a pending
  * wait be interrupted. The access counter marks the window in which the shim is
