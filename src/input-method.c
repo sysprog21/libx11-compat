@@ -1,6 +1,7 @@
 #include "input-method.h"
 #include <limits.h>
 #include <locale.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,21 +29,40 @@ static XIC focusedInputConnection = NULL;
  */
 static XIC pendingFocusTarget = NULL;
 
-/* True while the focused IC has host text input running. The main thread
- * writes it; a thread that drains SDL's queue converts keys and reads it, so
- * every access is atomic and the readers never ask SDL, whose text-input calls
- * are main-thread only.
+/* What the host runs of text input for the focused IC: whether it runs, and
+ * the SDL window it was started on (0 when none).
  */
-static int focusedTextInputActive = 0;
+typedef struct {
+    Bool active;
+    Uint32 windowId;
+} HostTextInput;
+
+/* The main thread writes this after it told SDL. A thread that drains SDL's
+ * queue converts keys and reads it, never asking SDL, whose text input calls
+ * are main-thread only. Read and written whole under the lock, so no reader
+ * pairs the window of one start with the state of another. The lock is a leaf.
+ */
+static HostTextInput hostTextInput = {False, 0};
+static pthread_mutex_t hostTextInputLock = PTHREAD_MUTEX_INITIALIZER;
+
+static HostTextInput readHostTextInput(void)
+{
+    pthread_mutex_lock(&hostTextInputLock);
+    HostTextInput now = hostTextInput;
+    pthread_mutex_unlock(&hostTextInputLock);
+    return now;
+}
+
+static void publishHostTextInput(HostTextInput now)
+{
+    pthread_mutex_lock(&hostTextInputLock);
+    hostTextInput = now;
+    pthread_mutex_unlock(&hostTextInputLock);
+}
 
 static Bool textInputActive(void)
 {
-    return __atomic_load_n(&focusedTextInputActive, __ATOMIC_ACQUIRE) != 0;
-}
-
-static void setTextInputActive(Bool active)
-{
-    __atomic_store_n(&focusedTextInputActive, active ? 1 : 0, __ATOMIC_RELEASE);
+    return readHostTextInput().active;
 }
 
 /* The window a thread other than the main one wants text input started on, 0
@@ -391,19 +411,39 @@ static void applyTextInputRectForICOn(_XIC *ic, Uint32 windowId);
 
 /* Run host text input for the focused IC on the window. The flag says what the
  * host did, so a start that had no window leaves it clear. The rect is applied
- * first, on every call.
+ * first, on every call. Does nothing more when text input already runs there,
+ * so a client that calls XSetICFocus on every FocusIn keeps its session. SDL3
+ * stops the window it ran on before starting the new one, because the drivers
+ * keep device-wide state (Cocoa's field editor, Wayland's seat text-input
+ * object) that the old window would otherwise keep using.
  */
 static void beginHostTextInput(Uint32 windowId)
 {
     applyTextInputRectForICOn(GET_XIC_STRUCT(focusedInputConnection), windowId);
-    setTextInputActive(hostStartTextInputOn(windowId));
+    HostTextInput now = readHostTextInput();
+#ifdef LIBX11_COMPAT_SDL3
+    if (now.active && now.windowId == windowId)
+        return;
+    if (now.windowId && now.windowId != windowId)
+        hostStopTextInputOn(now.windowId, KEEP_QUEUED_TEXT);
+#else
+    /* Application-wide: running already, only the window is noted. */
+    if (now.active) {
+        now.windowId = windowId;
+        publishHostTextInput(now);
+        return;
+    }
+#endif
+    now.active = hostStartTextInputOn(windowId);
+    now.windowId = now.active ? windowId : 0;
+    publishHostTextInput(now);
 }
 
-/* Stop host text input and say it no longer runs. */
+/* Stop host text input on the window it runs on and say it no longer runs. */
 static void endHostTextInput(QueuedTextPolicy queuedText)
 {
-    setTextInputActive(False);
-    hostStopTextInputOn(focusedWindowId(), queuedText);
+    hostStopTextInputOn(readHostTextInput().windowId, queuedText);
+    publishHostTextInput((HostTextInput) {False, 0});
 }
 
 /* Stop host text input while no IC is focused, so a window that selects key
@@ -466,12 +506,14 @@ void inputMethodSettleTextInput(void)
 
 /* A key arrived from the window, so it holds the host keyboard focus even
  * when SDL sent no focus event for it (a window born focused). Starts the text
- * input the focused IC is still waiting for; costs one atomic load once it
- * runs.
+ * input the focused IC is still waiting for. SDL3 runs text input per window,
+ * so a key from another window moves it there; SDL2 only notes the window.
+ * Costs one read of the state once text input runs on the key's window.
  */
 void inputMethodStartTextInputOnKey(Uint32 windowId)
 {
-    if (textInputActive())
+    HostTextInput now = readHostTextInput();
+    if (now.active && now.windowId == windowId)
         return;
     inputMethodStartTextInputOnFocus(windowId);
 }
