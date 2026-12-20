@@ -738,6 +738,13 @@ Display *XOpenDisplay(_Xconst char *display_name)
          */
         SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
 
+        /* On macOS, SDL3 opens the accents menu for a held letter and makes no
+         * text for its repeats. X autorepeats, and a context types a letter
+         * from its text alone, so ask for the repeats. Named literal: older
+         * SDL has no macro for it.
+         */
+        SDL_SetHint("SDL_MAC_PRESS_AND_HOLD", "0");
+
         /* Cancel any present-wake timer a previous display left pending so its
          * callback cannot push an SDL event while this SDL_Init touches the
          * event subsystem; ThreadSanitizer flags that overlap as a race.

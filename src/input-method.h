@@ -34,6 +34,7 @@ typedef struct PendingCommit {
     unsigned long id;
     XIM owner;
     char *text;
+    Bool transient; /* the converter consumes it before the client reads */
     struct PendingCommit *next;
 } PendingCommit;
 
@@ -97,10 +98,17 @@ static const XIMStyles supportedStyles = {
 };
 
 /* Queue the text of event, for the method it belongs to, for the lookup that
- * names its id. Returns 0 when no method takes the text, or when the commit did
- * not survive its preedit callback. Takes ownership of text.
+ * names its id. A transient commit is one the converter means to consume
+ * itself, once the preedit callback has run: it takes no room from the commits
+ * that wait for the client. Returns 0 when no method takes the text, or when
+ * the commit did not survive its callback. Takes ownership of text.
  */
-unsigned long inputMethodCommitText(char *text, const SDL_Event *event);
+unsigned long inputMethodCommitText(char *text,
+                                    const SDL_Event *event,
+                                    Bool transient);
+
+/* A transient commit goes to the client after all: it counts from now on. */
+void inputMethodKeepPendingText(unsigned long commitId);
 void inputMethodReset(void);
 Bool inputMethodHasFocusedIC(void);
 Bool inputMethodHasActiveTextInput(void);
@@ -111,6 +119,12 @@ Bool inputMethodHasActiveTextInput(void);
  * the method at any time.
  */
 XIM inputMethodTextOwner(const SDL_Event *event);
+
+/* True when host text input runs for a method on the window, so SDL made text
+ * for the keys typed in it: the input method owns its text keys, and they are
+ * not delivered. SDL2 text input is application-wide, SDL3's is per window.
+ */
+Bool inputMethodOwnsKeysOf(Uint32 windowId);
 Bool inputMethodHasActivePreedit(void);
 void inputMethodStopHostTextInput(void);
 

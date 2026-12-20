@@ -829,6 +829,7 @@ static inline int xc_GetDesktopDisplayMode(int displayIndex,
 #define XC_EVENT_SET_KEYMOD(ev, v) ((ev)->key.mod = (v))
 #define XC_EVENT_SET_KEYSYM(ev, v) ((ev)->key.key = (v))
 #define XC_EVENT_SET_SCANCODE(ev, v) ((ev)->key.scancode = (v))
+#define XC_EVENT_SCANCODE(ev) ((ev)->key.scancode)
 #define XC_EVENT_SET_KEY_PRESSED(ev, p) ((ev)->key.down = (p))
 #define XC_EVENT_SET_BUTTON_PRESSED(ev, p) ((ev)->button.down = (p))
 #define XC_EVENT_TIME_MS(ts) ((Uint32) SDL_NS_TO_MS(ts))
@@ -891,6 +892,7 @@ static inline SDL_Renderer *xc_CreateRenderer(SDL_Window *win, Uint32 flags)
 #define XC_EVENT_SET_KEYMOD(ev, v) ((ev)->key.keysym.mod = (v))
 #define XC_EVENT_SET_KEYSYM(ev, v) ((ev)->key.keysym.sym = (v))
 #define XC_EVENT_SET_SCANCODE(ev, v) ((ev)->key.keysym.scancode = (v))
+#define XC_EVENT_SCANCODE(ev) ((ev)->key.keysym.scancode)
 #define XC_EVENT_SET_KEY_PRESSED(ev, p) \
     ((ev)->key.state = (p) ? SDL_PRESSED : SDL_RELEASED)
 #define XC_EVENT_SET_BUTTON_PRESSED(ev, p) \

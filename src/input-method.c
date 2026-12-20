@@ -229,14 +229,30 @@ static int appendKeysymUtf8(KeySym keysym, char *buffer, int nbytes)
     return needed;
 }
 
-/* Call this and the two below with hostTextInputLock held. */
+/* Call this and the three below with hostTextInputLock held. */
 static void removePendingCommit(PendingCommit **link)
 {
     PendingCommit *node = *link;
     *link = node->next;
-    pendingCommitCount--;
+    if (!node->transient)
+        pendingCommitCount--;
     free(node->text);
     free(node);
+}
+
+/* Count a commit that waits for the client, and drop the oldest one the client
+ * never looked up when there are too many.
+ */
+static void countPendingCommit(void)
+{
+    if (++pendingCommitCount <= MAX_PENDING_COMMITS)
+        return;
+    PendingCommit **oldest = &pendingCommits;
+    while ((*oldest)->transient)
+        oldest = &(*oldest)->next;
+    LOG("InputMethod commit queue full; dropping unconsumed commit '%s'\n",
+        (*oldest)->text);
+    removePendingCommit(oldest);
 }
 
 static PendingCommit *findPendingCommit(unsigned long commitId)
@@ -261,16 +277,15 @@ static void queuePendingCommitLocked(PendingCommit *node)
     while (*link)
         link = &(*link)->next;
     *link = node;
-    if (++pendingCommitCount > MAX_PENDING_COMMITS) {
-        LOG("InputMethod commit queue full; dropping unconsumed commit '%s'\n",
-            pendingCommits->text);
-        removePendingCommit(&pendingCommits);
-    }
+    if (!node->transient)
+        countPendingCommit();
 }
 
 static XIM textOwnerLocked(const SDL_Event *event);
 
-unsigned long inputMethodCommitText(char *text, const SDL_Event *event)
+unsigned long inputMethodCommitText(char *text,
+                                    const SDL_Event *event,
+                                    Bool transient)
 {
     PendingCommit *node = calloc(1, sizeof(*node));
     unsigned long id = 0;
@@ -282,6 +297,7 @@ unsigned long inputMethodCommitText(char *text, const SDL_Event *event)
         if (node) {
             node->owner = owner;
             node->text = text;
+            node->transient = transient;
             queuePendingCommitLocked(node);
             id = node->id;
         }
@@ -302,6 +318,17 @@ unsigned long inputMethodCommitText(char *text, const SDL_Event *event)
     Bool queued = id != 0 && findPendingCommit(id);
     pthread_mutex_unlock(&hostTextInputLock);
     return queued ? id : 0;
+}
+
+void inputMethodKeepPendingText(unsigned long commitId)
+{
+    pthread_mutex_lock(&hostTextInputLock);
+    PendingCommit *node = findPendingCommit(commitId);
+    if (node && node->transient) {
+        node->transient = False;
+        countPendingCommit();
+    }
+    pthread_mutex_unlock(&hostTextInputLock);
 }
 
 char *inputMethodCopyPendingText(unsigned long commitId)
@@ -341,18 +368,30 @@ Bool inputMethodHasFocusedIC(void)
     return !!focusedInputConnection;
 }
 
-/* True when a focused IC has host text input running, so the host follows a
- * printable keydown with its commit. An IC focused before any window holds the
- * host's keyboard focus (a client that makes its context at start-up) has
- * text input wanted but not started: the host sends no commit, so a keydown
- * typed then must not wait for one. The flag follows what the host
- * runs, not the focused IC: after XUnsetICFocus it stays set until the stop is
- * applied, so keys typed before the stop keep their owner. Safe from any
- * thread.
+/* True when a focused IC has host text input running, so the host makes text
+ * for the keys typed. An IC focused before any window holds the host's
+ * keyboard focus (a client that makes its context at start-up) has text input
+ * wanted but not started: the host makes no text, and the keys typed then are
+ * delivered as typed. The flag follows what the host runs, not the focused IC:
+ * after XUnsetICFocus it stays set until the stop is applied, so keys typed
+ * before the stop keep their owner. Safe from any thread.
  */
 Bool inputMethodHasActiveTextInput(void)
 {
     return textInputActive();
+}
+
+Bool inputMethodOwnsKeysOf(Uint32 windowId)
+{
+    HostTextInput now = readHostTextInput();
+    if (!now.active || !now.method)
+        return False;
+#ifdef LIBX11_COMPAT_SDL3
+    return windowId == now.windowId; /* SDL3: text input is per window */
+#else
+    (void) windowId; /* SDL2: text input is application-wide */
+    return True;
+#endif
 }
 
 /* True when the event was made before focus left some method; *owner is that
@@ -1909,8 +1948,8 @@ static char *setICValues(XIC inputConnection,
 
                 /* Retarget SDL's IM window only for the IC that owns focus, so
                  * reconfiguring an unfocused IC does not move or stop the
-                 * focused one's host text input. The restart keeps printable
-                 * keydowns paired with TEXTINPUT.
+                 * focused one's host text input. The restart keeps the host
+                 * making text for the IC's window.
                  */
                 if (focusedInputConnection == inputConnection)
                     askStartForFocusedIC(RESTART_ON_FOCUS);

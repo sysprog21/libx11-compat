@@ -197,6 +197,11 @@ void libx11CompatSetOptionAsMeta(int sides);
  */
 void libx11CompatForceOptionPolicyForTest(int mode);
 
+/* Test hook: the X events the calling thread's last conversion queued behind
+ * its first and no retrieval path has read yet. Zero between conversions.
+ */
+int libx11CompatFollowingEventCountForTest(void);
+
 /* Event-queue hooks for a sibling shim that shares this Display. The owner hook
  * reports whether Xlib may still consume events; the cancel hook lets a pending
  * wait be interrupted. The access counter marks the window in which the shim is

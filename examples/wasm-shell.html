@@ -300,13 +300,37 @@
     if (byCode[event.code]) return byCode[event.code];
     return event.key && event.key.length === 1 ? event.key.charCodeAt(0) : 0;
   }
+  /* The SDL scancode of the physical key, whatever the layout types on it, or 0
+   * when the browser does not name one of these keys.
+   */
+  function sdlScancodeForBridgeEvent(event) {
+    var code = event.code || '';
+    var match;
+    if (/^Key[A-Z]$/.test(code)) return code.charCodeAt(3) - 65 + 4;
+    if ((match = /^Digit([0-9])$/.exec(code))) return 29 + (+match[1] || 10);
+    if ((match = /^Numpad([0-9])$/.exec(code))) return 88 + (+match[1] || 10);
+    if ((match = /^F([1-9]|1[0-2])$/.exec(code))) return 57 + +match[1];
+    var scancodes = {
+      Enter: 40, Escape: 41, Backspace: 42, Tab: 43, Space: 44, Minus: 45,
+      Equal: 46, BracketLeft: 47, BracketRight: 48, Backslash: 49,
+      Semicolon: 51, Quote: 52, Backquote: 53, Comma: 54, Period: 55,
+      Slash: 56, Insert: 73, Home: 74, PageUp: 75, Delete: 76, End: 77,
+      PageDown: 78, ArrowRight: 79, ArrowLeft: 80, ArrowDown: 81, ArrowUp: 82,
+      NumpadDivide: 84, NumpadMultiply: 85, NumpadSubtract: 86, NumpadAdd: 87,
+      NumpadEnter: 88, NumpadDecimal: 99, IntlBackslash: 100, NumpadEqual: 103,
+      NumpadComma: 133, IntlRo: 135, IntlYen: 137
+    };
+    return scancodes[code] || 0;
+  }
   function forwardImeBridgeKey(event) {
     if (event.target !== imeBridge || !hasImeKeyBridge()) return;
     if (window.__libx11CompatComposing || event.isComposing) return;
     var keycode = sdlKeycodeForBridgeKey(event.key);
     if (!keycode) return;
-    Module.ccall('libx11CompatInjectKey', null, ['number', 'number', 'number'],
-      [keycode, event.type === 'keydown' ? 1 : 0, sdlModifiers(event)]);
+    Module.ccall('libx11CompatInjectKey', null,
+      ['number', 'number', 'number', 'number'],
+      [keycode, event.type === 'keydown' ? 1 : 0, sdlModifiers(event),
+        sdlScancodeForBridgeEvent(event)]);
     event.preventDefault();
     event.stopImmediatePropagation();
   }
@@ -368,7 +392,8 @@
     var keycode = sdlKeycodeForBridgeEvent(event);
     if (!keycode) return;
     (window.__libx11CompatDomQueue || (window.__libx11CompatDomQueue = []))
-      .push([2, keycode, down ? 1 : 0, sdlModifiers(event), 0, 0]);
+      .push([2, keycode, down ? 1 : 0, sdlModifiers(event),
+        sdlScancodeForBridgeEvent(event), 0]);
     drainDomEventBridge();
     event.preventDefault();
     event.stopImmediatePropagation();
