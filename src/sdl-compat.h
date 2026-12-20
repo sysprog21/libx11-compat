@@ -649,9 +649,10 @@ static inline void xc_StopTextInput(void)
 }
 
 /* SDL3 leaves queued text events in place when input stops. */
-static inline void xc_StopTextInputKeepingQueue(void)
+static inline bool xc_StopTextInputKeepingQueue(void)
 {
     xc_StopTextInput();
+    return true;
 }
 
 static inline void xc_StartTextInput(void)
@@ -939,15 +940,19 @@ static inline void xc_ClearComposition(void)
     SDL_ClearComposition();
 #endif
 }
-static inline void xc_StopTextInputKeepingQueue(void)
+static inline SDL_bool xc_StopTextInputKeepingQueue(void)
 {
     /* Stopping flushes queued text, so leave input running while some waits. */
-    if (!SDL_HasEvent(SDL_TEXTINPUT))
-        SDL_StopTextInput();
+    if (SDL_HasEvent(SDL_TEXTINPUT))
+        return SDL_FALSE;
+    SDL_StopTextInput();
+    return SDL_TRUE;
 }
 #else
 void xc_ClearComposition(void);
-void xc_StopTextInputKeepingQueue(void);
+
+/* False when it left text input running, to keep the queued text. */
+SDL_bool xc_StopTextInputKeepingQueue(void);
 #endif
 
 #endif /* LIBX11_COMPAT_SDL3 */

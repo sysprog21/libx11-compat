@@ -696,7 +696,7 @@ int XLookupString(XKeyEvent *event_struct,
      */
     if (event_struct->keycode == 0) {
         unsigned long commitId = (unsigned long) event_struct->subwindow;
-        const char *pendingText = inputMethodPendingText(commitId);
+        char *pendingText = inputMethodCopyPendingText(commitId);
         if (!pendingText) {
             if (keysym_return)
                 *keysym_return = NoSymbol;
@@ -706,8 +706,10 @@ int XLookupString(XKeyEvent *event_struct,
         if (keysym_return)
             *keysym_return =
                 textLen == 1 ? getKeySymForChar(pendingText[0]) : NoSymbol;
-        if (!buffer_return || bytes_buffer <= 0)
+        if (!buffer_return || bytes_buffer <= 0) {
+            free(pendingText);
             return 0;
+        }
 
         /* Only consume once the whole commit has been delivered. If the
          * caller's buffer cannot hold it, copy the prefix but leave the commit
@@ -716,9 +718,11 @@ int XLookupString(XKeyEvent *event_struct,
          */
         if (textLen > (size_t) bytes_buffer) {
             memcpy(buffer_return, pendingText, (size_t) bytes_buffer);
+            free(pendingText);
             return bytes_buffer;
         }
         memcpy(buffer_return, pendingText, textLen);
+        free(pendingText);
         inputMethodConsumePendingText(commitId);
         return (int) textLen;
     }

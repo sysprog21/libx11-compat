@@ -2299,7 +2299,7 @@ int XwcLookupString(XIC ic,
          * over-long commit could overrun.
          */
         unsigned long commitId = (unsigned long) ev->subwindow;
-        const char *pendingText = inputMethodPendingTextForIC(commitId, ic);
+        char *pendingText = inputMethodCopyPendingTextForIC(commitId, ic);
         if (!pendingText) {
             if (status)
                 *status = XLookupNone;
@@ -2310,6 +2310,7 @@ int XwcLookupString(XIC ic,
         if (!buffer || nchars < 0 || needed > nchars) {
             if (status)
                 *status = XBufferOverflow;
+            free(pendingText);
             return needed;
         }
         wcharFillUtf8(pendingText, byteLen, buffer, needed);
@@ -2325,6 +2326,7 @@ int XwcLookupString(XIC ic,
             if (keysym)
                 *keysym = NoSymbol;
         }
+        free(pendingText);
         inputMethodConsumePendingText(commitId);
         return needed;
     }

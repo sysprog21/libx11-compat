@@ -108,6 +108,11 @@ static SDL_mutex *wakeLock = NULL;
  *
  * Lock order (outermost first); acquire only left-to-right, never the reverse:
  *   LockDisplay > eventPipeGlobalLock > putBackEventsLock > wakeLock
+ * drainedKeydownsLock sits below LockDisplay and above SDL's own queue lock
+ * (and the SDL2 wrapper's native queue lock). The library never takes it while
+ * eventPipeGlobalLock, putBackEventsLock or wakeLock is held. Under it only
+ * SDL_PeepEvents runs, which calls no filter and no watcher. The wake
+ * accounting for what a drain took follows after it is released.
  * activePointerWindowLock is never held with the last two. wakeLock is a true
  * leaf: onSdlEvent takes it with SDL's watcher lock held, and a client
  * predicate, which runs under putBackEventsLock, can push an SDL event. So
@@ -418,11 +423,72 @@ int convertEvent(Display *display,
                  XEvent *xEvent,
                  Bool freeInternalEvents);
 
+static void finishInputConversion(const SDL_Event *event, Bool counted);
+static void releaseUnconvertedInput(const SDL_Event *batch, int count);
+
 static COMPAT_THREAD_LOCAL int sdlPeepEventsXlibDrainDepth;
 
 int libx11CompatSdlPeepEventsIsXlibDrain(void)
 {
     return sdlPeepEventsXlibDrainDepth > 0;
+}
+
+/* Host keydowns a retrieval path took out of SDL's queue and has not converted
+ * yet, on any thread. With the keydowns still in SDL's queue these are the keys
+ * made under the text input state that runs now. Committed texts are counted
+ * the same way, for the wait after a method is closed.
+ *
+ * drainedKeydownsLock makes "in SDL's queue or counted here" hold at every
+ * moment the reader can look: the drain holds it across taking events out and
+ * raising the number, the reader across its peek and its read. Lowering needs
+ * no lock. It is a leaf: display lock, then this lock, then SDL's own queue
+ * lock. Nothing is called under it but SDL_PeepEvents.
+ */
+static SDL_mutex *drainedKeydownsLock = NULL;
+static atomic_int drainedKeydowns;
+static atomic_int drainedTexts;
+
+static void lockDrainedKeydowns(void)
+{
+    if (drainedKeydownsLock)
+        SDL_LockMutex(drainedKeydownsLock);
+}
+
+static void unlockDrainedKeydowns(void)
+{
+    if (drainedKeydownsLock)
+        SDL_UnlockMutex(drainedKeydownsLock);
+}
+
+static int countEventsOfType(const SDL_Event *events, int count, Uint32 type)
+{
+    int found = 0;
+    for (int i = 0; i < count; i++)
+        if (events[i].type == type)
+            found++;
+    return found;
+}
+
+static void countDrainedInput(const SDL_Event *events, int count)
+{
+    atomic_fetch_add(&drainedKeydowns,
+                     countEventsOfType(events, count, SDL_KEYDOWN));
+    atomic_fetch_add(&drainedTexts,
+                     countEventsOfType(events, count, SDL_TEXTINPUT));
+}
+
+/* Whether events of the type are in SDL's queue or drained and not converted.
+ * While the lock is held every one SDL has made is in one of the two. Only the
+ * main thread pumps host input, so on it the answer stays true; for another
+ * thread it covers the input made before the call.
+ */
+static Bool inputAwaitsConversion(Uint32 type, atomic_int *drainedOfType)
+{
+    lockDrainedKeydowns();
+    int drained = atomic_load(drainedOfType);
+    int queued = SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, type, type);
+    unlockDrainedKeydowns();
+    return drained > 0 || queued > 0;
 }
 
 /* Guards trackedDisplays, each Display's qlen, sdlWakes, pumpWakePending and
@@ -526,15 +592,20 @@ static void removeSdlWakes(int count)
         reconcileEventWakeups();
 }
 
-/* Take events out of SDL's queue for conversion. */
+/* Take events out of SDL's queue for conversion. Every retrieval path does it
+ * here, so the keydowns it now holds are counted as they leave the queue.
+ */
 static int takeSdlEvents(SDL_Event *events,
                          int count,
                          Uint32 minType,
                          Uint32 maxType)
 {
+    lockDrainedKeydowns();
     sdlPeepEventsXlibDrainDepth++;
     int taken = SDL_PeepEvents(events, count, SDL_GETEVENT, minType, maxType);
     sdlPeepEventsXlibDrainDepth--;
+    countDrainedInput(events, taken);
+    unlockDrainedKeydowns();
     if (taken > 0)
         removeSdlWakes(taken);
     return taken;
@@ -1529,6 +1600,7 @@ static int convertDrainedEvent(Display *display,
     int result = convertEventBehind(display, &event, converted, True,
                                     tail.events, tail.count);
     drainedEventTail = tail.previous;
+    finishInputConversion(&event, True);
     if (result == 0 && discardedSince(converted->xany.display, before)) {
         releaseDiscardedImCommit(converted);
         return -1;
@@ -1565,9 +1637,10 @@ static void noteCompositionEvent(const SDL_Event *event,
                                  Bool *cleared,
                                  Bool *committed)
 {
-    /* Text still queued for another method says nothing about this one. */
-    XIM owner = inputMethodTextOwner(event);
-    if (owner && owner != method)
+    /* Text still queued for another method, or for one that was closed, says
+     * nothing about this one.
+     */
+    if (inputMethodTextOwner(event) != method)
         return;
     if (event->type == SDL_TEXTINPUT)
         *committed = True;
@@ -1605,6 +1678,48 @@ Bool inputMethodQueuedCommitEndsPreedit(XIM method)
     if (events != fixed)
         free(events);
     return cleared && committed;
+}
+
+Bool inputMethodKeydownAwaitsConversion(void)
+{
+    return inputAwaitsConversion(SDL_KEYDOWN, &drainedKeydowns);
+}
+
+Bool inputMethodTextAwaitsConversion(void)
+{
+    return inputAwaitsConversion(SDL_TEXTINPUT, &drainedTexts);
+}
+
+/** A host keydown has been converted. Lower the number when the keydown was
+ * taken out of SDL by a retrieval path, then let a text input change that
+ * waited for it apply. A user who types after a client stops text input finds
+ * it stopped once the last waiting key is read. A text is only counted: a
+ * change that waited for it applies before the next pump.
+ */
+static void finishInputConversion(const SDL_Event *event, Bool counted)
+{
+    if (event->type == SDL_TEXTINPUT && counted)
+        atomic_fetch_sub(&drainedTexts, 1);
+    if (event->type != SDL_KEYDOWN)
+        return;
+    if (counted)
+        atomic_fetch_sub(&drainedKeydowns, 1);
+    inputMethodSettleTextInput();
+}
+
+/** A retrieval path gives up a drained batch with input not converted. It is
+ * lost, so it no longer waits: lower the numbers for it and settle once. Slots
+ * already converted have another type.
+ */
+static void releaseUnconvertedInput(const SDL_Event *batch, int count)
+{
+    atomic_fetch_sub(&drainedTexts,
+                     countEventsOfType(batch, count, SDL_TEXTINPUT));
+    int lost = countEventsOfType(batch, count, SDL_KEYDOWN);
+    if (lost == 0)
+        return;
+    atomic_fetch_sub(&drainedKeydowns, lost);
+    inputMethodSettleTextInput();
 }
 
 void inputMethodDiscardQueuedPreedit(void)
@@ -2561,6 +2676,7 @@ int initEventPipe(Display *display)
     SDL_AtomicLock(&eventPipeGlobalLock);
     if (!ensureNamedMutex(&wakeLock, "event wake") ||
         !ensureNamedMutex(&putBackEventsLock, "put-back events") ||
+        !ensureNamedMutex(&drainedKeydownsLock, "drained keydowns") ||
         !ensureNamedMutex(&activePointerWindowLock, "active-pointer-window")) {
         SDL_AtomicUnlock(&eventPipeGlobalLock);
         return -1;
@@ -2636,6 +2752,9 @@ void closeEventPipe(Display *display)
         libx11CompatStopLiveResizeObserver();
         SDL_AtomicSet(&pumpWakePending, 0);
         destroyMutexSlot(&putBackEventsLock);
+        destroyMutexSlot(&drainedKeydownsLock);
+        atomic_store(&drainedKeydowns, 0);
+        atomic_store(&drainedTexts, 0);
         destroyMutexSlot(&activePointerWindowLock);
     }
     SDL_AtomicUnlock(&eventPipeGlobalLock);
@@ -4073,8 +4192,7 @@ static Bool convertTextInputEvent(Display *display,
          */
         Window imGrabWindow = getGrabbedKeyboardWindow();
         eventWindow = imGrabWindow != None ? imGrabWindow : getKeyboardFocus();
-        unsigned long commitId =
-            inputMethodCommitText(text, inputMethodTextOwner(sdlEvent));
+        unsigned long commitId = inputMethodCommitText(text, sdlEvent);
 
         /* A preedit-done callback may close the owner before we can deliver the
          * event. Only publish a synthetic KeyPress for a live commit.
@@ -4883,8 +5001,14 @@ int convertEvent(Display *display,
                  XEvent *xEvent,
                  Bool freeInternalEvents)
 {
-    return convertEventBehind(display, sdlEvent, xEvent, freeInternalEvents,
-                              NULL, 0);
+    int result = convertEventBehind(display, sdlEvent, xEvent,
+                                    freeInternalEvents, NULL, 0);
+
+    /* Callers of this wrapper took the event out of SDL themselves, so it is
+     * not in the number.
+     */
+    finishInputConversion(sdlEvent, False);
+    return result;
 }
 
 /* convertEvent for an event whose followers are already out of SDL's queue:
@@ -5722,7 +5846,9 @@ int XNextEvent(Display *display, XEvent *event_return)
             }
         }
 
-        int convertResult = convertEvent(display, &event, event_return, True);
+        int convertResult =
+            convertEventBehind(display, &event, event_return, True, NULL, 0);
+        finishInputConversion(&event, True);
         if (convertResult == 0 && event_return->xany.display != display) {
             appendPutBackEventWithTap(display, event_return, True);
             bumpEventSerial();
@@ -6701,6 +6827,7 @@ static Bool checkTypedEvent(Display *display,
                 foundMatch = True;
             } else if (!appendPutBackEventWithTap(display, &convertedEvent,
                                                   True)) {
+                releaseUnconvertedInput(tmp, qlen);
                 free(tmp);
                 UnlockDisplay(display);
                 return False;
@@ -6756,6 +6883,7 @@ static Bool checkIfEvent(Display *display,
                 foundMatch = True;
             } else if (!appendPutBackEventWithTap(display, &convertedEvent,
                                                   True)) {
+                releaseUnconvertedInput(tmp, qlen);
                 free(tmp);
                 UnlockDisplay(display);
                 return False;

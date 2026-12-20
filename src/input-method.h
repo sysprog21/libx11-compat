@@ -96,21 +96,41 @@ static const XIMStyles supportedStyles = {
     (XIMStyle *) &SUPPORTED_STYLES[0],
 };
 
-unsigned long inputMethodCommitText(char *text, XIM owner);
+/* Queue the text of event, for the method it belongs to, for the lookup that
+ * names its id. Returns 0 when no method takes the text, or when the commit did
+ * not survive its preedit callback. Takes ownership of text.
+ */
+unsigned long inputMethodCommitText(char *text, const SDL_Event *event);
 void inputMethodReset(void);
 Bool inputMethodHasFocusedIC(void);
 Bool inputMethodHasActiveTextInput(void);
 
 /* The method the text in event, or the commit of its key, belongs to: that of
  * the IC taking text, or of one focus left after the event was queued. NULL
- * when no method is waiting for it.
+ * when no method is waiting for it. Only compare it: another thread can close
+ * the method at any time.
  */
 XIM inputMethodTextOwner(const SDL_Event *event);
 Bool inputMethodHasActivePreedit(void);
 void inputMethodStopHostTextInput(void);
+
+/* Apply a start, move or stop of host text input that waited for the keydowns
+ * SDL had already generated, or that another thread asked for. Cheap when
+ * nothing waits. Called before every pump and after every keydown conversion.
+ * Does nothing, and never waits, on a thread other than the main one.
+ */
+void inputMethodSettleTextInput(void);
+
+/* True while a keydown SDL generated has not been converted yet, in a batch
+ * already drained or in SDL's queue. On another thread than the main one the
+ * host can make a key right after the answer.
+ */
+Bool inputMethodKeydownAwaitsConversion(void);
+
+/* The same for text the host committed. */
+Bool inputMethodTextAwaitsConversion(void);
 void inputMethodStartTextInputOnFocus(Uint32 windowId);
 void inputMethodStartTextInputOnKey(Uint32 windowId);
-void inputMethodSettleTextInput(void);
 void inputMethodUnsetFocus(XIC inputConnection);
 
 /* caret is the insertion index within the preedit, in UTF-8 characters, as
@@ -119,8 +139,12 @@ void inputMethodUnsetFocus(XIC inputConnection);
 void inputMethodHandlePreedit(const char *text, int caret);
 Bool inputMethodQueuedCommitEndsPreedit(XIM method);
 void inputMethodDiscardQueuedPreedit(void);
-const char *inputMethodPendingText(unsigned long commitId);
-const char *inputMethodPendingTextForIC(unsigned long commitId, XIC ic);
+
+/* The text of a commit that waits for its lookup, NULL when there is none. A
+ * copy to free, because another thread can close the method and drop the text.
+ */
+char *inputMethodCopyPendingText(unsigned long commitId);
+char *inputMethodCopyPendingTextForIC(unsigned long commitId, XIC ic);
 void inputMethodConsumePendingText(unsigned long commitId);
 KeySym getKeySymForChar(char c);
 

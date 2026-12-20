@@ -992,14 +992,16 @@ SDL_WRAP_VOID(SDL_ShowWindow, (SDL_Window * window), (window))
 SDL_WRAP_VOID(SDL_StartTextInput, (void), ())
 SDL_WRAP_VOID(SDL_StopTextInput, (void), ())
 
-void xc_StopTextInputKeepingQueue(void)
+SDL_bool xc_StopTextInputKeepingQueue(void)
 {
     /* SDL2 flushes queued text events when input stops. If they cannot be
      * saved, leave input running: the queued text matters more, and libX11
      * ignores text that no input context is waiting for.
      */
-    if (saveNativeInputQueue())
-        SDL_StopTextInput();
+    if (!saveNativeInputQueue())
+        return SDL_FALSE;
+    SDL_StopTextInput();
+    return SDL_TRUE;
 }
 
 void xc_ClearComposition(void)
