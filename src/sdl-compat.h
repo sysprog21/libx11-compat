@@ -668,6 +668,25 @@ static inline void xc_SetTextInputRect(const SDL_Rect *rect)
         SDL_SetTextInputArea(w, rect, 0);
 }
 
+/* Per-window forms for the text-input owner in input-method.c. They sit
+ * before the zero-argument SDL_StartTextInput/SDL_StopTextInput macros below,
+ * which would reject a one-argument call.
+ */
+static inline void xc_StartTextInputOn(SDL_Window *w)
+{
+    SDL_StartTextInput(w);
+}
+
+static inline void xc_StopTextInputOn(SDL_Window *w)
+{
+    SDL_StopTextInput(w);
+}
+
+static inline void xc_SetTextInputRectOn(SDL_Window *w, const SDL_Rect *rect)
+{
+    SDL_SetTextInputArea(w, rect, 0);
+}
+
 static inline void xc_ClearComposition(void)
 {
     SDL_Window *window = SDL_GetKeyboardFocus();

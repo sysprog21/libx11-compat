@@ -107,7 +107,7 @@ Bool inputMethodHasActiveTextInput(void);
  */
 XIM inputMethodTextOwner(const SDL_Event *event);
 Bool inputMethodHasActivePreedit(void);
-void inputMethodNoteTextInputStopped(void);
+void inputMethodStopHostTextInput(void);
 void inputMethodUnsetFocus(XIC inputConnection);
 
 /* caret is the insertion index within the preedit, in UTF-8 characters, as
