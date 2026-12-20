@@ -1098,6 +1098,129 @@ static int test_xtest_modifiers(Display *display)
     return 1;
 }
 
+/* Read the key events the client has until none is left, as one string: "P" or
+ * "R" and the keycode, which is the character itself for a printable one and
+ * "#" and its number for any other, so "Pa Ra" is a press and a release of a.
+ * Only the events the library has already queued are read; callers inject first
+ * and XSync to bring them in.
+ */
+static void xtest_collect_keys(Display *display, char *out, size_t size)
+{
+    out[0] = '\0';
+    XSync(display, False);
+    while (XPending(display) > 0) {
+        XEvent ev;
+        XNextEvent(display, &ev);
+        if (ev.type != KeyPress && ev.type != KeyRelease)
+            continue;
+        char note[16];
+        char kind = ev.type == KeyPress ? 'P' : 'R';
+        unsigned int keycode = ev.xkey.keycode;
+        if (keycode >= 0x21 && keycode <= 0x7e)
+            snprintf(note, sizeof(note), "%c%c", kind, (char) keycode);
+        else
+            snprintf(note, sizeof(note), "%c#%u", kind, keycode);
+        if (out[0] != '\0')
+            strncat(out, " ", size - strlen(out) - 1);
+        strncat(out, note, size - strlen(out) - 1);
+    }
+}
+
+/* A key injected through XTest is the key the client asked for, also under a
+ * focused input context. No input method read it, so none owns it, and a key
+ * that is not a plain text key for the layer (the keypad) must not be dropped
+ * in the hope that text follows.
+ */
+static int test_xtest_key_under_focused_context(Display *display)
+{
+    Window root = DefaultRootWindow(display);
+    int sw = DisplayWidth(display, DefaultScreen(display));
+    int sh = DisplayHeight(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, (unsigned) sw,
+                                     (unsigned) sh, 0, 0, 0);
+    CHECK(win != None, "XCreateSimpleWindow failed");
+    XSelectInput(display, win, KeyPressMask | KeyReleaseMask);
+    XMapWindow(display, win);
+    XSync(display, False);
+    XSetInputFocus(display, win, RevertToParent, CurrentTime);
+    CHECK(replayTargetWindowId() != 0,
+          "mapped window was not registered as the XTest target");
+    XIM im = XOpenIM(display, NULL, NULL, NULL);
+    CHECK(im, "XOpenIM failed");
+    XIC ic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                       XNClientWindow, win, XNFocusWindow, win, NULL);
+    CHECK(ic, "XCreateIC failed");
+    XSetICFocus(ic);
+    char got[64];
+    xtest_collect_keys(display, got, sizeof(got));
+
+    KeyCode keypad = XKeysymToKeycode(display, XK_KP_1);
+    CHECK(keypad != 0, "no keycode for the keypad 1");
+    CHECK(XTestFakeKeyEvent(display, keypad, True, 0) == 1, "press refused");
+    CHECK(XTestFakeKeyEvent(display, keypad, False, 0) == 1, "release refused");
+    xtest_collect_keys(display, got, sizeof(got));
+    char want[64];
+    snprintf(want, sizeof(want), "P#%u R#%u", (unsigned) keypad,
+             (unsigned) keypad);
+    CHECK(strcmp(got, want) == 0,
+          "XTest keypad key under a focused context was not delivered");
+
+    CHECK(XTestFakeKeyEvent(display, 'a', True, 0) == 1, "press refused");
+    CHECK(XTestFakeKeyEvent(display, 'a', False, 0) == 1, "release refused");
+    xtest_collect_keys(display, got, sizeof(got));
+    CHECK(strcmp(got, "Pa Ra") == 0,
+          "XTest letter under a focused context was not delivered as typed");
+
+    XUnsetICFocus(ic);
+    XDestroyIC(ic);
+    XCloseIM(im);
+    XDestroyWindow(display, win);
+    return 1;
+}
+
+/* The converter turns a user event into a key only when it is of the library's
+ * own type. A client that also uses SDL, and posts a user event of its own with
+ * the code XTest keys carry, must not type a key.
+ */
+static int test_xtest_key_needs_the_library_event_type(Display *display)
+{
+    Window root = DefaultRootWindow(display);
+    int sw = DisplayWidth(display, DefaultScreen(display));
+    int sh = DisplayHeight(display, DefaultScreen(display));
+    Window win = XCreateSimpleWindow(display, root, 0, 0, (unsigned) sw,
+                                     (unsigned) sh, 0, 0, 0);
+    CHECK(win != None, "XCreateSimpleWindow failed");
+    XSelectInput(display, win, KeyPressMask | KeyReleaseMask);
+    XMapWindow(display, win);
+    XSync(display, False);
+    XSetInputFocus(display, win, RevertToParent, CurrentTime);
+    CHECK(replayTargetWindowId() != 0,
+          "mapped window was not registered as the XTest target");
+    char got[64];
+    xtest_collect_keys(display, got, sizeof(got));
+
+    Uint32 foreignType = SDL_RegisterEvents(1);
+    CHECK(foreignType != (Uint32) -1, "no event type for the client");
+    SDL_Event foreign;
+    SDL_zero(foreign);
+    foreign.type = foreignType;
+    foreign.user.windowID = replayTargetWindowId();
+    foreign.user.code = INJECTED_KEY_EVENT_CODE;
+    foreign.user.data1 = (void *) (uintptr_t) 'q';
+    foreign.user.data2 = (void *) (uintptr_t) INJECTED_KEY_PRESSED;
+    CHECK(SDL_PushEvent(&foreign) == 1, "could not queue the client's event");
+
+    /* The key after it proves the queue was read to its end. */
+    CHECK(XTestFakeKeyEvent(display, 'a', True, 0) == 1, "press refused");
+    CHECK(XTestFakeKeyEvent(display, 'a', False, 0) == 1, "release refused");
+    xtest_collect_keys(display, got, sizeof(got));
+    CHECK(strcmp(got, "Pa Ra") == 0,
+          "a user event of another type with the XTest key code typed a key");
+
+    XDestroyWindow(display, win);
+    return 1;
+}
+
 static int test_gc(Display *display)
 {
     Window root = RootWindow(display, DefaultScreen(display));
@@ -19254,6 +19377,10 @@ int main(void)
     run_test("atoms", test_atoms);
     run_test("keyboard", test_keyboard);
     run_test("xtest_modifiers", test_xtest_modifiers);
+    run_test("xtest_key_under_focused_context",
+             test_xtest_key_under_focused_context);
+    run_test("xtest_key_needs_the_library_event_type",
+             test_xtest_key_needs_the_library_event_type);
     run_test("gc", test_gc);
     run_test("compat_stubs", test_compat_stubs);
     run_test("colors", test_colors);

@@ -4701,6 +4701,181 @@ static Bool convertWindowEvent(Display *display,
     return True;
 }
 
+/** Route a key event and fill the fields that depend on where it goes.
+ *
+ * Every key the client gets, a key from the host or a key XTest injects, goes
+ * through here, so a grab, an explicit focus or a child under the pointer
+ * treats both alike. The caller has filled the standard values. Returns False
+ * when no window takes the key.
+ */
+static Bool routeKeyEvent(Display *display,
+                          XEvent *xEvent,
+                          int type,
+                          Uint32 sdlWindowId,
+                          Time timeMs,
+                          Window *eventWindowOut)
+{
+    Window eventWindow = None;
+    Window sdlKeyWindow = getWindowFromId(sdlWindowId);
+
+    /* Route priority for key events:
+     * 1. Active XGrabKeyboard. With owner_events=True, real X first tries
+     *    ordinary focus delivery for this client; Motif menus depend on
+     *    that after moving focus into a posted pulldown.
+     * 2. Passive XGrabKey match (Motif accelerators)
+     * 3. The keyboard-focus window
+     * 4. The event's root window as a last resort.
+     */
+    Window keyboardGrabWindow = getGrabbedKeyboardWindow();
+    Window passiveGrabWindow =
+        findKeyGrabWindow((int) xEvent->xkey.keycode, xEvent->xkey.state);
+    if (keyboardGrabWindow != None) {
+        if (getKeyboardGrabOwnerEvents())
+            eventWindow = resolveKeyboardFocusWindow(display);
+        if (eventWindow == None)
+            eventWindow = keyboardGrabWindow;
+    } else if (passiveGrabWindow != None) {
+        eventWindow = passiveGrabWindow;
+    } else {
+        eventWindow = resolveKeyboardFocusWindow(display);
+        eventWindow = eventWindow == None ? xEvent->xkey.root : eventWindow;
+    }
+
+    int pointerX = 0, pointerY = 0;
+
+    /* Injected/replay coordinates are already X11 physical pixels; only
+     * real SDL_GetMouseState points need scaling. Mirrors the
+     * button/motion/wheel synthetic handling; scaling twice would double
+     * the reported x/y on a promoted Retina window.
+     */
+    if (!replayTargetReadPointer(&pointerX, &pointerY)) {
+        SDL_GetMouseState(&pointerX, &pointerY);
+        scaleSdlPointToPixels(sdlKeyWindow, pointerX, pointerY, &pointerX,
+                              &pointerY);
+    }
+    translateSdlPointToRoot(display, sdlKeyWindow, pointerX, pointerY,
+                            &xEvent->xkey.x_root, &xEvent->xkey.y_root);
+    PointerHit keyHit =
+        resolvePointerHit(xEvent->xkey.root, sdlKeyWindow, xEvent->xkey.x_root,
+                          xEvent->xkey.y_root, False);
+    Bool useFocus = keyboardGrabWindow != None
+                        ? eventWindow != keyboardGrabWindow
+                        : passiveGrabWindow == None;
+    long keyMask = type == KeyPress ? KeyPressMask : KeyReleaseMask;
+    Bool blocked = False;
+    Window child =
+        useFocus
+            ? keySourceChild(eventWindow, keyHit.deepest, keyMask, &blocked)
+            : directChildFromDeepest(eventWindow, keyHit.deepest);
+    if (blocked) {
+        if (keyboardGrabWindow != None) {
+            eventWindow = keyboardGrabWindow;
+            child = directChildFromDeepest(eventWindow, keyHit.deepest);
+            blocked = False;
+        } else if (getKeyboardFocusKind() != FocusKindWindow ||
+                   !windowSelectsAny(eventWindow, keyMask)) {
+            return False;
+        } else {
+            /* An explicit focus still receives the key directly. */
+            child = None;
+        }
+    }
+    xEvent->xkey.window = eventWindow;
+    xEvent->xkey.time = timeMs;
+    translateRootPointToWindow(display, SCREEN_WINDOW, eventWindow,
+                               xEvent->xkey.x_root, xEvent->xkey.y_root,
+                               &xEvent->xkey.x, &xEvent->xkey.y);
+    if (child == None && !blocked)
+        child = getDirectChildContainingPoint(eventWindow, xEvent->xkey.x,
+                                              xEvent->xkey.y);
+    xEvent->xkey.subwindow = child;
+    xEvent->xkey.same_screen = True;
+    *eventWindowOut = eventWindow;
+    return True;
+}
+
+/** Fill a key event from an SDL key and route it.
+ *
+ * Sets the root, the modifier state and the keycode the layer gives the SDL
+ * key, then routes the event like every other key. A host key and a key XTest
+ * injects share this and nothing else.
+ */
+static Bool fillAndRouteKey(Display *display,
+                            XEvent *xEvent,
+                            int type,
+                            SDL_Keycode key,
+                            Uint16 modifiers,
+                            Uint32 sdlWindowId,
+                            Time timeMs,
+                            Window *eventWindowOut)
+{
+    xEvent->xkey.root = SCREEN_WINDOW;
+    xEvent->xkey.state = convertModifierState(modifiers);
+    xEvent->xkey.keycode = keycodeForSdlKeycode(key);
+    return routeKeyEvent(display, xEvent, type, sdlWindowId, timeMs,
+                         eventWindowOut);
+}
+
+Bool makeInjectedKeyEvent(SDL_Event *event,
+                          Uint32 windowId,
+                          SDL_Keycode key,
+                          Uint16 modifiers,
+                          Bool pressed)
+{
+    Uint32 type = getInternalEventType();
+    if (type == (Uint32) -1)
+        return False;
+    Uint32 mask = modifiers;
+    if (pressed)
+        mask |= INJECTED_KEY_PRESSED;
+    SDL_zero(*event);
+    event->type = type;
+    event->user.timestamp = XC_NOW_EVENT_TS();
+    event->user.windowID = windowId;
+    event->user.code = INJECTED_KEY_EVENT_CODE;
+    event->user.data1 = (void *) (uintptr_t) (Uint32) key;
+    event->user.data2 = (void *) (uintptr_t) mask;
+    return True;
+}
+
+/** True for the event makeInjectedKeyEvent made. The type is checked as well
+ * as the code: a client that also uses SDL and posts a user event of its own
+ * with this code must not become a key.
+ */
+static Bool isInjectedKeyEvent(const SDL_Event *event)
+{
+    return event->type == getInternalEventType() &&
+           event->user.code == INJECTED_KEY_EVENT_CODE;
+}
+
+/** Make the key press or release an XTest client injected, routed like a host
+ * key. The event never passes the host key rules (input method ownership,
+ * release marks, Return under a preedit): no host input method saw it, so the
+ * client gets it as typed. Returns False when no window takes it.
+ */
+static Bool convertInjectedKeyEvent(Display *display,
+                                    const SDL_Event *sdlEvent,
+                                    XEvent *xEvent,
+                                    Window *eventWindowOut,
+                                    Bool sendEvent,
+                                    unsigned long serial,
+                                    int *typeOut)
+{
+    Uint32 key = (Uint32) (uintptr_t) sdlEvent->user.data1;
+    Uint32 mask = (Uint32) (uintptr_t) sdlEvent->user.data2;
+    Bool pressed = (mask & INJECTED_KEY_PRESSED) != 0;
+    int type = KeyRelease;
+    if (pressed)
+        type = KeyPress;
+    Uint16 modifiers = (Uint16) (mask & ~INJECTED_KEY_PRESSED);
+    FILL_STANDARD_VALUES(xkey);
+    *typeOut = type;
+    return fillAndRouteKey(display, xEvent, type, (SDL_Keycode) key, modifiers,
+                           sdlEvent->user.windowID,
+                           XC_EVENT_TIME_MS(sdlEvent->user.timestamp),
+                           eventWindowOut);
+}
+
 int convertEvent(Display *display,
                  SDL_Event *sdlEvent,
                  XEvent *xEvent,
@@ -4774,85 +4949,11 @@ static int convertSdlEvent(Display *display,
             type = KeyRelease;
         }
         FILL_STANDARD_VALUES(xkey);
-        Window sdlKeyWindow = getWindowFromId(sdlEvent->key.windowID);
-        xEvent->xkey.root = SCREEN_WINDOW;
-        xEvent->xkey.state = convertModifierState(XC_EVENT_KEYMOD(sdlEvent));
-
-        xEvent->xkey.keycode = keycodeForSdlKeycode(XC_EVENT_KEYSYM(sdlEvent));
-
-        /* Route priority for key events:
-         * 1. Active XGrabKeyboard. With owner_events=True, real X first tries
-         *    ordinary focus delivery for this client; Motif menus depend on
-         *    that after moving focus into a posted pulldown.
-         * 2. Passive XGrabKey match (Motif accelerators)
-         * 3. The keyboard-focus window
-         * 4. The event's root window as a last resort.
-         */
-        Window keyboardGrabWindow = getGrabbedKeyboardWindow();
-        Window passiveGrabWindow =
-            findKeyGrabWindow((int) xEvent->xkey.keycode, xEvent->xkey.state);
-        if (keyboardGrabWindow != None) {
-            if (getKeyboardGrabOwnerEvents())
-                eventWindow = resolveKeyboardFocusWindow(display);
-            if (eventWindow == None)
-                eventWindow = keyboardGrabWindow;
-        } else if (passiveGrabWindow != None) {
-            eventWindow = passiveGrabWindow;
-        } else {
-            eventWindow = resolveKeyboardFocusWindow(display);
-            eventWindow = eventWindow == None ? xEvent->xkey.root : eventWindow;
-        }
-
-        int pointerX = 0, pointerY = 0;
-
-        /* Injected/replay coordinates are already X11 physical pixels; only
-         * real SDL_GetMouseState points need scaling. Mirrors the
-         * button/motion/wheel synthetic handling; scaling twice would double
-         * the reported x/y on a promoted Retina window.
-         */
-        if (!replayTargetReadPointer(&pointerX, &pointerY)) {
-            SDL_GetMouseState(&pointerX, &pointerY);
-            scaleSdlPointToPixels(sdlKeyWindow, pointerX, pointerY, &pointerX,
-                                  &pointerY);
-        }
-        translateSdlPointToRoot(display, sdlKeyWindow, pointerX, pointerY,
-                                &xEvent->xkey.x_root, &xEvent->xkey.y_root);
-        PointerHit keyHit =
-            resolvePointerHit(xEvent->xkey.root, sdlKeyWindow,
-                              xEvent->xkey.x_root, xEvent->xkey.y_root, False);
-        Bool useFocus = keyboardGrabWindow != None
-                            ? eventWindow != keyboardGrabWindow
-                            : passiveGrabWindow == None;
-        long keyMask = type == KeyPress ? KeyPressMask : KeyReleaseMask;
-        Bool blocked = False;
-        Window child =
-            useFocus
-                ? keySourceChild(eventWindow, keyHit.deepest, keyMask, &blocked)
-                : directChildFromDeepest(eventWindow, keyHit.deepest);
-        if (blocked) {
-            if (keyboardGrabWindow != None) {
-                eventWindow = keyboardGrabWindow;
-                child = directChildFromDeepest(eventWindow, keyHit.deepest);
-                blocked = False;
-            } else if (getKeyboardFocusKind() != FocusKindWindow ||
-                       !windowSelectsAny(eventWindow, keyMask)) {
-                return -1;
-            } else {
-                /* An explicit focus still receives the key directly. */
-                child = None;
-            }
-        }
-        xEvent->xkey.window = eventWindow;
-        xEvent->xkey.time = XC_EVENT_TIME_MS(sdlEvent->key.timestamp);
-        translateRootPointToWindow(display, SCREEN_WINDOW, eventWindow,
-                                   xEvent->xkey.x_root, xEvent->xkey.y_root,
-                                   &xEvent->xkey.x, &xEvent->xkey.y);
-        if (child == None && !blocked)
-            child = getDirectChildContainingPoint(eventWindow, xEvent->xkey.x,
-                                                  xEvent->xkey.y);
-        xEvent->xkey.subwindow = child;
-        // xEvent->xkey.keycode = (unsigned int) sdlEvent->key.keysym.scancode;
-        xEvent->xkey.same_screen = True;
+        if (!fillAndRouteKey(display, xEvent, type, XC_EVENT_KEYSYM(sdlEvent),
+                             XC_EVENT_KEYMOD(sdlEvent), sdlEvent->key.windowID,
+                             XC_EVENT_TIME_MS(sdlEvent->key.timestamp),
+                             &eventWindow))
+            return -1;
         break;
     case SDL_MOUSEBUTTONDOWN:
         LOG("SDL_MOUSEBUTTONDOWN\n");
@@ -5091,6 +5192,13 @@ static int convertSdlEvent(Display *display,
         if (sdlEvent->type >= SDL_USEREVENT &&
             sdlEvent->type <= SDL_LASTEVENT) {
             LOG("convertEvent USEREVENT code=%d\n", sdlEvent->user.code);
+            if (isInjectedKeyEvent(sdlEvent)) {
+                if (!convertInjectedKeyEvent(display, sdlEvent, xEvent,
+                                             &eventWindow, sendEvent, serial,
+                                             &type))
+                    return -1;
+                break;
+            }
             if (snapshotOwnsEventType(sdlEvent->type) &&
                 sdlEvent->user.code == SNAPSHOT_EVENT_CODE) {
                 /* Smoke snapshot pump: this branch runs on the main (X-client)
@@ -5427,6 +5535,8 @@ static Bool isPresentWakeEvent(const SDL_Event *event)
 
 static Bool isInteractiveSdlEvent(const SDL_Event *event)
 {
+    if (isInjectedKeyEvent(event))
+        return True;
     switch (event->type) {
     case SDL_MOUSEMOTION:
     case SDL_MOUSEBUTTONDOWN:

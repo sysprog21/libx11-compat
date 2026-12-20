@@ -77,7 +77,7 @@ shell-quoted arguments (`shlex.split` semantics).
 | `target-motion` | `<x> <y>` | Motion relative to the cached replay-target window. Use this when the test cares about a click landing on a specific widget regardless of where the host placed the window. |
 | `button` | `<n> press|release|click` | `click` is `press` + 10 ms delay + `release`. |
 | `wheel` | `up|down <count>` | Translates to `<count>` repeats of button 4 (`up`) or 5 (`down`) press/release pairs, 50 ms apart. |
-| `key` | `<scancode>` | Source-level form (`scripts/run-ui-replay.py`). Fans out to internal-level `key <scancode> press` + `delay 10` + `key <scancode> release`. |
+| `key` | `<scancode>` | Source-level form (`scripts/run-ui-replay.py`). Fans out to internal-level `key <scancode> press` + `delay 10` + `key <scancode> release`. On `internal` the key bypasses the input method: a client with a focused input context gets the `KeyPress` itself, not a commit. |
 | `resize` | `<W> <H>` | On `internal`: `SDL_SetWindowSize` on the cached target. On `xdotool`: `xdotool windowsize --sync`. |
 
 ### Capture
@@ -244,7 +244,9 @@ extracts:
 - `menu_open_ms`: `ButtonPress` -> first following `MapNotify`
 - `scroll_settle_ms`: `ButtonPress` -> first following `Present`
 - `dialog_open_ms`: `ConfigureNotify` -> first following `Present`
-- `keyboard_settle_ms`: `KeyPress` -> first following `Present`
+- `keyboard_settle_ms`: `KeyPress` -> first following `Present`. Replayed keys
+  bypass the input method, so for a client that types through XIM this leaves
+  out the commit path.
 
 Each span emits `count`, `median_ms`, `p95_ms`, `min_ms`, `max_ms`, plus
 the raw samples. Pass
