@@ -10,6 +10,7 @@ typedef struct _GraphicContext {
     unsigned long background;
     int fillStyle;
     Pixmap stipple;
+    struct PixmapStruct *stipplePixmap;
     Font font;
     int function;
     unsigned long planeMask;

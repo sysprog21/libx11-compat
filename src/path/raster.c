@@ -15,6 +15,29 @@
 #include "edges.h"
 #include "rasterize.h"
 
+/* A pixel rect that covers every point, with a margin for rounding. */
+static SDL_Rect pointBounds(const PathPoint *points, size_t count)
+{
+    double x1 = INFINITY, y1 = INFINITY, x2 = -INFINITY, y2 = -INFINITY;
+    for (size_t i = 0; i < count; i++) {
+        if (pathPointIsBreak(points[i]))
+            continue;
+        x1 = fmin(x1, points[i].x);
+        y1 = fmin(y1, points[i].y);
+        x2 = fmax(x2, points[i].x);
+        y2 = fmax(y2, points[i].y);
+    }
+    if (x1 > x2)
+        return (SDL_Rect) {0};
+    /* Far outside any drawable, and safe to convert and subtract. */
+    const double limit = 1 << 28;
+    int left = (int) floor(fmin(fmax(x1, -limit), limit)) - 1;
+    int top = (int) floor(fmin(fmax(y1, -limit), limit)) - 1;
+    int right = (int) ceil(fmax(fmin(x2, limit), -limit)) + 2;
+    int bottom = (int) ceil(fmax(fmin(y2, limit), -limit)) + 2;
+    return (SDL_Rect) {left, top, right - left, bottom - top};
+}
+
 static Bool buildPixmanRegionFromSpans(const PathSpanList *spans,
                                        pixman_region16_t *region)
 {
@@ -590,14 +613,15 @@ static Bool rasterFillPathInternal(SDL_Renderer *renderer,
         goto cleanup;
     }
 
-    applySdlDrawState(renderer, gc, color);
+    applySdlDrawState(renderer, d, gc, color);
     int clipCount = getGcClipIterationCount(gc, d);
+    SDL_Rect bounds = pointBounds(points, pointCount);
     if (spanRegionInitialized) {
         int rectCount = 0;
         pixman_box16_t *rects =
             pixman_region_rectangles(&spanRegion, &rectCount);
         for (int clip = 0; clip < clipCount; clip++) {
-            if (!setGcClipForIteration(renderer, gc, clip, d))
+            if (!setGcClipForIteration(renderer, gc, clip, d, &bounds))
                 continue;
             for (int i = 0; i < rectCount; i++) {
                 SDL_Rect rect = {
@@ -611,7 +635,7 @@ static Bool rasterFillPathInternal(SDL_Renderer *renderer,
         }
     } else {
         for (int clip = 0; clip < clipCount; clip++) {
-            if (!setGcClipForIteration(renderer, gc, clip, d))
+            if (!setGcClipForIteration(renderer, gc, clip, d, &bounds))
                 continue;
             for (size_t i = 0; i < spans.count; i++) {
                 PathSpan span = spans.spans[i];
@@ -784,10 +808,11 @@ static Bool rasterStrokeSolidPath(SDL_Renderer *renderer,
         goto cleanup;
     }
 
-    applySdlDrawState(renderer, gc, color);
+    applySdlDrawState(renderer, d, gc, color);
     int clipCount = getGcClipIterationCount(gc, d);
+    SDL_Rect bounds = pointBounds(points, pointCount);
     for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, d))
+        if (!setGcClipForIteration(renderer, gc, clip, d, &bounds))
             continue;
         for (size_t i = 0; i + 1 < pointCount; i++) {
             if (pathPointIsBreak(points[i]) || pathPointIsBreak(points[i + 1]))

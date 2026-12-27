@@ -101,22 +101,41 @@ void runWindowOpOnMain(void (*fn)(Window), Window window)
     runOnMainThread(windowOpOnMain, &a);
 }
 
+const WindowStruct *windowBackgroundSource(Window window, SDL_Point *tileOrigin)
+{
+    int64_t originX = 0, originY = 0;
+    const WindowStruct *source = GET_WINDOW_STRUCT(window);
+    while (source->background == (Pixmap) ParentRelative) {
+        Window parent = GET_PARENT(window);
+        if (parent == None || !IS_TYPE(parent, WINDOW))
+            break;
+        originX -= source->x;
+        originY -= source->y;
+        window = parent;
+        source = GET_WINDOW_STRUCT(parent);
+    }
+    if (tileOrigin)
+        *tileOrigin = (SDL_Point) {clampToInt(originX), clampToInt(originY)};
+    return source;
+}
+
+void setWindowBackgroundPixmap(WindowStruct *windowStruct, Pixmap background)
+{
+    PixmapStruct *tile =
+        background != None && background != (Pixmap) ParentRelative
+            ? GET_PIXMAP_STRUCT(background)
+            : NULL;
+    retainPixmap(tile);
+    releasePixmap(windowStruct->backgroundTile);
+    windowStruct->background = background;
+    windowStruct->backgroundTile = tile;
+}
+
+/* For window surfaces, which have no alpha planes of their own. */
 unsigned long resolvedWindowBackgroundColor(Window window)
 {
-    unsigned long color = 0;
-    Window current = window;
-    while (current != None && IS_TYPE(current, WINDOW)) {
-        WindowStruct *windowStruct = GET_WINDOW_STRUCT(current);
-        color = windowStruct->backgroundColor;
-        if (windowStruct->background != (Pixmap) ParentRelative)
-            break;
-
-        current = GET_PARENT(current);
-    }
-
-    if ((color & (0xFFul << ALPHA_SHIFT)) == 0)
-        color |= 0xFFul << ALPHA_SHIFT;
-    return color;
+    return colorWithOpaqueDefault(
+        windowBackgroundSource(window, NULL)->backgroundColor);
 }
 
 void initWindowStruct(WindowStruct *windowStruct,
@@ -189,7 +208,8 @@ void initWindowStruct(WindowStruct *windowStruct,
     windowStruct->presentReadbackCap = 0;
     windowStruct->presentUsesSoftware = False;
     windowStruct->backgroundColor = backgroundColor;
-    windowStruct->background = backgroundPixmap;
+    windowStruct->backgroundTile = NULL;
+    setWindowBackgroundPixmap(windowStruct, backgroundPixmap);
     windowStruct->colormapWindowsCount = -1;
     windowStruct->colormapWindows = NULL;
     initArray(&windowStruct->properties, 0);
@@ -228,6 +248,8 @@ void initWindowStruct(WindowStruct *windowStruct,
      */
     pixman_region32_init(&windowStruct->visibleRegion);
     windowStruct->visibleRegionValid = False;
+    pixman_region32_init(&windowStruct->unobscuredRegion);
+    windowStruct->unobscuredRegionValid = False;
 #ifdef DEBUG_WINDOWS
     windowStruct->debugId = ((unsigned long) rand() << 16) | rand();
 #endif /* DEBUG_WINDOWS */
@@ -267,6 +289,7 @@ Bool initScreenWindow(Display *display)
         initWindowStruct(window, 0, 0, GET_DISPLAY(display)->screens[0].width,
                          GET_DISPLAY(display)->screens[0].height, NULL, None,
                          False, 0, None);
+        window->depth = GET_DISPLAY(display)->screens[0].root_depth;
         SET_XID_VALUE(SCREEN_WINDOW, window);
         SDL_Surface *sdlSurface = SDL_CreateRGBSurface(
             0, GET_DISPLAY(display)->screens[0].width,
@@ -323,6 +346,7 @@ static void destroyScreenWindowImpl(Display *display)
         free(windowStruct->glxCompositeFlip);
         free(windowStruct->glxReadbackBuf);
         pixman_region32_fini(&windowStruct->visibleRegion);
+        pixman_region32_fini(&windowStruct->unobscuredRegion);
         pixman_region32_fini(&windowStruct->dirty);
         free(windowStruct);
         FREE_XID(SCREEN_WINDOW);
@@ -980,6 +1004,8 @@ void postResizeConfigureForMappedChildren(Display *display,
 
         postEvent(display, child, GravityNotify);
     }
+    /* The children moved after the resize invalidated the clip regions. */
+    invalidateVisibleRegionForTopLevel(window);
 }
 
 Window getContainingWindow(Window window, int x, int y)
@@ -1355,7 +1381,9 @@ void destroyWindow(Display *display, Window window, Bool freeParentData)
      * two.
      */
     pixman_region32_fini(&windowStruct->visibleRegion);
+    pixman_region32_fini(&windowStruct->unobscuredRegion);
     pixman_region32_fini(&windowStruct->dirty);
+    releasePixmap(windowStruct->backgroundTile);
     free(windowStruct);
     SET_XID_VALUE(window, NULL);
     SET_XID_TYPE(window, CLOSED_WINDOW);
@@ -1746,6 +1774,32 @@ void regionInitRectSafe(pixman_region32_t *region,
     pixman_region32_init_rect(region, x, y, w, h);
 }
 
+/* Take a window's shape, at (rx, ry) in the frame of a winW x winH window, out
+ * of region. Unmapped and InputOnly windows hide nothing.
+ *
+ * Occluders that cannot intersect the frame are culled before they reach
+ * pixman. initSiblingOccluderRegion would clip them to an empty rect anyway,
+ * but the explicit cull keeps the iterations cheap. Shaped windows use the
+ * bounding-mask extents because the active shape can extend outside the default
+ * window frame.
+ */
+static void subtractOccluder(pixman_region32_t *region,
+                             WindowStruct *occluder,
+                             int64_t rx,
+                             int64_t ry,
+                             unsigned int winW,
+                             unsigned int winH)
+{
+    if (occluder->mapState == UnMapped || occluder->inputOnly ||
+        occluder->w == 0 || occluder->h == 0 ||
+        !siblingOccluderIntersectsWindow(occluder, rx, ry, winW, winH))
+        return;
+    pixman_region32_t covered;
+    initSiblingOccluderRegion(occluder, rx, ry, winW, winH, &covered);
+    pixman_region32_subtract(region, region, &covered);
+    pixman_region32_fini(&covered);
+}
+
 /* Build the sibling-occlusion region for "window" in window-local coords.
  * Starts from the full (0,0,w,h) frame and subtracts each higher sibling
  * encountered while walking up the ancestor chain, translated into the window's
@@ -1791,33 +1845,10 @@ void computeVisibleRegion(Window window, pixman_region32_t *out)
                 continue;
 
             WindowStruct *siblingStruct = GET_WINDOW_STRUCT(sibling);
-            if (siblingStruct->mapState == UnMapped)
-                continue;
-            if (siblingStruct->inputOnly)
-                continue;
-            if (siblingStruct->w == 0 || siblingStruct->h == 0)
-                continue;
-
-            int64_t rx64 = (int64_t) siblingStruct->x - winOX;
-            int64_t ry64 = (int64_t) siblingStruct->y - winOY;
-
-            /* Cull occluders that cannot intersect the (0,0,w,h) frame before
-             * they reach pixman. The helper would clip to an empty rect anyway,
-             * but the explicit cull keeps the math and the iterations under it
-             * cheap. Shaped windows use the bounding-mask extents because the
-             * active shape can extend outside the default window frame.
-             */
-            if (!siblingOccluderIntersectsWindow(siblingStruct, rx64, ry64,
-                                                 windowStruct->w,
-                                                 windowStruct->h))
-                continue;
-
-            pixman_region32_t occluder;
-            initSiblingOccluderRegion(siblingStruct, rx64, ry64,
-                                      windowStruct->w, windowStruct->h,
-                                      &occluder);
-            pixman_region32_subtract(out, out, &occluder);
-            pixman_region32_fini(&occluder);
+            subtractOccluder(out, siblingStruct,
+                             (int64_t) siblingStruct->x - winOX,
+                             (int64_t) siblingStruct->y - winOY,
+                             windowStruct->w, windowStruct->h);
         }
 
         winOX += (int64_t) parentStruct->x;
@@ -1839,18 +1870,54 @@ const pixman_region32_t *ensureVisibleRegion(Window window)
     return &windowStruct->visibleRegion;
 }
 
+void computeUnobscuredRegion(Window window,
+                             Window exceptChild,
+                             const SDL_Rect *within,
+                             pixman_region32_t *out)
+{
+    pixman_region32_init(out);
+    const pixman_region32_t *visible = ensureVisibleRegion(window);
+    if (!visible)
+        return;
+    if (within)
+        pixman_region32_intersect_rect(
+            out, (pixman_region32_t *) visible, within->x, within->y,
+            (unsigned int) within->w, (unsigned int) within->h);
+    else
+        pixman_region32_copy(out, (pixman_region32_t *) visible);
+    WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
+    Window *children = GET_CHILDREN(window);
+    for (size_t i = 0; i < windowStruct->children.length; i++) {
+        if (children[i] == None || children[i] == exceptChild ||
+            !IS_TYPE(children[i], WINDOW))
+            continue;
+        WindowStruct *child = GET_WINDOW_STRUCT(children[i]);
+        subtractOccluder(out, child, child->x, child->y, windowStruct->w,
+                         windowStruct->h);
+    }
+}
+
+const pixman_region32_t *ensureUnobscuredRegion(Window window)
+{
+    if (window == None || !IS_TYPE(window, WINDOW))
+        return NULL;
+    WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
+    if (!windowStruct->unobscuredRegionValid) {
+        pixman_region32_fini(&windowStruct->unobscuredRegion);
+        computeUnobscuredRegion(window, None, NULL,
+                                &windowStruct->unobscuredRegion);
+        windowStruct->unobscuredRegionValid = True;
+    }
+    return &windowStruct->unobscuredRegion;
+}
+
 static void invalidateVisibleRegionSubtree(Window window)
 {
     if (window == None || !IS_TYPE(window, WINDOW))
         return;
     WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
     windowStruct->visibleRegionValid = False;
-
-    /* The per-primitive drawing-side cache may hold a pointer to the just-
-     * invalidated region; flush it so the next draw recomputes from fresh data
-     * instead of reading freed pixman rect storage.
-     */
-    invalidatePrimitiveClipCache();
+    windowStruct->unobscuredRegionValid = False;
     Window *children = (Window *) windowStruct->children.array;
     for (size_t i = 0; i < windowStruct->children.length; i++)
         invalidateVisibleRegionSubtree(children[i]);
@@ -2291,10 +2358,8 @@ void resizeWindowTexture(Window window)
         SDL_DestroyTexture(newTexture);
         return;
     }
-    unsigned long bg = resolvedWindowBackgroundColor(window);
-    SDL_SetRenderDrawColor(windowRenderer, GET_RED_FROM_COLOR(bg),
-                           GET_GREEN_FROM_COLOR(bg), GET_BLUE_FROM_COLOR(bg),
-                           GET_ALPHA_FROM_COLOR(bg));
+    applySdlDrawState(windowRenderer, window, NULL,
+                      windowBackgroundSource(window, NULL)->backgroundColor);
     SDL_RenderClear(windowRenderer);
 
     /* Carry the overlapping region of the previous backing into the new one
@@ -2326,6 +2391,8 @@ void resizeWindowTexture(Window window)
         int copyH = oldH < (int) windowStruct->h ? oldH : (int) windowStruct->h;
         if (copyW > 0 && copyH > 0) {
             SDL_Rect overlap = {0, 0, copyW, copyH};
+            /* SDL3 blends by default; a depth-32 window can hold zero alpha. */
+            SDL_SetTextureBlendMode(oldTexture, SDL_BLENDMODE_NONE);
             SDL_RenderCopy(windowRenderer, oldTexture, &overlap, &overlap);
         }
     }
@@ -2359,6 +2426,8 @@ Bool mergeWindowDrawables(Window parent, Window child)
     SDL_Rect destRect;
     GET_WINDOW_POS(child, destRect.x, destRect.y);
     GET_WINDOW_DIMS(child, destRect.w, destRect.h);
+    /* SDL3 blends by default; a depth-32 window can hold zero alpha. */
+    SDL_SetTextureBlendMode(childWindowStruct->sdlTexture, SDL_BLENDMODE_NONE);
     if (SDL_RenderCopy(parentRenderer, childWindowStruct->sdlTexture, NULL,
                        &destRect) != 0) {
         return False;

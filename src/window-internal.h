@@ -159,6 +159,28 @@ void regionInitRectSafe(pixman_region32_t *region,
  */
 void computeVisibleRegion(Window window, pixman_region32_t *out);
 const pixman_region32_t *ensureVisibleRegion(Window window);
+
+/* The visible region minus the window's mapped InputOutput children, which is
+ * the X ClipByChildren area. The compute variant writes a caller-owned region
+ * limited to within, and leaves exceptChild in the area.
+ */
+void computeUnobscuredRegion(Window window,
+                             Window exceptChild,
+                             const SDL_Rect *within,
+                             pixman_region32_t *out);
+const pixman_region32_t *ensureUnobscuredRegion(Window window);
+
+/* Set a window's background pixmap (None and ParentRelative included) and keep
+ * it alive until it is replaced or the window goes away.
+ */
+void setWindowBackgroundPixmap(WindowStruct *windowStruct, Pixmap background);
+
+/* The window whose background applies to this one: itself, or for
+ * ParentRelative the nearest ancestor with its own. tileOrigin, when given,
+ * receives that ancestor's origin in the window's coordinates.
+ */
+const WindowStruct *windowBackgroundSource(Window window,
+                                           SDL_Point *tileOrigin);
 void invalidateVisibleRegionForTopLevel(Window window);
 
 /* Tear down a window's renderer. Every per-renderer texture cache (put-image

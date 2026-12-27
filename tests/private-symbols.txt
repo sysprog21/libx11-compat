@@ -27,6 +27,7 @@ compatFontVisitIndex
 compatFontFaceHasChar
 compatFontClassifyFallback
 compatFontOpenFallbackFace
+drawableDepth
 freeArray
 freeXidResource
 getGcClipIterationCount

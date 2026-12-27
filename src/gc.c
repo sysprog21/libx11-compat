@@ -21,6 +21,7 @@ int XFreeGC(Display *display, GC gc)
     }
     compatFontReleaseForGC(gContext->font);
     releasePixmap(gContext->tilePixmap);
+    releasePixmap(gContext->stipplePixmap);
     gContext->clipRectanglesSet = False;
     free(gContext);
     XExtData *extData = gc->ext_data;
@@ -96,6 +97,7 @@ GC libx11CompatCreateGCWithId(Display *display,
     gc->tile = None;
     gc->tilePixmap = NULL;
     gc->stipple = None;
+    gc->stipplePixmap = NULL;
     gc->tileStipOriginX = 0;
     gc->tileStipOriginY = 0;
     gc->font = None;
@@ -251,13 +253,28 @@ int XChangeGC(Display *display,
     return 1;
 }
 
-static void setGcTile(GraphicContext *gc, Pixmap id, PixmapStruct *pixmap)
+/* A GC keeps its tile and stipple alive after the client frees them. */
+static void setGcPattern(GraphicContext *gc,
+                         Pixmap *idSlot,
+                         PixmapStruct **slot,
+                         Pixmap id,
+                         PixmapStruct *pixmap)
 {
     retainPixmap(pixmap);
-    releasePixmap(gc->tilePixmap);
-    gc->tile = id;
-    gc->tilePixmap = pixmap;
+    releasePixmap(*slot);
+    *idSlot = id;
+    *slot = pixmap;
     GC_BUMP_GENERATION(gc);
+}
+
+static void setGcTile(GraphicContext *gc, Pixmap id, PixmapStruct *pixmap)
+{
+    setGcPattern(gc, &gc->tile, &gc->tilePixmap, id, pixmap);
+}
+
+static void setGcStipple(GraphicContext *gc, Pixmap id, PixmapStruct *pixmap)
+{
+    setGcPattern(gc, &gc->stipple, &gc->stipplePixmap, id, pixmap);
 }
 
 int XCopyGC(Display *display, GC src, unsigned long valuemask, GC dest)
@@ -269,11 +286,14 @@ int XCopyGC(Display *display, GC src, unsigned long valuemask, GC dest)
         return 0;
     GraphicContext *srcGraphicContext = GET_GC(src);
     gcValues.clip_mask = srcGraphicContext->clipMask;
-    if (!XChangeGC(display, dest, valuemask & ~GCTile, &gcValues))
+    if (!XChangeGC(display, dest, valuemask & ~(GCTile | GCStipple), &gcValues))
         return 0;
     if (HAS_VALUE(valuemask, GCTile))
         setGcTile(GET_GC(dest), srcGraphicContext->tile,
                   srcGraphicContext->tilePixmap);
+    if (HAS_VALUE(valuemask, GCStipple))
+        setGcStipple(GET_GC(dest), srcGraphicContext->stipple,
+                     srcGraphicContext->stipplePixmap);
     return setDashes(display, GET_GC(dest), srcGraphicContext->dashes,
                      srcGraphicContext->numDashes, False)
                ? 1
@@ -432,7 +452,8 @@ int XSetStipple(Display *display, GC gc, Pixmap stipple)
     if (stipple != None)
         TYPE_CHECK(stipple, PIXMAP, display, 0);
     SET_X_SERVER_REQUEST(display, X_ChangeGC);
-    GET_GC(gc)->stipple = stipple;
+    setGcStipple(GET_GC(gc), stipple,
+                 stipple != None ? GET_PIXMAP_STRUCT(stipple) : NULL);
     return 1;
 }
 

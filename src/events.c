@@ -681,9 +681,7 @@ Bool postWmDeleteIfHandled(Display *display, Window window, Time time)
     return False;
 }
 
-/* postExposeEvent and postExposeEventsForMappedChildren live in
- * src/events-expose.c.
- */
+/* postExposeEvent lives in src/events-expose.c. */
 
 static XC_EVENTFILTER_RET onSdlEvent(void *userdata, SDL_Event *event)
 {

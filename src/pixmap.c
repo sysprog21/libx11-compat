@@ -154,7 +154,7 @@ Pixmap libx11CompatCreatePixmapWithId(Display *display,
 
     SDL_Renderer *renderer;
     GET_RENDERER(pixmap, renderer);
-    applySdlDrawState(renderer, NULL, 0);
+    applySdlDrawState(renderer, pixmap, NULL, 0);
     SDL_RenderClear(renderer);
     return pixmap;
 }
@@ -202,8 +202,6 @@ int XFreePixmap(Display *display, Pixmap pixmap)
     PixmapStruct *pixmapStruct = GET_PIXMAP_STRUCT(pixmap);
     SET_XID_VALUE(pixmap, NULL);
     SET_XID_TYPE(pixmap, CLOSED_PIXMAP);
-    /* Stipple stamps are reached through live XIDs during renderer teardown. */
-    freePixmapStippleStamp(pixmapStruct);
     releasePixmap(pixmapStruct);
     return 1;
 }
@@ -247,16 +245,10 @@ Pixmap XCreatePixmapFromBitmapData(Display *display,
         handleError(0, display, None, 0, BadValue, 0);
         return None;
     }
-    XcPixelFormat format = xcAllocFormat(SDL_PIXELFORMAT_RGBA8888);
-    if (!format) {
-        handleOutOfMemory(0, display, 0, 0);
-        return None;
-    }
-    Uint32 foreground = mapColorToPixel(format, fg);
-    Uint32 background = mapColorToPixel(format, bg);
+    Uint32 foreground = argbToRgba(pixmapPixel(depth, fg));
+    Uint32 background = argbToRgba(pixmapPixel(depth, bg));
     Uint32 *pixels = malloc(sizeof(Uint32) * (size_t) width * (size_t) height);
     if (!pixels) {
-        xcFreeFormat(format);
         handleOutOfMemory(0, display, 0, 0);
         return None;
     }
@@ -270,7 +262,6 @@ Pixmap XCreatePixmapFromBitmapData(Display *display,
     Pixmap pixmap =
         createPixmapFromPixels(display, width, height, pixels, depth);
     free(pixels);
-    xcFreeFormat(format);
     return pixmap;
 }
 

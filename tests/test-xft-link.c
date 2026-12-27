@@ -11,9 +11,8 @@
  * regardless of host endianness. A correct Xft draw of an opaque black string
  * against a white pixmap should yield pixels whose R, G, B bytes are all low
  * and roughly equal; a channel-swap regression in blendPixel /
- * XftColorAllocValue routes the black through xColorToRgba8888 with the wrong
- * shifts and ends up storing blue (the smoking gun the multi-model review
- * flagged).
+ * XftColorAllocValue packs the black with the wrong shifts and ends up storing
+ * blue (the smoking gun the multi-model review flagged).
  */
 static int has_neutral_dark_pixel(XImage *image)
 {

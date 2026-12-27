@@ -2680,7 +2680,8 @@ static void drawUtf8String(XftDraw *draw,
      */
     int clipCount = getGcClipIterationCount(NULL, draw->drawable);
     for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, NULL, clip, draw->drawable))
+        if (!setGcClipForIteration(renderer, NULL, clip, draw->drawable,
+                                   &destRect))
             continue;
 
         /* No clip set means draw unclipped; a clip that was set but holds no

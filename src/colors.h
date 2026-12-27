@@ -34,17 +34,28 @@ static inline unsigned long colorWithOpaqueDefault(unsigned long color)
 {
     /* Branchless promote of a zero alpha byte to 0xFF: the mask is all-ones
      * when the alpha byte is zero and all-zero otherwise, so the OR is a no-op
-     * for pixels that already carry alpha. Staying branch-free lets the per
-     * pixel XPutImage swizzle loops that call through here vectorize.
+     * for pixels that already carry alpha.
      */
     unsigned long alpha = 0xFFul << ALPHA_SHIFT;
     return color | (alpha & -(unsigned long) ((color & alpha) == 0));
 }
 
-/* Map a logical ARGB pixel onto an SDL surface or texture format, promoting an
- * unset alpha the way colorWithOpaqueDefault describes. Every writer of X pixel
- * values into SDL storage goes through here so the promotion cannot be
- * forgotten at one site and applied at another.
+/* Render targets keep RGBA8888 words; X pixels are ARGB. Plain rotations, so
+ * per-pixel loops over them vectorize.
+ */
+static inline Uint32 argbToRgba(Uint32 argb)
+{
+    return argb << 8 | argb >> 24;
+}
+
+static inline Uint32 rgbaToArgb(Uint32 rgba)
+{
+    return rgba >> 8 | rgba << 24;
+}
+
+/* Map a logical ARGB pixel onto an SDL window surface format, promoting an
+ * unset alpha the way colorWithOpaqueDefault describes. Drawables store pixels
+ * by depth instead: see drawablePixel.
  */
 static inline Uint32 mapColorToPixel(XcPixelFormat format, unsigned long color)
 {

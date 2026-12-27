@@ -57,6 +57,7 @@ void postSyntheticWindowResize(Display *display,
     GET_WINDOW_STRUCT(eventWindow)->w = (unsigned int) width;
     GET_WINDOW_STRUCT(eventWindow)->h = (unsigned int) height;
     resizeWindowTexture(eventWindow);
+    invalidateVisibleRegionForTopLevel(eventWindow);
     clearWindowTreeWithoutExpose(display, eventWindow);
     postEvent(display, eventWindow, ConfigureNotify);
     postResizeConfigureForMappedChildren(display, eventWindow, oldWidth,
@@ -114,47 +115,6 @@ void postExposeEvent(Display *display,
                 postExposeEvent(display, children[i], childDamagedAreaList,
                                 numChildAreas);
             }
-        }
-    }
-    free(childDamagedAreaList);
-}
-
-void postExposeEventsForMappedChildren(Display *display,
-                                       Window window,
-                                       const SDL_Rect *damagedAreaList,
-                                       size_t numAreas)
-{
-    if (numAreas == 0 || !damagedAreaList || !IS_TYPE(window, WINDOW))
-        return;
-
-    SDL_Rect *childDamagedAreaList = malloc(sizeof(SDL_Rect) * numAreas);
-    if (!childDamagedAreaList)
-        return;
-
-    Window *children = GET_CHILDREN(window);
-    for (size_t i = 0; i < GET_WINDOW_STRUCT(window)->children.length; i++) {
-        if (IS_INPUT_ONLY(children[i]) ||
-            GET_WINDOW_STRUCT(children[i])->mapState != Mapped) {
-            continue;
-        }
-
-        WindowStruct *childWindowStruct = GET_WINDOW_STRUCT(children[i]);
-        SDL_Rect childWindowRect = {
-            childWindowStruct->x,
-            childWindowStruct->y,
-            childWindowStruct->w,
-            childWindowStruct->h,
-        };
-        size_t numChildAreas = 0;
-        for (size_t j = 0; j < numAreas; j++) {
-            if (getRectIntersection(&damagedAreaList[j], &childWindowRect,
-                                    &childDamagedAreaList[numChildAreas])) {
-                numChildAreas++;
-            }
-        }
-        if (numChildAreas > 0) {
-            postExposeEvent(display, children[i], childDamagedAreaList,
-                            numChildAreas);
         }
     }
     free(childDamagedAreaList);
