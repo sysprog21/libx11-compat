@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import os
 import shutil
 import subprocess
@@ -40,7 +41,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path, PurePosixPath
 
@@ -499,6 +499,69 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
+# Tried in order after the pinned URL. Neither mirror carries every release, but
+# each release is on at least one of them. Every candidate is checked against the
+# pinned sha256, so a mirror can fail to serve a tarball but not alter it.
+XORG_BASE = "https://xorg.freedesktop.org/archive/individual/"
+XORG_MIRRORS = (
+    "https://sources.voidlinux.org/{release}/{name}",
+    "https://mirrors.ircam.fr/pub/x.org/individual/{path}",
+)
+# Far above any pinned release. A longer reply is cut here and fails its digest.
+MAX_TARBALL = 64 << 20
+
+
+def candidate_urls(url: str) -> list[str]:
+    if not url.startswith(XORG_BASE):
+        return [url]
+    path = url[len(XORG_BASE) :]
+    name = path.rsplit("/", 1)[-1]
+    suffix = ".tar.xz"
+    release = name[: -len(suffix)] if name.endswith(suffix) else name
+    return [url] + [
+        mirror.format(release=release, name=name, path=path) for mirror in XORG_MIRRORS
+    ]
+
+
+def fetch(url: str, expected_sha: str, dest: Path) -> str | None:
+    """Download ``url`` to ``dest``; return why it failed, or None."""
+    try:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            data = response.read(MAX_TARBALL)
+    except (OSError, http.client.HTTPException) as exc:
+        return str(exc) or type(exc).__name__
+    # Outside the try: a full disk is not the mirror's fault.
+    dest.write_bytes(data)
+    actual = sha256_of(dest)
+    if actual != expected_sha:
+        return f"sha256 mismatch: expected {expected_sha}, got {actual}"
+    return None
+
+
+def fetch_any(url: str, expected_sha: str, dest: Path, name: str) -> None:
+    # xorg.freedesktop.org intermittently times out from CI runners, so go
+    # through the mirrors before waiting, then try them all again.
+    rounds = 3
+    for attempt in range(1, rounds + 1):
+        failures = []
+        for candidate in candidate_urls(url):
+            reason = fetch(candidate, expected_sha, dest)
+            if reason is None:
+                return
+            failures.append(f"  {candidate}: {reason}")
+            print(f"  FAILED{failures[-1]}", file=sys.stderr)
+        if attempt < rounds:
+            delay = 2**attempt
+            print(f"  RETRY   {name} in {delay}s", file=sys.stderr)
+            time.sleep(delay)
+    raise SystemExit(
+        f"failed to download {name} after {rounds} rounds:\n"
+        + "\n".join(failures)
+        + f"\n  to build offline, place {name} in a directory and\n"
+        f"  set LIBX11_COMPAT_TARBALL_DIR to that directory"
+    )
+
+
 def download(url: str, expected_sha: str) -> Path:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     dest = CACHE_DIR / url.rsplit("/", 1)[-1]
@@ -537,42 +600,7 @@ def download(url: str, expected_sha: str) -> Path:
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
     try:
-        # xorg.freedesktop.org intermittently times out from CI runners, and a
-        # single-attempt fetch turns that transient blip into a hard build
-        # failure. Retry a few times with exponential backoff before giving up;
-        # a sha256 mismatch is never retried since that is not transient.
-        attempts = 4
-        last_exc: Exception | None = None
-        for attempt in range(1, attempts + 1):
-            try:
-                with urllib.request.urlopen(url, timeout=120) as response:
-                    with tmp_path.open("wb") as handle:
-                        shutil.copyfileobj(response, handle)
-                last_exc = None
-                break
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-                last_exc = exc
-                if attempt < attempts:
-                    delay = 2**attempt
-                    print(
-                        f"  RETRY   {url} ({attempt}/{attempts - 1}) after "
-                        f"{type(exc).__name__}; sleeping {delay}s",
-                        file=sys.stderr,
-                    )
-                    time.sleep(delay)
-        if last_exc is not None:
-            raise SystemExit(
-                f"failed to download {url} after {attempts} attempts: {last_exc}\n"
-                f"  to build offline, place {dest.name} in a directory and\n"
-                f"  set LIBX11_COMPAT_TARBALL_DIR to that directory"
-            ) from last_exc
-        actual = sha256_of(tmp_path)
-        if actual != expected_sha:
-            raise SystemExit(
-                f"sha256 mismatch for {url}\n"
-                f"  expected {expected_sha}\n"
-                f"  got      {actual}"
-            )
+        fetch_any(url, expected_sha, tmp_path, dest.name)
         os.replace(tmp_path, dest)
     finally:
         if tmp_path.exists():

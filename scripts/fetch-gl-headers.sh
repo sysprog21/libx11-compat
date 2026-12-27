@@ -5,8 +5,9 @@
 # glxext.h are pristine Khronos, generated from the OpenGL XML registry
 # (KhronosGroup/OpenGL-Registry); gl.h is Mesa's (not in the Khronos registry).
 # They are cached raw under third_party/ (git-ignored, survives make clean, so
-# only the first demo build needs the network) rather than vendored. The commit
-# hash content-addresses each file, so the pin is the integrity guarantee.
+# only the first demo build needs the network) rather than vendored. Mesa's
+# GitLab turns CI away at times (429, 503), so gl.h has mirrors; its digest is
+# what makes any of them safe, and has to change along with mesa-pin.txt.
 #
 # glx.h is deliberately NOT fetched: that one is our own hand-trimmed API contract
 # (include/GL/glx.h), coupled to src/glx.c and tests/api-symbols.txt.
@@ -30,14 +31,19 @@ case "$name" in
             echo "fetch-gl-headers.sh: scripts/opengl-registry-pin.txt missing" >&2
             exit 1
         }
-        url="https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/$reg_pin/api/GL/$name"
+        urls="https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/$reg_pin/api/GL/$name"
+        sha=
         ;;
     gl.h)
         [ -n "$mesa_pin" ] || {
             echo "fetch-gl-headers.sh: scripts/mesa-pin.txt missing" >&2
             exit 1
         }
-        url="https://gitlab.freedesktop.org/mesa/mesa/-/raw/$mesa_pin/include/GL/$name"
+        urls="https://gitlab.freedesktop.org/mesa/mesa/-/raw/$mesa_pin/include/GL/$name
+            https://raw.githubusercontent.com/chaotic-cx/mesa-mirror/$mesa_pin/include/GL/$name
+            https://raw.githubusercontent.com/FireBurn/mesa/$mesa_pin/include/GL/$name
+            https://cgit.freedesktop.org/mesa/mesa/plain/include/GL/$name?id=$mesa_pin"
+        sha=f09313b53505928802f07d1b7fa9d40e7abe7728db389ec8fab348778073e4f1
         ;;
     *)
         echo "fetch-gl-headers.sh: unknown header $name" >&2
@@ -51,8 +57,23 @@ mkdir -p "$dest/GL"
 # partial fetch never leaves a half-written header a later build treats as good.
 tmp=$(mktemp "$dest/GL/.gl.XXXXXX")
 trap 'rm -f "$tmp"' EXIT INT TERM
-if ! curl -fsS --retry 2 --max-time 60 "$url" -o "$tmp"; then
-    echo "fetch-gl-headers.sh: could not fetch $name from $url" >&2
+digest() {
+    { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d' ' -f1
+}
+found=
+set -f # a URL can hold a '?'
+for url in $urls; do
+    if ! curl -fsS --retry 2 --max-time 60 "$url" -o "$tmp"; then
+        echo "fetch-gl-headers.sh: could not fetch $url" >&2
+    elif [ -n "$sha" ] && [ "$(digest "$tmp")" != "$sha" ]; then
+        echo "fetch-gl-headers.sh: wrong content from $url" >&2
+    else
+        found=1
+        break
+    fi
+done
+if [ -z "$found" ]; then
+    echo "fetch-gl-headers.sh: no source served $name" >&2
     echo "  the first demo build needs the network; it is cached under third_party/ after" >&2
     exit 1
 fi

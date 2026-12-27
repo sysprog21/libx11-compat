@@ -14,7 +14,8 @@
 # trusted. Add an internal mirror by prepending to FONT_BDF_URLS.
 FONT_BDF_URLS ?= \
     https://gitlab.freedesktop.org/xorg/font/misc-misc/-/raw/c4e2af05583764fae3d0b2aa20d5c93b031cbcbf/6x13.bdf \
-    https://cgit.freedesktop.org/xorg/font/misc-misc/plain/6x13.bdf?id=c4e2af05583764fae3d0b2aa20d5c93b031cbcbf
+    https://cgit.freedesktop.org/xorg/font/misc-misc/plain/6x13.bdf?id=c4e2af05583764fae3d0b2aa20d5c93b031cbcbf \
+    https://raw.githubusercontent.com/freedesktop-unofficial-mirror/xorg__font__misc-misc/8fabb91a796ff95d4c45f286c646c81109b70581/6x13.bdf
 FONT_BDF_SHA256 := c68c55ca8effcdc2714fffa9c8e07df290411867b00b547eeae952f7473efc9b
 FONT_BDF ?=
 

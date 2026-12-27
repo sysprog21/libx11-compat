@@ -39,7 +39,8 @@ ifeq ($(WASM),1)
 WASM_DEP_DIR := $(OUT)/wasm-deps
 PIXMAN_WASM_SHA256 := 4191a5084bae000a61e3513b06027b6f8f559d17d61769ed9de27dfb0cec8699
 PIXMAN_WASM_URLS ?= \
-    https://gitlab.freedesktop.org/pixman/pixman/-/archive/pixman-$(PIXMAN_VERSION)/pixman-pixman-$(PIXMAN_VERSION).tar.gz
+    https://gitlab.freedesktop.org/pixman/pixman/-/archive/pixman-$(PIXMAN_VERSION)/pixman-pixman-$(PIXMAN_VERSION).tar.gz \
+    https://gitlab.com/freedesktop-sdk/mirrors/freedesktop/pixman/pixman/-/archive/pixman-$(PIXMAN_VERSION)/pixman-pixman-$(PIXMAN_VERSION).tar.gz
 # Offline or air-gapped build: pass PIXMAN_WASM_TARBALL=/path/to/pixman.tar.gz
 # to skip the network fetch. It is digest-checked like any mirror.
 PIXMAN_WASM_TARBALL ?=
