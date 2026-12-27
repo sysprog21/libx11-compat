@@ -3447,19 +3447,16 @@ static void normalizeGlyphAlpha(SDL_Surface *surface)
  */
 #define TEXT_INK_THRESHOLD 96
 
-/* Paint a glyph surface as a bitmap, the way a server draws core text: each ink
- * pixel goes once through the paint context's fill style, function and plane
- * mask. The surface is averaged down (or repeated up) to dest.
- */
-static Bool drawTextMask(SDL_Renderer *renderer,
-                         GC gc,
-                         Drawable drawable,
-                         SDL_Surface *glyphs,
-                         const SDL_Rect *dest,
-                         GraphicContext *paint)
+Bool drawTextMask(SDL_Renderer *renderer,
+                  GC gc,
+                  Drawable drawable,
+                  SDL_Surface *glyphs,
+                  const SDL_Rect *dest,
+                  GraphicContext *paint)
 {
     if (dest->w <= 0 || dest->h <= 0 || XC_SURFACE_BYTESPERPIXEL(glyphs) != 4)
         return True;
+    normalizeGlyphAlpha(glyphs);
     int columns = dest->w, rows = dest->h;
     size_t capacity = 256, count = 0;
     SDL_Rect *runs = malloc(capacity * sizeof(*runs));
@@ -3517,7 +3514,7 @@ static Bool drawTextMask(SDL_Renderer *renderer,
 static Bool textCanBlend(const GraphicContext *paint, Drawable drawable)
 {
     return paint->fillStyle == FillSolid && gcIsPlainCopy(paint, drawable) &&
-           drawableDepth(drawable) >= 24 &&
+           drawableCanBlend(drawable) &&
            drawablePixel(drawable, paint->foreground) >> 24 == 0xff;
 }
 
@@ -3620,14 +3617,13 @@ static Bool renderText(Display *display,
                    renderFixedBitmapTextAndInvalidate(drawable, renderer, gc, x,
                                                       y, string, length, paint,
                                                       drawnBounds);
-        normalizeGlyphAlpha(glyphs);
         SDL_Rect dest =
             textDestRect(fontResource, x, y, fixedCharCount, glyphs->w,
                          glyphs->h, TTF_FontAscent(GET_FONT(gContext->font)));
         ShapeGuard maskGuard;
         shapeGuardBegin(&maskGuard, drawable, renderer, &dest);
         Bool drawn = drawTextMask(renderer, gc, drawable, glyphs, &dest, paint);
-        shapeGuardEnd(&maskGuard);
+        drawn = shapeGuardEnd(&maskGuard) && drawn;
         SDL_FreeSurface(glyphs);
         invalidateTextStampsForDrawableRect(drawable, &dest);
         if (drawn && drawnBounds)

@@ -27,6 +27,7 @@ compatFontVisitIndex
 compatFontFaceHasChar
 compatFontClassifyFallback
 compatFontOpenFallbackFace
+drawTextMask
 drawableDepth
 freeArray
 freeXidResource

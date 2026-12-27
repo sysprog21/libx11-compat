@@ -148,6 +148,12 @@ Uint32 pixmapPixel(unsigned int depth, unsigned long pixel);
 
 int drawableDepth(Drawable d);
 
+/* Whether a drawable's pixels have room for the result of alpha blending. */
+static inline Bool drawableCanBlend(Drawable d)
+{
+    return drawableDepth(d) >= 24;
+}
+
 /* The planes a depth has, as a pixel mask. */
 static inline Uint32 depthPlanes(int depth)
 {
