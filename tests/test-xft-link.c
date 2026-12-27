@@ -459,6 +459,105 @@ static int exercise_bitmap_edges(Display *display, int screen)
     return ok;
 }
 
+/* Cover the blended and bitmap text paths and the solid fill on a drawable wide
+ * enough to place the whole translated clip past SHRT_MAX.
+ */
+static int exercise_wide_clip(Display *display, int screen)
+{
+    enum { W = 40040, H = 24, X = 40000 };
+    XftFont *font = XftFontOpenName(display, screen, "Sans-12");
+    if (!font)
+        return 0;
+    XftColor color = {.pixel = 0xffffff,
+                      .color = {0xffff, 0xffff, 0xffff, 0xffff}};
+    XRectangle clip = {0, 0, 30, H};
+    const int depths[] = {24, 1};
+    int ok = 1;
+    for (size_t i = 0; ok && i < sizeof(depths) / sizeof(depths[0]); i++) {
+        Pixmap pixmap = XCreatePixmap(display, RootWindow(display, screen), W,
+                                      H, depths[i]);
+        if (!pixmap) {
+            ok = 0;
+            break;
+        }
+        GC gc = XCreateGC(display, pixmap, 0, NULL);
+        XSetForeground(display, gc, 0);
+        XFillRectangle(display, pixmap, gc, 0, 0, W, H);
+        XFreeGC(display, gc);
+        XftDraw *draw =
+            XftDrawCreate(display, pixmap, DefaultVisual(display, screen),
+                          DefaultColormap(display, screen));
+        ok = XftDrawSetClipRectangles(draw, X, 0, &clip, 1);
+        XftDrawStringUtf8(draw, &color, font, X, 18, (const FcChar8 *) "HI", 2);
+        XftDrawRect(draw, &color, X + 28, 0, 6, 2);
+        XImage *image =
+            XGetImage(display, pixmap, X - 1, 0, 36, H, AllPlanes, ZPixmap);
+        int glyph = 0;
+        if (image) {
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < 36; x++) {
+                    int ink = XGetPixel(image, x, y) != 0;
+                    if (x == 0 || x > clip.width)
+                        ok &= !ink;
+                    else if (y < 2 && x >= 29)
+                        ok &= ink;
+                    else
+                        glyph += ink;
+                }
+            }
+            XDestroyImage(image);
+        }
+        ok &= glyph > 0;
+        XftDrawDestroy(draw);
+        XFreePixmap(display, pixmap);
+    }
+    XftFontClose(display, font);
+    if (!ok)
+        fprintf(stderr, "Xft drew wrong pixels under a wide translated clip\n");
+    return ok;
+}
+
+static int badDrawables;
+
+static int countBadDrawable(Display *display, XErrorEvent *event)
+{
+    (void) display;
+    badDrawables += event->error_code == BadDrawable;
+    return 0;
+}
+
+/* Text and rectangles on a freed drawable are an error, not a silent no-op. */
+static int exercise_stale_drawable(Display *display, int screen)
+{
+    XftFont *font = XftFontOpenName(display, screen, "Sans-12");
+    if (!font)
+        return 0;
+    XftColor color = {.pixel = 1, .color = {.alpha = 0xffff}};
+    Pixmap pixmap =
+        XCreatePixmap(display, RootWindow(display, screen), 32, 32, 24);
+    XftDraw *draw =
+        XftDrawCreate(display, pixmap, DefaultVisual(display, screen),
+                      DefaultColormap(display, screen));
+    XFreePixmap(display, pixmap);
+    XErrorHandler old = XSetErrorHandler(countBadDrawable);
+    badDrawables = 0;
+    XftDrawRect(draw, &color, 0, 0, 8, 8);
+    XSync(display, False);
+    int rect = badDrawables;
+    XftDrawStringUtf8(draw, &color, font, 0, 16, (const FcChar8 *) "x", 1);
+    XSync(display, False);
+    int text = badDrawables - rect;
+    XSetErrorHandler(old);
+    XftDrawDestroy(draw);
+    XftFontClose(display, font);
+    if (rect != 1 || text != 1) {
+        fprintf(stderr, "stale Xft drawable: %d rect and %d text errors\n",
+                rect, text);
+        return 0;
+    }
+    return 1;
+}
+
 int main(void)
 {
     Display *display = XOpenDisplay(NULL);
@@ -476,7 +575,9 @@ int main(void)
         return 1;
     }
     if (!exercise_low_depths(display, screen) ||
-        !exercise_bitmap_edges(display, screen)) {
+        !exercise_bitmap_edges(display, screen) ||
+        !exercise_wide_clip(display, screen) ||
+        !exercise_stale_drawable(display, screen)) {
         XCloseDisplay(display);
         return 1;
     }

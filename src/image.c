@@ -142,7 +142,8 @@ static int renderRgba8888Locked(Drawable drawable,
     };
     ShapeGuard sg;
     shapeGuardBegin(&sg, drawable, renderer, &dst);
-    if (!copyTextureClipped(renderer, gc, drawable, texture, NULL, &dst)) {
+    SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
+    if (!copyTextureClipped(renderer, gc, drawable, texture, 0, 0, &dst)) {
         shapeGuardEnd(&sg);
         return -1;
     }

@@ -3,6 +3,7 @@
 
 #include "X11/Xlibint.h"
 #include "resource-types.h"
+#include "sdl-compat.h"
 
 typedef struct _GraphicContext {
     int lineWidth;
@@ -26,14 +27,14 @@ typedef struct _GraphicContext {
     int graphicsExposures;
     int clipOriginX;
     int clipOriginY;
-    Pixmap clipMask;
+    Pixmap clipMask; /* for XGetGCValues; clipRects holds its set bits */
 
-    /* Stored clip rectangles from XSetClipRectangles / XSetRegion.
-     * clipRectanglesSet distinguishes an empty clip region from no rectangle
-     * clip region.
+    /* The clip from XSetClipMask, XSetClipRectangles or XSetRegion, before its
+     * origin is applied. clipRectanglesSet tells an empty clip, which hides
+     * everything, from none.
      */
     Bool clipRectanglesSet;
-    XRectangle *clipRects;
+    SDL_Rect *clipRects;
     int clipRectCount;
     int dashOffset;
     char *dashes;  // If numDashes is uneven, this has to be treated as
@@ -48,6 +49,15 @@ typedef struct _GraphicContext {
 } GraphicContext;
 
 #define GC_BUMP_GENERATION(gc) ((gc)->generation++)
+
+/* Replace a GC's clip and take over rects. Not clipped means draw anywhere;
+ * clipped with no rectangles means draw nothing.
+ */
+void setGcClip(GraphicContext *gc,
+               Pixmap mask,
+               Bool clipped,
+               SDL_Rect *rects,
+               int count);
 
 #define GET_GC_FROM_XID(id) ((GraphicContext *) GET_XID_VALUE(id))
 

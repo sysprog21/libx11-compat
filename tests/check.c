@@ -1144,12 +1144,15 @@ static int test_gc(Display *display)
     CHECK(pixmap != None, "XCreatePixmap for GC state failed");
     CHECK(XSetTile(display, gc, pixmap), "XSetTile failed");
     CHECK(XSetStipple(display, gc, pixmap), "XSetStipple failed");
-    CHECK(XSetClipMask(display, gc, pixmap), "XSetClipMask failed");
+    Pixmap clipBitmap = XCreatePixmap(display, root, 2, 2, 1);
+    CHECK(XSetClipMask(display, gc, clipBitmap), "XSetClipMask failed");
     CHECK(XGetGCValues(display, gc, GCTile | GCStipple | GCClipMask, &values),
           "XGetGCValues for pixmap state failed");
     CHECK(values.tile == pixmap, "tile did not round-trip");
     CHECK(values.stipple == pixmap, "stipple did not round-trip");
-    CHECK(values.clip_mask == pixmap, "clip mask did not round-trip");
+    CHECK(values.clip_mask == clipBitmap, "clip mask did not round-trip");
+
+    XFreePixmap(display, clipBitmap);
 
     CHECK(XSetArcMode(display, gc, ArcChord), "XSetArcMode failed");
     CHECK(XSetFillStyle(display, gc, FillTiled), "XSetFillStyle failed");
@@ -3793,7 +3796,10 @@ static int stroke_case(Display *display,
         XDestroyImage(r);
     }
 
-    if (draw == draw_thin_closed_polyline ||
+    /* X repeats some pixels of these: crossings, and the first pixel of a
+     * closed thin line that is not solid.
+     */
+    if (draw == draw_thin_closed_polyline || draw == draw_thin_rectangle ||
         draw == draw_thin_crossing_segments ||
         draw == draw_wide_round_segments || draw == draw_thin_arcs ||
         draw == draw_wide_arcs)
@@ -13456,6 +13462,247 @@ static int test_wake_filter_reinstall(Display *display)
     return 1;
 }
 
+/* A bitmap clip mask counts as it was when set, moves with the clip origin, and
+ * goes along with XCopyGC. The pixels of long strokes overlap far beyond what a
+ * cover holds apart, and the cap style does not shorten a thin arc.
+ */
+static int test_long_strokes(Display *display)
+{
+    enum { W = 800, H = 600, POINTS = 12000 };
+    Pixmap pixmap =
+        XCreatePixmap(display, DefaultRootWindow(display), W, H, 24);
+    GC gc = XCreateGC(display, pixmap, 0, NULL);
+    XPoint *points = malloc(POINTS * sizeof(*points));
+    CHECK(points, "polyline allocation failed");
+    for (int i = 0; i < POINTS; i++)
+        points[i] = (XPoint) {(short) (i % W), (short) (i % 2 ? H - 1 : 0)};
+    for (int width = 0; width < 4; width += 3) {
+        XSetForeground(display, gc, 0);
+        XFillRectangle(display, pixmap, gc, 0, 0, W, H);
+        XSetForeground(display, gc, 0xffffff);
+        XSetLineAttributes(display, gc, (unsigned) width, LineSolid, CapButt,
+                           JoinMiter);
+        CHECK(XDrawLines(display, pixmap, gc, points, POINTS, CoordModeOrigin),
+              "a long polyline failed");
+        XImage *image =
+            XGetImage(display, pixmap, 400, 300, 1, 1, AllPlanes, ZPixmap);
+        CHECK((XGetPixel(image, 0, 0) & 0xffffff) == 0xffffff,
+              "a long polyline left a gap");
+        XDestroyImage(image);
+    }
+    free(points);
+    int counts[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        XSetForeground(display, gc, 0);
+        XFillRectangle(display, pixmap, gc, 0, 0, W, H);
+        XSetForeground(display, gc, 0xffffff);
+        XSetLineAttributes(display, gc, 0, LineSolid, i ? CapNotLast : CapButt,
+                           JoinMiter);
+        XDrawArc(display, pixmap, gc, 5, 5, 50, 40, 30 * 64, 200 * 64);
+        XImage *image =
+            XGetImage(display, pixmap, 0, 0, 60, 50, AllPlanes, ZPixmap);
+        for (int y = 0; y < 50; y++)
+            for (int x = 0; x < 60; x++)
+                counts[i] += (XGetPixel(image, x, y) & 0xffffff) != 0;
+        XDestroyImage(image);
+    }
+    CHECK(counts[0] > 50 && counts[0] == counts[1],
+          "the cap style changed a thin arc");
+    XFreeGC(display, gc);
+    XFreePixmap(display, pixmap);
+    return 1;
+}
+
+/* A clip may only hide pixels of a line, an arc or a string, never move them,
+ * and where its rectangles overlap a raster operation still applies once.
+ */
+static int test_clip_keeps_pixels(Display *display)
+{
+    enum { W = 60, H = 40, SHAPES = 6 };
+    Window root = DefaultRootWindow(display);
+    Pixmap pixmap = XCreatePixmap(display, root, W, H, 24);
+    Pixmap mask = XCreatePixmap(display, root, W, H, 1);
+    GC bits = XCreateGC(display, mask, 0, NULL);
+    XSetForeground(display, bits, 0);
+    XFillRectangle(display, mask, bits, 0, 0, W, H);
+    XSetForeground(display, bits, 1);
+    for (int y = 0; y < H; y++)
+        for (int x = y % 3; x < W; x += 3)
+            XDrawPoint(display, mask, bits, x, y);
+    XFreeGC(display, bits);
+    GC gc = XCreateGC(display, pixmap, 0, NULL);
+    Font font = XLoadFont(display, "9x15");
+    XSetFont(display, gc, font);
+    XSegment segments[] = {{0, 3, 59, 20}, {50, 0, 41, 39}, {59, 30, 2, 37}};
+    XPoint points[] = {{1, 1}, {55, 9}, {4, 33}, {58, 38}};
+    XRectangle overlapping[] = {{0, 0, 30, 30}, {10, 10, 40, 25}};
+    for (int shape = 0; shape < SHAPES; shape++) {
+        XImage *images[2];
+        for (int clipped = 0; clipped < 2; clipped++) {
+            XSetFunction(display, gc, GXcopy);
+            XSetClipMask(display, gc, None);
+            XSetForeground(display, gc, 0);
+            XFillRectangle(display, pixmap, gc, 0, 0, W, H);
+            XSetForeground(display, gc, 0xf0c0a0);
+            if (shape == 5) {
+                XSetFunction(display, gc, GXxor);
+                if (clipped)
+                    XSetClipRectangles(display, gc, 0, 0, overlapping, 2,
+                                       Unsorted);
+            } else if (clipped) {
+                XSetClipMask(display, gc, mask);
+            }
+            XSetLineAttributes(display, gc, 0,
+                               shape == 2 ? LineOnOffDash : LineSolid, CapButt,
+                               JoinMiter);
+            if (shape == 0)
+                XDrawSegments(display, pixmap, gc, segments, 3);
+            else if (shape < 3)
+                XDrawLines(display, pixmap, gc, points, 4, CoordModeOrigin);
+            else if (shape == 3)
+                XDrawArc(display, pixmap, gc, 3, 2, 50, 33, 0, 300 * 64);
+            else if (shape == 4)
+                XDrawString(display, pixmap, gc, 2, 25, "Wxgj", 4);
+            else
+                XFillRectangle(display, pixmap, gc, 0, 0, W, H);
+            images[clipped] =
+                XGetImage(display, pixmap, 0, 0, W, H, AllPlanes, ZPixmap);
+            CHECK(images[clipped], "clip readback failed");
+        }
+        int drawn = 0;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                Bool inside = shape == 5
+                                  ? (x < 30 && y < 30) ||
+                                        (x >= 10 && x < 50 && y >= 10 && y < 35)
+                                  : x % 3 == y % 3;
+                unsigned long want =
+                    inside ? XGetPixel(images[0], x, y) & 0xffffff : 0;
+                drawn += want != 0;
+                CHECK((XGetPixel(images[1], x, y) & 0xffffff) == want,
+                      "a clip changed the pixels it lets through");
+            }
+        CHECK(drawn > 20, "clipped drawing left nothing to compare");
+        XDestroyImage(images[0]);
+        XDestroyImage(images[1]);
+    }
+    XUnloadFont(display, font);
+    XFreeGC(display, gc);
+    XFreePixmap(display, mask);
+    XFreePixmap(display, pixmap);
+    return 1;
+}
+
+static int test_clip_mask(Display *display)
+{
+    Window root = DefaultRootWindow(display);
+    Window window = XCreateSimpleWindow(display, root, 0, 0, 20, 20, 0, 0, 0);
+    XSetWindowBackground(display, window, 0x505050);
+    XMapWindow(display, window);
+    Pixmap mask = XCreatePixmap(display, root, 8, 8, 1);
+    GC bits = XCreateGC(display, mask, 0, NULL);
+    XSetForeground(display, bits, 0);
+    XFillRectangle(display, mask, bits, 0, 0, 8, 8);
+    XSetForeground(display, bits, 1);
+    XFillRectangle(display, mask, bits, 2, 2, 4, 3);
+    GC gc = XCreateGC(display, window, 0, NULL);
+    CHECK(XSetClipMask(display, gc, mask), "clip mask: not accepted");
+    GraphicContext *context = GET_GC(gc);
+    CHECK(context->clipRectCount == 1 && context->clipRects[0].h == 3,
+          "clip mask: equal rows were not merged");
+    unsigned long next = NextRequest(display);
+    XSetClipMask(display, gc, mask);
+    CHECK(NextRequest(display) == next + 1,
+          "clip mask: reading the bitmap counted as a request");
+    XFillRectangle(display, mask, bits, 0, 0, 8, 8);
+    XFreePixmap(display, mask);
+    XSetClipOrigin(display, gc, 5, 0);
+    GC copy = XCreateGC(display, window, 0, NULL);
+    CHECK(XCopyGC(display, gc, GCClipMask | GCClipXOrigin, copy),
+          "clip mask: XCopyGC failed");
+    GC used[] = {gc, copy};
+    for (int i = 0; i < 2; i++) {
+        XClearWindow(display, window);
+        XSetForeground(display, used[i], 0x202020);
+        XFillRectangle(display, window, used[i], 0, 0, 20, 20);
+        CHECK((pixel_at(display, window, 7, 2) & 0xffffff) == 0x202020 &&
+                  (pixel_at(display, window, 10, 4) & 0xffffff) == 0x202020,
+              "clip mask: nothing drawn inside the mask");
+        CHECK((pixel_at(display, window, 6, 2) & 0xffffff) == 0x505050 &&
+                  (pixel_at(display, window, 7, 5) & 0xffffff) == 0x505050,
+              "clip mask: drew outside the mask");
+    }
+    char dash = 7;
+    XSetDashes(display, gc, 0, &dash, 1);
+    XCopyGC(display, gc, GCClipMask, copy);
+    CHECK(GET_GC(copy)->dashes[0] == 4, "clip mask: XCopyGC took the dashes");
+
+    /* A copy that fails leaves the old clip along with its old origin. */
+    GC failing = XCreateGC(display, window, 0, NULL);
+    GET_GC(failing)->font = (Font) ~0UL;
+    XRectangle other = {0, 0, 1, 1};
+    XSetClipRectangles(display, failing, 9, 9, &other, 1, Unsorted);
+    XErrorHandler oldHandler = XSetErrorHandler(ignored_error);
+    int copied =
+        XCopyGC(display, failing,
+                GCFont | GCClipMask | GCClipXOrigin | GCClipYOrigin, copy);
+    XSetErrorHandler(oldHandler);
+    GET_GC(failing)->font = None;
+    XFreeGC(display, failing);
+    CHECK(!copied && GET_GC(copy)->clipRects[0].w == 4 &&
+              GET_GC(copy)->clipOriginX == 5,
+          "clip mask: a failed XCopyGC changed the clip");
+
+    /* A copy from outside its source paints and reports only inside the clip.
+     */
+    Pixmap source = XCreatePixmap(display, root, 4, 4, 24);
+    XFillRectangle(display, window, copy, 0, 0, 20, 20);
+    XSync(display, True);
+    XCopyArea(display, source, window, copy, 50, 50, 20, 20, 0, 0);
+    XEvent event;
+    CHECK(XCheckTypedEvent(display, GraphicsExpose, &event) &&
+              event.xgraphicsexpose.x == 7 && event.xgraphicsexpose.y == 2 &&
+              event.xgraphicsexpose.width == 4 &&
+              event.xgraphicsexpose.height == 3,
+          "clip mask: the wrong missing area was reported");
+    XFreePixmap(display, source);
+    XFreeGC(display, bits);
+    XFreeGC(display, copy);
+    XFreeGC(display, gc);
+    XDestroyWindow(display, window);
+    return 1;
+}
+
+/* The software renderer can hold mask runs beyond signed 16-bit positions. */
+static int test_wide_clip_mask(Display *display)
+{
+    if (strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0)
+        return 1;
+
+    enum { START = 32767, WIDTH = 33000 };
+    Window root = DefaultRootWindow(display);
+    Pixmap mask = XCreatePixmap(display, root, WIDTH, 1, 1);
+    Pixmap target = XCreatePixmap(display, root, 6, 1, 1);
+    CHECK(mask && target, "wide clip mask: could not allocate pixmaps");
+    GC gc = XCreateGC(display, mask, 0, NULL);
+    CHECK(gc, "wide clip mask: could not allocate GC");
+    clear_drawable(display, mask, gc, 0, WIDTH, 1);
+    clear_drawable(display, target, gc, 0, 6, 1);
+    XSetForeground(display, gc, 1);
+    XFillRectangle(display, mask, gc, START, 0, 4, 1);
+    CHECK(XSetClipMask(display, gc, mask),
+          "wide clip mask: could not set mask");
+    XSetClipOrigin(display, gc, 1 - START, 0);
+    XFillRectangle(display, target, gc, 0, 0, 6, 1);
+    for (int x = 0; x < 6; x++)
+        CHECK(pixel_at(display, target, x, 0) == (x >= 1 && x <= 4),
+              "wide clip mask: incorrect pixel under translated mask");
+    XFreeGC(display, gc);
+    XFreePixmap(display, target);
+    XFreePixmap(display, mask);
+    return 1;
+}
+
 /* A copy moves only what its source shows; the rest of the destination gets the
  * window background and is reported.
  */
@@ -17113,6 +17360,116 @@ static int test_shape_mask_intersection(Display *display)
     return 1;
 }
 
+/* What later draws and reads must not lose: text under image text, bits in the
+ * RGBA layout, the root's own pixels and a parent's beside a child.
+ */
+static int test_kept_pixels(Display *display)
+{
+    enum { SIDE = 40 };
+    Window root = DefaultRootWindow(display);
+    XSetWindowAttributes attributes = {.override_redirect = True};
+    Window window = XCreateWindow(
+        display, root, 0, 0, SIDE, SIDE, 0, CopyFromParent, InputOutput,
+        CopyFromParent, CWOverrideRedirect | CWBackPixel, &attributes);
+    Window child =
+        XCreateSimpleWindow(display, window, 0, 0, 10, 10, 0, 0, 0xff00);
+    CHECK(window != None && child != None, "kept pixels: no windows");
+    XMapWindow(display, window);
+    GC gc = XCreateGC(display, window, 0, NULL);
+    CHECK(gc != NULL, "kept pixels: no GC");
+    XFontStruct *font = XLoadQueryFont(display, "fixed");
+    CHECK(font != NULL, "kept pixels: no font");
+    XSetFont(display, gc, font->fid);
+    XSetForeground(display, gc, 0xffffff);
+
+    for (int rop = 0; rop < 2; rop++) {
+        XSetFunction(display, gc, GXcopy);
+        XDrawString(display, window, gc, 5, 30, "A", 1);
+        XSetFunction(display, gc, rop ? GXxor : GXcopy);
+        XDrawImageString(display, window, gc, 5, 30, "A", 1);
+        XImage *text =
+            XGetImage(display, window, 0, 0, SIDE, SIDE, AllPlanes, ZPixmap);
+        CHECK(text != NULL, "kept pixels: no text readback");
+        int inked = 0;
+        for (int y = 0; y < SIDE; y++)
+            for (int x = 0; x < SIDE; x++)
+                inked += (XGetPixel(text, x, y) & 0xffffff) != 0;
+        XDestroyImage(text);
+        CHECK(inked > 0, "kept pixels: image text erased itself");
+    }
+
+    /* A shape reaches no further than its window. */
+    XRectangle wide = {0, 0, 20, 10};
+    XShapeCombineRectangles(display, child, ShapeBounding, 0, 0, &wide, 1,
+                            ShapeSet, Unsorted);
+    XMapWindow(display, child);
+    XSetFunction(display, gc, GXcopy);
+    XFillRectangle(display, window, gc, 0, 0, SIDE, SIDE);
+    XClearArea(display, window, 0, 0, SIDE, 10, False);
+    XImage *beside =
+        XGetImage(display, window, 15, 5, 1, 1, AllPlanes, ZPixmap);
+    CHECK(beside != NULL, "kept pixels: no window readback");
+    unsigned long pixel = XGetPixel(beside, 0, 0) & 0xffffff;
+    XDestroyImage(beside);
+    CHECK(pixel == 0, "kept pixels: a shape hid its parent beside the child");
+
+    /* Pixels in the RGBA layout take a raster op like any other. */
+    Pixmap pixmap = XCreatePixmap(display, window, 1, 1, 24);
+    XSetForeground(display, gc, 0);
+    XFillRectangle(display, pixmap, gc, 0, 0, 1, 1);
+    uint32_t word = 0x112233ff;
+    XImage *rgba = XCreateImage(display, NULL, 24, ZPixmap, 0, (char *) &word,
+                                1, 1, 32, 4);
+    CHECK(rgba != NULL, "kept pixels: no image");
+    rgba->red_mask = 0xff000000;
+    rgba->green_mask = 0x00ff0000;
+    rgba->blue_mask = 0x0000ff00;
+    XSetFunction(display, gc, GXor);
+    XPutImage(display, pixmap, gc, rgba, 0, 0, 0, 0, 1, 1);
+    rgba->data = NULL;
+    XDestroyImage(rgba);
+    XImage *stored = XGetImage(display, pixmap, 0, 0, 1, 1, AllPlanes, ZPixmap);
+    CHECK(stored != NULL, "kept pixels: no pixmap readback");
+    pixel = XGetPixel(stored, 0, 0) & 0xffffff;
+    XDestroyImage(stored);
+    CHECK(pixel == 0x112233, "kept pixels: a raster op misread RGBA rows");
+
+    /* A clip out of range hides everything instead of wrapping around. */
+    XRectangle clip = {1, 0, 1, 1};
+    XSetClipRectangles(display, gc, INT_MAX, 0, &clip, 1, Unsorted);
+    XSetFunction(display, gc, GXset);
+    XFillRectangle(display, pixmap, gc, 0, 0, 1, 1);
+    stored = XGetImage(display, pixmap, 0, 0, 1, 1, AllPlanes, ZPixmap);
+    CHECK(stored != NULL, "kept pixels: no clipped readback");
+    pixel = XGetPixel(stored, 0, 0) & 0xffffff;
+    XDestroyImage(stored);
+    CHECK(pixel == 0x112233, "kept pixels: a far clip let a fill through");
+
+    /* Clearing the root exposes it, though it has no region of its own. */
+    XEvent event;
+    XSync(display, True);
+    XSelectInput(display, root, ExposureMask);
+    XClearArea(display, root, 0, 0, 1, 1, True);
+    Bool exposed = XCheckTypedWindowEvent(display, root, Expose, &event);
+    XSelectInput(display, root, NoEventMask);
+    CHECK(exposed, "kept pixels: clearing the root sent no Expose");
+
+    /* An empty plane mask does not excuse a bad drawable. */
+    last_error_count = 0;
+    int (*oldHandler)(Display *, XErrorEvent *) =
+        XSetErrorHandler(record_error);
+    XImage *none = XGetImage(display, None, 0, 0, 1, 1, 0, XYPixmap);
+    XSetErrorHandler(oldHandler);
+    CHECK(!none && last_error_count == 1,
+          "kept pixels: reading no drawable raised no error");
+
+    XFreePixmap(display, pixmap);
+    XFreeFont(display, font);
+    XFreeGC(display, gc);
+    XDestroyWindow(display, window);
+    return 1;
+}
+
 /* The X server takes no depth it does not offer, and none for InputOnly. */
 static int test_window_depths(Display *display)
 {
@@ -18831,6 +19188,10 @@ int main(void)
     run_test("preedit_preserves_client_content",
              test_preedit_preserves_client_content);
     run_test("event_serials_advance", test_event_serials_advance);
+    run_test("clip_mask", test_clip_mask);
+    run_test("wide_clip_mask", test_wide_clip_mask);
+    run_test("clip_keeps_pixels", test_clip_keeps_pixels);
+    run_test("long_strokes", test_long_strokes);
     run_test("copy_source_region", test_copy_source_region);
     run_test("wake_pipe", test_wake_pipe);
     run_test("wake_filter_reinstall", test_wake_filter_reinstall);
@@ -18842,6 +19203,7 @@ int main(void)
     run_test("defaults", test_defaults);
     run_test("shape_mask", test_shape_mask);
     run_test("shape_mask_intersection", test_shape_mask_intersection);
+    run_test("kept_pixels", test_kept_pixels);
     run_test("window_depths", test_window_depths);
     run_test("shape_combine_ops", test_shape_combine_ops);
     run_test("sibling_occlusion_clip", test_sibling_occlusion_clip);

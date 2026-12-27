@@ -3105,9 +3105,9 @@ int XTextWidth(XFontStruct *font_struct, _Xconst char *string, int count)
  * round-tripping through TTF_RenderUTF8_Blended + SDL_CreateTextureFromSurface
  * per call costs milliseconds and shows up as visible jitter in
  * panner/file-manager demos. The cache memoizes the GPU texture per (font,
- * foreground, renderer, string), with LRU eviction so memory stays bounded.
- * Entries are invalidated when their renderer is destroyed (see destroyWindow
- * paths).
+ * foreground, renderer, string, character count), with LRU eviction so memory
+ * stays bounded. Entries are invalidated when their renderer is destroyed (see
+ * destroyWindow paths).
  */
 #define TEXT_CACHE_CAPACITY 128
 #define TEXT_CACHE_MAX_STRLEN 256
@@ -3117,6 +3117,7 @@ typedef struct {
     Uint32 foreground;
     SDL_Renderer *renderer;
     char *string;
+    size_t charCount; /* sets the width in a fixed cell */
     SDL_Texture *texture;
     int width;
     int height;
@@ -3214,14 +3215,15 @@ void freeTextCache(void)
 static TextCacheEntry *textCacheLookup(Font fontXid,
                                        Uint32 foreground,
                                        SDL_Renderer *renderer,
-                                       const char *string)
+                                       const char *string,
+                                       size_t charCount)
 {
     for (int i = 0; i < TEXT_CACHE_CAPACITY; i++) {
         TextCacheEntry *e = &textCache[i];
         if (!e->inUse)
             continue;
         if (e->fontXid != fontXid || e->foreground != foreground ||
-            e->renderer != renderer)
+            e->renderer != renderer || e->charCount != charCount)
             continue;
         if (e->string && !strcmp(e->string, string)) {
             e->lastUsed = ++textCacheClock;
@@ -3369,6 +3371,7 @@ static Bool textCacheInsert(Font fontXid,
                             Uint32 foreground,
                             SDL_Renderer *renderer,
                             const char *string,
+                            size_t charCount,
                             SDL_Texture *texture,
                             int width,
                             int height,
@@ -3387,6 +3390,7 @@ static Bool textCacheInsert(Font fontXid,
         e->inUse = False;
         return False;
     }
+    e->charCount = charCount;
     e->texture = texture;
     e->width = width;
     e->height = height;
@@ -3538,6 +3542,42 @@ static SDL_Rect textDestRect(const CompatFont *font,
                        font->coreAscent + font->coreDescent};
 }
 
+/* Fit glyphs to their cell. Here rather than as SDL draws them, because a
+ * scaled copy samples differently in each part a clip cuts it into. Replaces
+ * the surface; returns NULL when out of memory.
+ */
+static SDL_Surface *scaleGlyphs(SDL_Surface *glyphs,
+                                int width,
+                                int height,
+                                Bool nearest)
+{
+    if (glyphs->w == width && glyphs->h == height)
+        return glyphs;
+    SDL_Surface *scaled = SDL_CreateRGBSurfaceWithFormat(
+        0, width, height, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (scaled) {
+        SDL_SetSurfaceBlendMode(glyphs, SDL_BLENDMODE_NONE);
+        int failed;
+#if defined(LIBX11_COMPAT_SDL3)
+        failed = xc_BlitScaledMode(
+            glyphs, NULL, scaled, NULL,
+            nearest ? XC_SCALEMODE_NEAREST : XC_SCALEMODE_LINEAR);
+#elif SDL_VERSION_ATLEAST(2, 0, 16)
+        failed = nearest ? SDL_BlitScaled(glyphs, NULL, scaled, NULL)
+                         : SDL_SoftStretchLinear(glyphs, NULL, scaled, NULL);
+#else
+        (void) nearest;
+        failed = SDL_BlitScaled(glyphs, NULL, scaled, NULL);
+#endif
+        if (failed) {
+            SDL_FreeSurface(scaled);
+            scaled = NULL;
+        }
+    }
+    SDL_FreeSurface(glyphs);
+    return scaled;
+}
+
 /* paint supplies the colors, fill style, function and plane mask; the GC only
  * its font and clip.
  */
@@ -3642,16 +3682,16 @@ static Bool renderText(Display *display,
     int textureHeight = 0;
     int textureAscent = 0;
     Bool textureOwned = False; /* True means caller frees. */
-    /* Hold the cache lock across lookup, possible insert, and the
-     * SDL_RenderCopy loop. Releasing earlier would let a concurrent
-     * invalidate-eviction free the texture out from under the active blit.
+    /* Hold the cache lock across lookup, possible insert, and the copy.
+     * Releasing earlier would let a concurrent invalidate-eviction free the
+     * texture out from under the active blit.
      */
     textCacheLock();
     TextCacheEntry *hit =
         stringHasEmbeddedNul
             ? NULL
             : textCacheLookup(gContext->font, (Uint32) foreground, renderer,
-                              string);
+                              string, fixedCharCount);
     if (hit) {
         fontTexture = hit->texture;
         textureWidth = hit->width;
@@ -3671,8 +3711,14 @@ static Bool renderText(Display *display,
             return False;
         }
         normalizeGlyphAlpha(fontSurface);
-        textureWidth = fontSurface->w;
-        textureHeight = fontSurface->h;
+        textureAscent = TTF_FontAscent(GET_FONT(gContext->font));
+        SDL_Rect cell =
+            textDestRect(fontResource, x, y, fixedCharCount, fontSurface->w,
+                         fontSurface->h, textureAscent);
+        fontSurface = scaleGlyphs(fontSurface, cell.w, cell.h,
+                                  fontResource && fontResource->useFixedBitmap);
+        textureWidth = cell.w;
+        textureHeight = cell.h;
         fontTexture = SDL_CreateTextureFromSurface(renderer, fontSurface);
         SDL_FreeSurface(fontSurface);
         if (!fontTexture) {
@@ -3686,17 +3732,10 @@ static Bool renderText(Display *display,
             return False;
         }
         SDL_SetTextureBlendMode(fontTexture, SDL_BLENDMODE_BLEND);
-#if defined(LIBX11_COMPAT_SDL3) || SDL_VERSION_ATLEAST(2, 0, 12)
-        SDL_SetTextureScaleMode(fontTexture,
-                                fontResource && fontResource->useFixedBitmap
-                                    ? XC_SCALEMODE_NEAREST
-                                    : XC_SCALEMODE_LINEAR);
-#endif
-        textureAscent = TTF_FontAscent(GET_FONT(gContext->font));
         if (stringHasEmbeddedNul ||
             !textCacheInsert(gContext->font, (Uint32) foreground, renderer,
-                             string, fontTexture, textureWidth, textureHeight,
-                             textureAscent)) {
+                             string, fixedCharCount, fontTexture, textureWidth,
+                             textureHeight, textureAscent)) {
             textureOwned = True;
         }
     }
@@ -3715,9 +3754,9 @@ static Bool renderText(Display *display,
      * they are not safely idempotent. Any other draw over the cell, or a
      * structural change, drops the stamp (see drawing.c).
      */
-    Bool idempotent =
-        !stringHasEmbeddedNul && gContext->subWindowMode == ClipByChildren &&
-        gContext->clipMask == None && !gContext->clipRectanglesSet;
+    Bool idempotent = !stringHasEmbeddedNul &&
+                      gContext->subWindowMode == ClipByChildren &&
+                      !gContext->clipRectanglesSet;
     if (idempotent && textStampLookup(drawable, &destR, gContext->font,
                                       (Uint32) foreground, string)) {
         textCacheUnlock();
@@ -3727,17 +3766,8 @@ static Bool renderText(Display *display,
     }
     ShapeGuard sg;
     shapeGuardBegin(&sg, drawable, renderer, &destR);
-    int clipCount = getGcClipIterationCount(gc, drawable);
-    Bool ok = True;
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, drawable, &destR))
-            continue;
-        if (SDL_RenderCopy(renderer, fontTexture, NULL, &destR) != 0) {
-            ok = False;
-            break;
-        }
-    }
-    clearRendererClip(renderer);
+    Bool ok =
+        copyTextureClipped(renderer, gc, drawable, fontTexture, 0, 0, &destR);
     shapeGuardEnd(&sg);
     textCacheUnlock();
     if (textureOwned)

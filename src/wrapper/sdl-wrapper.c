@@ -936,6 +936,13 @@ SDL_WRAP(int,
          (texture, scaleMode))
 #endif
 #if SDL_VERSION_ATLEAST(2, 0, 16)
+SDL_WRAP(int,
+         SDL_SoftStretchLinear,
+         (SDL_Surface * src,
+          const SDL_Rect *srcrect,
+          SDL_Surface *dst,
+          const SDL_Rect *dstrect),
+         (src, srcrect, dst, dstrect))
 SDL_WRAP_VOID(SDL_SetWindowAlwaysOnTop,
               (SDL_Window * window, SDL_bool on_top),
               (window, on_top))

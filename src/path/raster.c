@@ -15,67 +15,30 @@
 #include "edges.h"
 #include "rasterize.h"
 
-/* A pixel rect that covers every point, with a margin for rounding. */
-static SDL_Rect pointBounds(const PathPoint *points, size_t count)
-{
-    double x1 = INFINITY, y1 = INFINITY, x2 = -INFINITY, y2 = -INFINITY;
-    for (size_t i = 0; i < count; i++) {
-        if (pathPointIsBreak(points[i]))
-            continue;
-        x1 = fmin(x1, points[i].x);
-        y1 = fmin(y1, points[i].y);
-        x2 = fmax(x2, points[i].x);
-        y2 = fmax(y2, points[i].y);
-    }
-    if (x1 > x2)
-        return (SDL_Rect) {0};
-    /* Far outside any drawable, and safe to convert and subtract. */
-    const double limit = 1 << 28;
-    int left = (int) floor(fmin(fmax(x1, -limit), limit)) - 1;
-    int top = (int) floor(fmin(fmax(y1, -limit), limit)) - 1;
-    int right = (int) ceil(fmax(fmin(x2, limit), -limit)) + 2;
-    int bottom = (int) ceil(fmax(fmin(y2, limit), -limit)) + 2;
-    return (SDL_Rect) {left, top, right - left, bottom - top};
-}
-
-static Bool buildPixmanRegionFromSpans(const PathSpanList *spans,
-                                       pixman_region16_t *region)
-{
-    pixman_region_init(region);
-    for (size_t i = 0; i < spans->count; i++) {
-        PathSpan span = spans->spans[i];
-        if (span.coverage == 0 || span.xEnd < span.xStart)
-            continue;
-        if (!pixman_region_union_rect(
-                region, region, span.xStart, span.y,
-                (unsigned int) (span.xEnd - span.xStart + 1), 1)) {
-            pixman_region_fini(region);
-            return False;
-        }
-    }
-    return True;
-}
-
-/* Pixels covered by one tiled stroke or fill request, kept as horizontal runs.
- * Overlaps (joins, caps, dash pieces, crossing segments, closing points) are
- * resolved here, before anything is painted, so a raster op such as GXxor is
- * applied to each pixel exactly once. Only runs inside the renderer bounds are
- * kept, which bounds memory for hostile geometry.
+/* Pixels covered by one drawing request, as horizontal runs. Overlaps within a
+ * stroke (joins, caps, dash pieces, closing points) are resolved here, before
+ * anything is painted, so a raster op such as GXxor applies to each pixel once;
+ * thin lines keep the crossings of their segments, which apply it for each.
+ * Only runs inside the renderer bounds are kept, which bounds memory for
+ * hostile geometry.
  */
 typedef struct {
     SDL_Rect *runs;
     size_t count, capacity;
+    size_t primitive; /* runs before this one are never merged into */
     SDL_Rect bounds;
     Bool failed;
+    Bool keepSegments; /* for thin lines: keep runs in order, tall ones whole */
     int firstRow, lastRow;
 } TiledCover;
 
 #define TILED_COVER_MAX ((size_t) 1 << 22)
+#define MERGE_RUNS ((size_t) 1 << 16)
 static void tiledCoverInit(TiledCover *cover, SDL_Renderer *renderer)
 {
     cover->runs = NULL;
-    cover->count = cover->capacity = 0;
-    cover->failed = False;
+    cover->count = cover->capacity = cover->primitive = 0;
+    cover->failed = cover->keepSegments = False;
     cover->firstRow = INT_MAX;
     cover->lastRow = INT_MIN;
     SDL_Rect vp = {0, 0, 0, 0};
@@ -88,6 +51,65 @@ static void tiledCoverFree(TiledCover *cover)
     free(cover->runs);
     cover->runs = NULL;
     cover->count = cover->capacity = 0;
+}
+
+static int compareRuns(const void *left, const void *right)
+{
+    const SDL_Rect *a = left, *b = right;
+    if (a->y != b->y)
+        return (a->y > b->y) - (a->y < b->y);
+    return (a->x > b->x) - (a->x < b->x);
+}
+
+/* Sort the runs by row and join those that overlap or touch. */
+static void tiledCoverMerge(TiledCover *cover)
+{
+    qsort(cover->runs, cover->count, sizeof(SDL_Rect), compareRuns);
+    size_t out = 0;
+    for (size_t i = 0; i < cover->count; i++) {
+        SDL_Rect cur = cover->runs[i];
+        if (out > 0) {
+            SDL_Rect *last = &cover->runs[out - 1];
+            if (last->y == cur.y && cur.x <= last->x + last->w) {
+                int right = cur.x + cur.w;
+                if (right > last->x + last->w)
+                    last->w = right - last->x;
+                continue;
+            }
+        }
+        cover->runs[out++] = cur;
+    }
+    cover->count = out;
+}
+
+static void tiledCoverPush(TiledCover *cover, SDL_Rect run)
+{
+    /* A long stroke covers the same pixels many times over, so join its runs
+     * before growing. Thin lines keep the runs of each segment apart. Grow all
+     * the same if little was joined, or every few runs would sort again.
+     */
+    Bool grow = cover->count == cover->capacity;
+    if (grow && cover->count >= MERGE_RUNS && !cover->keepSegments) {
+        tiledCoverMerge(cover);
+        grow = cover->count == cover->capacity ||
+               (cover->count > cover->capacity / 2 &&
+                cover->capacity < TILED_COVER_MAX);
+    }
+    if (grow) {
+        if (cover->capacity >= TILED_COVER_MAX) {
+            cover->failed = True;
+            return;
+        }
+        size_t newCap = cover->capacity ? cover->capacity * 2 : 256;
+        SDL_Rect *grown = realloc(cover->runs, newCap * sizeof(SDL_Rect));
+        if (!grown) {
+            cover->failed = True;
+            return;
+        }
+        cover->runs = grown;
+        cover->capacity = newCap;
+    }
+    cover->runs[cover->count++] = run;
 }
 
 static void tiledCoverAddRun(TiledCover *cover,
@@ -107,10 +129,11 @@ static void tiledCoverAddRun(TiledCover *cover,
         x2 = bx2;
     if (x1 > x2)
         return;
-    if (cover->count) {
+    if (cover->count > cover->primitive) {
         SDL_Rect *last = &cover->runs[cover->count - 1];
         int64_t lastEnd = (int64_t) last->x + last->w - 1;
-        if (last->y == y && x1 <= lastEnd + 1 && x2 + 1 >= last->x) {
+        if (last->h == 1 && last->y == y && x1 <= lastEnd + 1 &&
+            x2 + 1 >= last->x) {
             int64_t first = x1 < last->x ? x1 : last->x;
             int64_t end = x2 > lastEnd ? x2 : lastEnd;
             last->x = (int) first;
@@ -118,22 +141,27 @@ static void tiledCoverAddRun(TiledCover *cover,
             return;
         }
     }
-    if (cover->count == cover->capacity) {
-        if (cover->capacity >= TILED_COVER_MAX) {
-            cover->failed = True;
-            return;
-        }
-        size_t newCap = cover->capacity ? cover->capacity * 2 : 256;
-        SDL_Rect *grown = realloc(cover->runs, newCap * sizeof(SDL_Rect));
-        if (!grown) {
-            cover->failed = True;
-            return;
-        }
-        cover->runs = grown;
-        cover->capacity = newCap;
+    tiledCoverPush(cover,
+                   (SDL_Rect) {(int) x1, (int) y, (int) (x2 - x1 + 1), 1});
+}
+
+static void tiledCoverAddColumn(TiledCover *cover,
+                                int64_t x,
+                                int64_t y1,
+                                int64_t y2)
+{
+    if (!cover->keepSegments) {
+        for (int64_t y = y1; y <= y2 && !cover->failed; y++)
+            tiledCoverAddRun(cover, x, y, x);
+        return;
     }
-    cover->runs[cover->count++] =
-        (SDL_Rect) {(int) x1, (int) y, (int) (x2 - x1 + 1), 1};
+    int64_t bottom = (int64_t) cover->bounds.y + cover->bounds.h - 1;
+    y1 = MAX(y1, cover->bounds.y);
+    y2 = MIN(y2, bottom);
+    if (!cover->failed && y1 <= y2 && x >= cover->bounds.x &&
+        x < (int64_t) cover->bounds.x + cover->bounds.w)
+        tiledCoverPush(cover,
+                       (SDL_Rect) {(int) x, (int) y1, 1, (int) (y2 - y1 + 1)});
 }
 
 static void tiledCoverAddSpans(TiledCover *cover, const PathSpanList *spans)
@@ -146,8 +174,17 @@ static void tiledCoverAddSpans(TiledCover *cover, const PathSpanList *spans)
     }
 }
 
+/* A tile or an opaque stipple has both colors of a double dash already. */
+static Bool fillHasBothColors(const GraphicContext *gContext)
+{
+    return gContext->fillStyle == FillTiled ||
+           gContext->fillStyle == FillOpaqueStippled;
+}
+
 /* A closed form for Bresenham's major-axis steps lets us skip off-screen
- * prefixes without changing its pixels or the dash phase. */
+ * prefixes without changing its pixels or the dash phase. The pixels of odd
+ * dashes go to offCover, if any.
+ */
 typedef struct {
     const GraphicContext *gc;
     size_t index;
@@ -174,7 +211,8 @@ static void tiledCoverAddLine(TiledCover *cover,
                               int x2,
                               int y2,
                               Bool drawLast,
-                              TiledDash *dash)
+                              TiledDash *dash,
+                              TiledCover *offCover)
 {
     uint64_t dx = llabs((int64_t) x2 - x1), dy = llabs((int64_t) y2 - y1);
     Bool xMajor = dx >= dy;
@@ -196,30 +234,48 @@ static void tiledCoverAddLine(TiledCover *cover,
         last = lastPixel;
     if (first > last)
         return;
-    if (dash)
-        tiledDashAdvance(dash, (uint64_t) first);
-    for (int64_t k = first; k <= last; ++k) {
-        uint64_t product = (uint64_t) k * minor;
-        uint64_t displacement = major ? product / major : 0;
-        if (major && product % major >= (major + 1) / 2)
-            ++displacement;
-        int64_t px = (int64_t) x1 + sx * (int64_t) (xMajor ? k : displacement);
-        int64_t py = (int64_t) y1 + sy * (int64_t) (xMajor ? displacement : k);
-        if (!dash || dash->on || dash->gc->lineStyle == LineDoubleDash)
-            tiledCoverAddRun(cover, px, py, px);
-        if (cover->failed)
-            break;
-        if (dash)
-            tiledDashAdvance(dash, 1);
+    /* The displacement passes n + 1/2 at this k, where a new run starts. */
+    uint64_t half = (major + 1) / 2;
+    if (!dash) {
+        uint64_t moved =
+            major ? ((uint64_t) first * minor + major - half) / major : 0;
+        for (int64_t k = first; k <= last && !cover->failed; moved++) {
+            int64_t end = last;
+            if (minor) {
+                uint64_t next = (moved * major + half + minor - 1) / minor;
+                end = MIN(last, (int64_t) next - 1);
+            }
+            int64_t a = start + direction * k, b = start + direction * end;
+            if (xMajor)
+                tiledCoverAddRun(cover, MIN(a, b), y1 + sy * (int64_t) moved,
+                                 MAX(a, b));
+            else
+                tiledCoverAddColumn(cover, x1 + sx * (int64_t) moved, MIN(a, b),
+                                    MAX(a, b));
+            k = end + 1;
+        }
+        return;
     }
-}
-
-static int compareRuns(const void *left, const void *right)
-{
-    const SDL_Rect *a = left, *b = right;
-    if (a->y != b->y)
-        return (a->y > b->y) - (a->y < b->y);
-    return (a->x > b->x) - (a->x < b->x);
+    tiledDashAdvance(dash, (uint64_t) first);
+    uint64_t whole = major ? (uint64_t) first * minor / major : 0;
+    uint64_t part = major ? (uint64_t) first * minor % major : 0;
+    for (int64_t k = first; k <= last; ++k) {
+        int64_t moved = (int64_t) whole + (major && part >= half);
+        part += minor;
+        if (major && part >= major) {
+            part -= major;
+            ++whole;
+        }
+        int64_t px = x1 + sx * (xMajor ? k : moved);
+        int64_t py = y1 + sy * (xMajor ? moved : k);
+        TiledCover *runs = dash->on ? cover : offCover;
+        if (runs) {
+            tiledCoverAddRun(runs, px, py, px);
+            if (runs->failed)
+                break;
+        }
+        tiledDashAdvance(dash, 1);
+    }
 }
 
 /* Merge overlapping or touching runs on each row into disjoint ones, then
@@ -236,24 +292,10 @@ static Bool tiledCoverFlush(TiledCover *cover,
         return False;
     if (cover->count == 0)
         return True;
-    qsort(cover->runs, cover->count, sizeof(SDL_Rect), compareRuns);
-    size_t out = 0;
-    for (size_t i = 0; i < cover->count; i++) {
-        SDL_Rect cur = cover->runs[i];
-        if (out > 0) {
-            SDL_Rect *last = &cover->runs[out - 1];
-            if (last->y == cur.y && cur.x <= last->x + last->w) {
-                int right = cur.x + cur.w;
-                if (right > last->x + last->w)
-                    last->w = right - last->x;
-                continue;
-            }
-        }
-        cover->runs[out++] = cur;
-    }
+    tiledCoverMerge(cover);
     /* Stack identical-extent rows into one rect (axis-aligned strokes). */
     size_t stacked = 0;
-    for (size_t i = 0; i < out; i++) {
+    for (size_t i = 0; i < cover->count; i++) {
         SDL_Rect cur = cover->runs[i];
         Bool merged = False;
         /* Only rows directly above in sort order can match when each row has a
@@ -474,22 +516,28 @@ static void coverBevelJoin(TiledCover *cover,
     }
 }
 
-/* A zero-width X polyline applies the raster operation to each segment
- * in order. Intermediate segments omit their last pixel, so adjacent joins are
- * painted once but nonadjacent crossings are painted once per segment. */
-Bool rasterThinPolyline(SDL_Renderer *renderer,
-                        Drawable d,
-                        GC gc,
-                        const SDL_Point *points,
-                        int count)
+/* Thin lines, either joined into a polyline or one for each pair of points. The
+ * raster operation applies to each segment in order: a joined one omits its
+ * last pixel, so adjacent joins are painted once but other crossings once per
+ * segment. As in the X server, a polyline that ends where it began omits its
+ * very last pixel too, but not if it is dashed or patterned.
+ */
+Bool rasterThinLines(SDL_Renderer *renderer,
+                     Drawable d,
+                     GC gc,
+                     const SDL_Point *points,
+                     int count,
+                     Bool joined)
 {
+    /* Runs to gather before painting, which bounds memory. */
+    enum { BATCH_RUNS = 1 << 16 };
     if (!renderer || !gc || !points || count < 2)
         return False;
     GraphicContext *gContext = GET_GC(gc);
     TiledDash dash = {gContext, 0, 0, True, 0};
     Bool dashed = gContext->lineStyle != LineSolid && gContext->numDashes > 0;
-    uint64_t period = 0;
     if (dashed) {
+        uint64_t period = 0;
         for (size_t i = 0; i < gContext->numDashes; ++i) {
             unsigned int length = (unsigned char) gContext->dashes[i];
             if (!length)
@@ -500,246 +548,138 @@ Bool rasterThinPolyline(SDL_Renderer *renderer,
             period *= 2;
         dash.period = period;
         dash.remaining = (unsigned char) gContext->dashes[0];
-        int64_t offset = gContext->dashOffset;
-        int64_t normalized = offset % (int64_t) period;
-        if (normalized < 0)
-            normalized += (int64_t) period;
-        tiledDashAdvance(&dash, (uint64_t) normalized);
+        int64_t offset = gContext->dashOffset % (int64_t) period;
+        if (offset < 0)
+            offset += (int64_t) period;
+        tiledDashAdvance(&dash, (uint64_t) offset);
     }
-    for (int i = 0; i + 1 < count; ++i) {
-        TiledCover cover;
-        tiledCoverInit(&cover, renderer);
-        Bool drawLast = i == count - 2 && GET_GC(gc)->capStyle != CapNotLast;
+    TiledCover cover, offCover;
+    tiledCoverInit(&cover, renderer);
+    tiledCoverInit(&offCover, renderer);
+    cover.keepSegments = offCover.keepSegments = True;
+
+    /* The runs of odd dashes, unless they are not drawn or a tile or opaque
+     * stipple already supplies both colors.
+     */
+    Bool twoCovers = False;
+    TiledCover *off = NULL;
+    if (dashed && gContext->lineStyle == LineDoubleDash) {
+        twoCovers = !fillHasBothColors(gContext);
+        off = twoCovers ? &offCover : &cover;
+    }
+    const PixmapStruct *pattern = gContext->fillStyle == FillSolid ? NULL
+                                  : gContext->fillStyle == FillTiled
+                                      ? gContext->tilePixmap
+                                      : gContext->stipplePixmap;
+    Bool selfPattern =
+        pattern && IS_TYPE(d, PIXMAP) && pattern == GET_PIXMAP_STRUCT(d);
+    Bool ok = True;
+    int step = joined ? 1 : 2;
+    for (int i = 0; ok && i + 1 < count; i += step) {
+        SDL_Point from = points[i], to = points[i + 1];
+        Bool last = i + step + 1 >= count;
+        Bool returns = !dashed && gContext->fillStyle == FillSolid &&
+                       to.x == points[0].x && to.y == points[0].y;
+        Bool drawLast =
+            (!joined || (last && !returns)) && gContext->capStyle != CapNotLast;
         TiledDash segmentDash = dash;
-        tiledCoverAddLine(&cover, points[i].x, points[i].y, points[i + 1].x,
-                          points[i + 1].y, drawLast,
-                          dashed ? &segmentDash : NULL);
-        if (dashed) {
-            uint64_t dx = llabs((int64_t) points[i + 1].x - points[i].x);
-            uint64_t dy = llabs((int64_t) points[i + 1].y - points[i].y);
-            tiledDashAdvance(&dash, (dx > dy ? dx : dy) % period);
+        cover.primitive = cover.count;
+        tiledCoverAddLine(&cover, from.x, from.y, to.x, to.y, drawLast,
+                          dashed ? &segmentDash : NULL, off);
+        if (dashed && joined) {
+            uint64_t dx = llabs((int64_t) to.x - from.x);
+            uint64_t dy = llabs((int64_t) to.y - from.y);
+            tiledDashAdvance(&dash, dx > dy ? dx : dy);
         }
-        /* A thin solid copy visits each pixel at most once per segment. Send
-         * those spans directly to the renderer without sorting them. */
-        Bool plain =
-            gContext->fillStyle == FillSolid && gcIsPlainCopy(gContext, d);
-        Bool ok = plain ? (!cover.failed &&
-                           fillRectsWithStyle(renderer, gc, d, cover.runs,
-                                              (int) cover.count))
-                        : tiledCoverFlush(&cover, renderer, d, gc, False);
-        tiledCoverFree(&cover);
-        if (!ok)
-            return False;
+
+        /* A later segment may cross an earlier one in the other color, or read
+         * what it painted when the tile or stipple is d itself.
+         */
+        if (!last && !twoCovers && !selfPattern && cover.count < BATCH_RUNS)
+            continue;
+        ok =
+            !cover.failed && !offCover.failed &&
+            fillRectsWithStyle(renderer, gc, d, cover.runs,
+                               (int) cover.count) &&
+            fillRectsWithForeground(renderer, gc, d, offCover.runs,
+                                    (int) offCover.count, gContext->background);
+        cover.count = offCover.count = 0;
     }
-    return True;
+    tiledCoverFree(&offCover);
+    tiledCoverFree(&cover);
+    return ok;
 }
 
-/* Color and fillRule are explicit so the wide-stroke path can force WindingRule
- * (its outline self-overlaps at joins) and dashed strokes can fill each
- * sub-path with foreground or background without mutating the live GC.
- */
-static Bool rasterFillPathInternal(SDL_Renderer *renderer,
-                                   Drawable d,
-                                   GC gc,
-                                   const Path *path,
-                                   int fillRule,
-                                   unsigned long color,
-                                   Bool coalesceWithPixman,
-                                   TiledCover *cover)
+/* Add the pixels of a filled path. An overflow shows when cover is flushed. */
+static Bool coverAddPath(TiledCover *cover, const Path *path, int fillRule)
 {
-    if (!renderer || !gc || !path)
-        return False;
-    GraphicContext *gContext = GET_GC(gc);
-    /* A tiled shape is collected as disjoint runs and painted once, so any
-     * raster op applies exactly once per pixel. A caller-supplied cover
-     * accumulates several fills (dash pieces) before that single paint.
-     */
-    Bool tiled = gContext->fillStyle == FillTiled;
-    if (!tiled && !cover &&
-        (gContext->fillStyle != FillSolid || !gcIsPlainCopy(gContext, d))) {
-        return False;
-    }
-    SDL_Rect vp = {0, 0, 0, 0};
-    SDL_RenderGetViewport(renderer, &vp);
-
     PathPoint *points = NULL;
     size_t pointCount = 0;
-    PathEdgeList edges;
-    PathSpanList spans;
-    pixman_region16_t spanRegion;
-    Bool spanRegionInitialized = False;
-    Bool ok = False;
-    edges.edges = NULL;
-    spans.spans = NULL;
-    if (!pathFlatten(path, 0.25, &points, &pointCount))
-        goto cleanup;
-    if (pointCount < 3) {
-        ok = True;
-        goto cleanup;
-    }
-    if (!pathBuildEdges(points, pointCount, &edges))
-        goto cleanup;
-    if (edges.count == 0) {
-        ok = True;
-        goto cleanup;
-    }
+    PathEdgeList edges = {0};
+    PathSpanList spans = {0};
+    Bool ok = pathFlatten(path, 0.25, &points, &pointCount);
+    if (ok && pointCount >= 3)
+        ok = pathBuildEdges(points, pointCount, &edges);
     /* Clip scan conversion to the drawable before iterating rows. */
-    if (!pathRasterizeEdgesClipped(&edges, fillRule, 0, 0, vp.w - 1, vp.h - 1,
-                                   &spans))
-        goto cleanup;
-    if (coalesceWithPixman && !tiled) {
-        if (!buildPixmanRegionFromSpans(&spans, &spanRegion))
-            goto cleanup;
-        spanRegionInitialized = True;
-    }
-
-    if (tiled || cover) {
-        /* The tile supplies the pixels, so the stroke/fill color is unused. A
-         * tile that cannot be drawn paints nothing; returning False here would
-         * make callers fall back to 1-pixel solid lines, which is worse.
-         */
-        if (cover) {
-            tiledCoverAddSpans(cover, &spans);
-            ok = True; /* overflow is reported when the cover is flushed */
-        } else {
-            TiledCover local;
-            tiledCoverInit(&local, renderer);
-            tiledCoverAddSpans(&local, &spans);
-            ok = tiledCoverFlush(&local, renderer, d, gc, False);
-            if (!ok)
-                LOG("Tiled path fill could not be drawn\n");
-            tiledCoverFree(&local);
-        }
-        goto cleanup;
-    }
-
-    applySdlDrawState(renderer, d, gc, color);
-    int clipCount = getGcClipIterationCount(gc, d);
-    SDL_Rect bounds = pointBounds(points, pointCount);
-    if (spanRegionInitialized) {
-        int rectCount = 0;
-        pixman_box16_t *rects =
-            pixman_region_rectangles(&spanRegion, &rectCount);
-        for (int clip = 0; clip < clipCount; clip++) {
-            if (!setGcClipForIteration(renderer, gc, clip, d, &bounds))
-                continue;
-            for (int i = 0; i < rectCount; i++) {
-                SDL_Rect rect = {
-                    .x = rects[i].x1,
-                    .y = rects[i].y1,
-                    .w = rects[i].x2 - rects[i].x1,
-                    .h = rects[i].y2 - rects[i].y1,
-                };
-                SDL_RenderFillRect(renderer, &rect);
-            }
-        }
-    } else {
-        for (int clip = 0; clip < clipCount; clip++) {
-            if (!setGcClipForIteration(renderer, gc, clip, d, &bounds))
-                continue;
-            for (size_t i = 0; i < spans.count; i++) {
-                PathSpan span = spans.spans[i];
-                if (span.xEnd < span.xStart)
-                    continue;
-                SDL_RenderDrawLine(renderer, span.xStart, span.y, span.xEnd,
-                                   span.y);
-            }
-        }
-    }
-    clearRendererClip(renderer);
-    ok = True;
-
-cleanup:
-    if (spanRegionInitialized)
-        pixman_region_fini(&spanRegion);
+    if (ok && edges.count)
+        ok = pathRasterizeEdgesClipped(&edges, fillRule, 0, 0,
+                                       cover->bounds.w - 1, cover->bounds.h - 1,
+                                       &spans);
+    if (ok)
+        tiledCoverAddSpans(cover, &spans);
     pathFreeSpans(&spans);
     pathFreeEdges(&edges);
     free(points);
     return ok;
 }
 
-Bool rasterFillPathOnRendererWithOptions(SDL_Renderer *renderer,
-                                         Drawable d,
-                                         GC gc,
-                                         const Path *path,
-                                         Bool coalesceWithPixman)
+/* Add the pixels of a path stroked without dashes. A thin one is an arc, which
+ * keeps its last pixel even with CapNotLast.
+ */
+static Bool coverAddStroke(TiledCover *cover,
+                           const GraphicContext *gContext,
+                           const Path *path)
 {
-    if (!renderer || !gc || !path)
-        return False;
-    GraphicContext *gContext = GET_GC(gc);
-    return rasterFillPathInternal(renderer, d, gc, path, gContext->fillRule,
-                                  gContext->foreground, coalesceWithPixman,
-                                  NULL);
-}
-
-Bool rasterFillPathOnRenderer(SDL_Renderer *renderer,
-                              Drawable d,
-                              GC gc,
-                              const Path *path)
-{
-    return rasterFillPathOnRendererWithOptions(renderer, d, gc, path, True);
-}
-
-static Bool rasterStrokeSolidPath(SDL_Renderer *renderer,
-                                  Drawable d,
-                                  GC gc,
-                                  const Path *path,
-                                  unsigned long color,
-                                  int lineWidth,
-                                  int capStyle,
-                                  int joinStyle,
-                                  TiledCover *cover,
-                                  Bool omitLast)
-{
-    if (!renderer || !gc || !path)
-        return False;
-
     PathPoint *points = NULL;
     size_t pointCount = 0;
-    Bool ok = False;
     if (!pathFlatten(path, 0.25, &points, &pointCount))
-        goto cleanup;
+        return False;
     if (pointCount < 2) {
-        ok = True;
-        goto cleanup;
+        free(points);
+        return True;
     }
 
-    const GraphicContext *ctx = GET_GC(gc);
+    int lineWidth = gContext->lineWidth;
+    int capStyle = gContext->capStyle, joinStyle = gContext->joinStyle;
     Bool continuous =
-        ctx->lineStyle == LineSolid ||
-        (ctx->lineStyle == LineDoubleDash &&
-         (ctx->fillStyle == FillTiled || ctx->fillStyle == FillOpaqueStippled));
-    Bool integerStroke = lineWidth > 0 && lineWidth <= UINT16_MAX &&
-                         (capStyle == CapButt || capStyle == CapNotLast ||
-                          capStyle == CapRound) &&
-                         continuous && integerStrokePoints(points, pointCount);
-    if (integerStroke) {
-        TiledCover local;
-        if (!cover)
-            tiledCoverInit(&local, renderer);
-        TiledCover *runs = cover ? cover : &local;
+        gContext->lineStyle == LineSolid ||
+        (gContext->lineStyle == LineDoubleDash && fillHasBothColors(gContext));
+    Bool ok = True;
+    if (lineWidth > 0 && lineWidth <= UINT16_MAX &&
+        (capStyle == CapButt || capStyle == CapNotLast ||
+         capStyle == CapRound) &&
+        continuous && integerStrokePoints(points, pointCount)) {
         for (size_t i = 1; i < pointCount; i++)
-            coverButtSegment(runs, points[i - 1], points[i], lineWidth, 0, 1, 0,
-                             0);
+            coverButtSegment(cover, points[i - 1], points[i], lineWidth, 0, 1,
+                             0, 0);
         size_t last = pointCount - 1;
         Bool closed = pointCount > 2 && points[0].x == points[last].x &&
                       points[0].y == points[last].y;
         if (!closed && capStyle == CapRound) {
-            coverRoundCap(runs, points[0], lineWidth);
-            coverRoundCap(runs, points[last], lineWidth);
+            coverRoundCap(cover, points[0], lineWidth);
+            coverRoundCap(cover, points[last], lineWidth);
         }
-        ok = True;
         if (joinStyle == JoinRound) {
             for (size_t i = 1; i < last; i++)
-                coverRoundCap(runs, points[i], lineWidth);
+                coverRoundCap(cover, points[i], lineWidth);
             if (closed)
-                coverRoundCap(runs, points[0], lineWidth);
+                coverRoundCap(cover, points[0], lineWidth);
         } else if (joinStyle == JoinBevel) {
             for (size_t i = 1; i < last; i++)
-                coverBevelJoin(runs, points[i - 1], points[i], points[i + 1],
+                coverBevelJoin(cover, points[i - 1], points[i], points[i + 1],
                                lineWidth);
             if (closed)
-                coverBevelJoin(runs, points[last - 1], points[0], points[1],
+                coverBevelJoin(cover, points[last - 1], points[0], points[1],
                                lineWidth);
         } else if (pointCount > 2) {
             Path joins;
@@ -753,79 +693,36 @@ static Bool rasterStrokeSolidPath(SDL_Renderer *renderer,
                     pathAppendStrokeJoin(&joins, points[last - 1], points[0],
                                          points[1], lineWidth / 2.0, joinStyle);
             if (ok)
-                ok = rasterFillPathInternal(renderer, d, gc, &joins,
-                                            WindingRule, color, False, runs);
+                ok = coverAddPath(cover, &joins, WindingRule);
             pathFree(&joins);
         }
-        if (ok && !cover)
-            ok = tiledCoverFlush(&local, renderer, d, gc, False);
-        if (!cover)
-            tiledCoverFree(&local);
-        if (ok || cover)
-            goto cleanup;
-    }
-
-    if (lineWidth > 0) {
+    } else if (lineWidth > 0) {
         Path outline;
-        if (!pathInit(&outline))
-            goto cleanup;
+        ok = pathInit(&outline);
         size_t start = 0;
-        ok = True;
-        for (size_t i = 0; i <= pointCount; i++) {
+        for (size_t i = 0; ok && i <= pointCount; i++) {
             if (i < pointCount && !pathPointIsBreak(points[i]))
                 continue;
-            if (i > start + 1) {
+            if (i > start + 1)
                 ok =
                     pathStrokePolyline(&outline, &points[start], i - start,
                                        (double) lineWidth, capStyle, joinStyle);
-                if (!ok)
-                    break;
-            }
             start = i + 1;
         }
-        if (ok) {
-            /* Force WindingRule: see rasterFillPathInternal. */
-            ok = rasterFillPathInternal(renderer, d, gc, &outline, WindingRule,
-                                        color, False, cover);
-        }
+        /* Winding, as the outline overlaps itself at joins. */
+        if (ok)
+            ok = coverAddPath(cover, &outline, WindingRule);
         pathFree(&outline);
-        goto cleanup;
-    }
-
-    if (cover) {
-        /* Tiled thin line: collect pixels; the caller paints them once. */
+    } else {
         for (size_t i = 0; i + 1 < pointCount; i++) {
             if (pathPointIsBreak(points[i]) || pathPointIsBreak(points[i + 1]))
                 continue;
-            Bool drawLast = !omitLast || (i + 2 < pointCount &&
-                                          !pathPointIsBreak(points[i + 2]));
             tiledCoverAddLine(cover, (int) lround(points[i].x),
                               (int) lround(points[i].y),
                               (int) lround(points[i + 1].x),
-                              (int) lround(points[i + 1].y), drawLast, NULL);
-        }
-        ok = True;
-        goto cleanup;
-    }
-
-    applySdlDrawState(renderer, d, gc, color);
-    int clipCount = getGcClipIterationCount(gc, d);
-    SDL_Rect bounds = pointBounds(points, pointCount);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, d, &bounds))
-            continue;
-        for (size_t i = 0; i + 1 < pointCount; i++) {
-            if (pathPointIsBreak(points[i]) || pathPointIsBreak(points[i + 1]))
-                continue;
-            SDL_RenderDrawLine(
-                renderer, (int) lround(points[i].x), (int) lround(points[i].y),
-                (int) lround(points[i + 1].x), (int) lround(points[i + 1].y));
+                              (int) lround(points[i + 1].y), True, NULL, NULL);
         }
     }
-    clearRendererClip(renderer);
-    ok = True;
-
-cleanup:
     free(points);
     return ok;
 }
@@ -895,43 +792,21 @@ static void coverAddRegion(TiledCover *cover, pixman_region32_t *region)
             tiledCoverAddRun(cover, boxes[i].x1, y, boxes[i].x2 - 1);
 }
 
-/* cover is non-NULL for a tiled stroke: every solid piece (thin or wide,
- * on-dash or off-dash) is appended to it instead of being painted.
+/* Add the pixels of a stroked path: those of odd dashes, unless one fill
+ * supplies both colors, to offCover.
  */
-static Bool rasterStrokeInternal(SDL_Renderer *renderer,
-                                 Drawable d,
-                                 GC gc,
+static Bool coverAddDashedStroke(SDL_Renderer *renderer,
+                                 const GraphicContext *gContext,
                                  const Path *path,
                                  TiledCover *cover,
                                  TiledCover *offCover)
 {
-    if (!renderer || !gc || !path)
-        return False;
-    GraphicContext *gContext = GET_GC(gc);
-    if (!cover && !gcIsPlainCopy(gContext, d))
-        return False;
-
-    /* Non-dashed, OR dashed-with-empty-dash-list (treat as solid since there is
-     * no pattern to apply). The dash loop would spin forever if numDashes is 0
-     * because dashLeft can never refill.
+    /* X covers a wide double dash without gaps when a tile or opaque stipple
+     * already supplies both colors. An empty dash list has no pattern to apply.
      */
-    Bool dashed = gContext->lineStyle == LineOnOffDash ||
-                  gContext->lineStyle == LineDoubleDash;
-    /* X uses continuous coverage for a wide double dash with a two-color
-     * pattern: the tile or opaque stipple already supplies both colors. */
-    Bool patternDouble = cover && gContext->lineStyle == LineDoubleDash &&
-                         (gContext->fillStyle == FillTiled ||
-                          gContext->fillStyle == FillOpaqueStippled);
-    if (patternDouble)
-        dashed = False;
-    if (!dashed || gContext->numDashes == 0) {
-        if (!dashed && gContext->lineStyle != LineSolid && !patternDouble)
-            return False;
-        return rasterStrokeSolidPath(renderer, d, gc, path,
-                                     gContext->foreground, gContext->lineWidth,
-                                     gContext->capStyle, gContext->joinStyle,
-                                     cover, gContext->capStyle == CapNotLast);
-    }
+    if (gContext->lineStyle == LineSolid || gContext->numDashes == 0 ||
+        (gContext->lineStyle == LineDoubleDash && fillHasBothColors(gContext)))
+        return coverAddStroke(cover, gContext, path);
 
     /* Split the flattened polyline into on/off sub-paths by dash phase, then
      * stroke each with the appropriate color via the helper above.
@@ -946,16 +821,16 @@ static Bool rasterStrokeInternal(SDL_Renderer *renderer,
         goto cleanup;
     }
 
-    Bool directedDashes = cover && gContext->lineWidth > 0 &&
+    Bool directedDashes = gContext->lineWidth > 0 &&
                           gContext->lineWidth <= UINT16_MAX &&
                           gContext->capStyle == CapButt &&
-                          (gContext->lineStyle != LineDoubleDash || offCover) &&
                           integerStrokePoints(points, pointCount);
     Bool closed = points[0].x == points[pointCount - 1].x &&
                   points[0].y == points[pointCount - 1].y;
     directedDashes = directedDashes && !closed &&
                      (pointCount == 2 || gContext->joinStyle == JoinMiter);
-    Bool ordered = directedDashes && pointCount > 2 && offCover;
+    Bool ordered = directedDashes && pointCount > 2 &&
+                   gContext->lineStyle == LineDoubleDash;
 
     Path onPath;
     Path offPath;
@@ -1104,8 +979,7 @@ static Bool rasterStrokeInternal(SDL_Renderer *renderer,
                  pathAppendStrokeJoin(&join, points[i - 1], a, b,
                                       gContext->lineWidth / 2.0,
                                       gContext->joinStyle) &&
-                 rasterFillPathInternal(renderer, d, gc, &join, WindingRule,
-                                        gContext->foreground, False, runs);
+                 coverAddPath(runs, &join, WindingRule);
             pathFree(&join);
             if (ok && ordered)
                 ok = assignDashSpans(&piece, &paints[startOn],
@@ -1114,14 +988,9 @@ static Bool rasterStrokeInternal(SDL_Renderer *renderer,
         previousOn = endOn;
     }
     if (ok && !directedDashes)
-        ok = rasterStrokeSolidPath(
-            renderer, d, gc, &onPath, gContext->foreground, gContext->lineWidth,
-            gContext->capStyle, gContext->joinStyle, cover, False);
+        ok = coverAddStroke(cover, gContext, &onPath);
     if (ok && !directedDashes && dashedLineStyle == LineDoubleDash)
-        ok = rasterStrokeSolidPath(renderer, d, gc, &offPath,
-                                   gContext->background, gContext->lineWidth,
-                                   gContext->capStyle, gContext->joinStyle,
-                                   offCover ? offCover : cover, False);
+        ok = coverAddStroke(offCover, gContext, &offPath);
     if (ordered) {
         if (ok) {
             coverAddRegion(cover, &paints[1].region);
@@ -1146,36 +1015,16 @@ Bool rasterStrokePathOnRenderer(SDL_Renderer *renderer,
 {
     if (!renderer || !gc || !path)
         return False;
-    GraphicContext *gContext = GET_GC(gc);
-    Bool patterned = gContext->fillStyle != FillSolid;
-    Bool wideDash = gContext->lineWidth > 0 && gContext->capStyle == CapButt &&
-                    gContext->lineStyle != LineSolid;
-    if (!patterned && !wideDash && gcIsPlainCopy(gContext, d))
-        return rasterStrokeInternal(renderer, d, gc, path, NULL, NULL);
-
-    /* Apply raster operations once over each wide-stroke cover. Double-dash
-     * strokes with a solid or transparent stipple fill also track the odd
-     * dashes, which use the background as the paint source. */
-    Bool needOff = gContext->lineStyle == LineDoubleDash &&
-                   gContext->numDashes > 0 &&
-                   (gContext->fillStyle == FillSolid ||
-                    gContext->fillStyle == FillStippled);
+    /* One cover for each color, so a raster operation applies once. */
     TiledCover cover, offCover;
     tiledCoverInit(&cover, renderer);
     tiledCoverInit(&offCover, renderer);
-    Bool done = rasterStrokeInternal(renderer, d, gc, path, &cover,
-                                     needOff ? &offCover : NULL);
-    if (done && !tiledCoverFlush(&cover, renderer, d, gc, False)) {
-        LOG("Tiled stroke could not be drawn\n");
-        done = False;
-    }
-    if (done && needOff && (offCover.failed || offCover.count > 0)) {
-        Bool flushed = tiledCoverFlush(&offCover, renderer, d, gc, True);
-        if (!flushed) {
-            LOG("Tiled stroke could not be drawn\n");
-            done = False;
-        }
-    }
+    Bool done =
+        coverAddDashedStroke(renderer, GET_GC(gc), path, &cover, &offCover) &&
+        tiledCoverFlush(&cover, renderer, d, gc, False) &&
+        tiledCoverFlush(&offCover, renderer, d, gc, True);
+    if (!done)
+        LOG("A stroke could not be drawn\n");
     tiledCoverFree(&offCover);
     tiledCoverFree(&cover);
     return done;

@@ -1247,11 +1247,10 @@ int libx11CompatPresentDuringLiveResizeEx(int forceReflow)
                     /* The top-level's own cached visibleRegion is its (0,0,w,h)
                      * frame; it goes stale the moment ws->w/h grow here. The
                      * client's reflow copies its backbuf into the window
-                     * through XCopyArea, whose per-iteration clip intersects
-                     * that stale (smaller) region, so the newly-grown
-                     * columns/rows would be clipped away and stay black.
-                     * Invalidate it exactly as the drag-end RESIZED
-                     * ConfigureNotify path does.
+                     * through XCopyArea, whose clip intersects that stale
+                     * (smaller) region, so the newly-grown columns/rows would
+                     * be clipped away and stay black. Invalidate it exactly as
+                     * the drag-end RESIZED ConfigureNotify path does.
                      */
                     invalidateVisibleRegionForTopLevel(window);
 

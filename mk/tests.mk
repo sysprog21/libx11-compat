@@ -164,6 +164,7 @@ $(eval $(call raster_reference,wide-joins,probe-polygon-reference,-DPROBE_STROKE
 $(eval $(call raster_reference,bitmap,test-bitmap-file))
 $(eval $(call raster_reference,draw-gaps,probe-draw-gaps))
 $(eval $(call raster_reference,copy-source,probe-copy-source))
+$(eval $(call raster_reference,clip-mask,probe-clip-mask))
 
 $(XCB_REFERENCE_BIN): tests/probe-system-xcb.c | $(OUT)
 	@mkdir -p $(dir $@)

@@ -147,6 +147,7 @@ Uint32 drawablePixel(Drawable d, unsigned long pixel);
 Uint32 pixmapPixel(unsigned int depth, unsigned long pixel);
 
 int drawableDepth(Drawable d);
+Bool getDrawableSize(Drawable drawable, int *width, int *height);
 
 /* Whether a drawable's pixels have room for the result of alpha blending. */
 static inline Bool drawableCanBlend(Drawable d)
@@ -194,12 +195,15 @@ Bool drawPixels(SDL_Renderer *renderer,
                 const Uint32 *pixels,
                 const SDL_Rect *destRect);
 
-/* Copy a texture region under the GC's clip, replacing what is there. */
+/* Copy a texture from srcX, srcY, pixel for pixel in its own blend mode, under
+ * the GC's clip.
+ */
 Bool copyTextureClipped(SDL_Renderer *renderer,
                         GC gc,
                         Drawable dest,
                         SDL_Texture *texture,
-                        const SDL_Rect *srcRect,
+                        int srcX,
+                        int srcY,
                         const SDL_Rect *destRect);
 
 /* Paint rectangles in the GC fill style (tile, stipple or solid). Returns
@@ -210,6 +214,11 @@ Bool fillRectsWithStyle(SDL_Renderer *renderer,
                         Drawable d,
                         const SDL_Rect *rects,
                         int count);
+Bool fillDrawableRects(Display *display,
+                       Drawable d,
+                       GC gc,
+                       const SDL_Rect *rects,
+                       int count);
 Bool fillRectsWithForeground(SDL_Renderer *renderer,
                              GC gc,
                              Drawable d,
@@ -246,37 +255,7 @@ int coalescePresentDirtyRects(SDL_Rect *rects,
                               int nrects,
                               uint64_t callOverhead);
 
-/* Number of clip iterations to perform when drawing into "d" through "gc". Each
- * iteration is one (gc clip rect) x (drawable-region rect) pair. The region is
- * the window's visible area, less its mapped children unless the GC says
- * IncludeInferiors; a NULL gc draws with the default ClipByChildren.
- *
- * Returns 0 when the gc clip excludes all pixels or "d"'s sibling occlusion
- * fully covers it, so callers can short-circuit the draw. "d" may be None or a
- * Pixmap, in which case only gc clipping is considered; sibling occlusion only
- * applies to windows.
- */
-int getGcClipIterationCount(GC gc, Drawable d);
-
 void setRendererDrawableClip(SDL_Renderer *renderer, const SDL_Rect *clip);
-
-/* Pair "iteration" of getGcClipIterationCount: intersect the gc clip rect, the
- * cached parent-chain drawable clip, and "d"'s sibling visible region (when "d"
- * is a window), then push the result through SDL_RenderSetClipRect.
- * Returns False when the intersected region is empty so the caller skips draw
- * work for this iteration.
- *
- * bounds, when given, is the area the primitive can touch: an iteration that
- * misses it returns False. A window with many mapped children has a region of
- * many rects, and most primitives touch only a few of them.
- */
-Bool setGcClipForIteration(SDL_Renderer *renderer,
-                           GC gc,
-                           int iteration,
-                           Drawable d,
-                           const SDL_Rect *bounds);
-
-void clearRendererClip(SDL_Renderer *renderer);
 
 void drawWindowDataToScreen(void);
 
