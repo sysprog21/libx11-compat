@@ -22,6 +22,7 @@
 
 #include "atoms.h"
 #include "net-atoms.h"
+#include "display.h"
 #include "window.h"
 #include "events.h"
 
@@ -285,7 +286,8 @@ void applyNetWmStateFromProperty(Window window)
     if (state.hidden)
         SDL_MinimizeWindow(sdlWindow);
 #if SDL_VERSION_ATLEAST(2, 0, 16)
-    SDL_SetWindowAlwaysOnTop(sdlWindow, state.above ? SDL_TRUE : SDL_FALSE);
+    if (compatSdlAtLeast(2, 0, 16))
+        SDL_SetWindowAlwaysOnTop(sdlWindow, state.above ? SDL_TRUE : SDL_FALSE);
 #else
     (void) state;
 #endif
@@ -449,8 +451,13 @@ void publishEwmhWmSupport(Display *display)
     size_t count = 0;
     for (size_t i = 0; i < ARRAY_LENGTH(fixedSupported); i++)
         list[count++] = (long) fixedSupported[i];
-    for (size_t i = 0; i < netWmStateHonoredCount; i++)
+    for (size_t i = 0; i < netWmStateHonoredCount; i++) {
+        /* The SDL loaded can be older than the headers and unable to raise. */
+        if (netWmStateHonored[i].atom == _NET_WM_STATE_ABOVE &&
+            !compatSdlAtLeast(2, 0, 16))
+            continue;
         list[count++] = (long) netWmStateHonored[i].atom;
+    }
     for (size_t i = 0; i < netWmWindowTypeHonoredCount; i++)
         list[count++] = (long) netWmWindowTypeHonored[i];
 

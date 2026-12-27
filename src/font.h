@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <X11/Xlib.h>
+#include "gc.h"
 #include "sdl-ttf-compat.h"
 
 extern void freeFontStorage(void);
@@ -174,5 +175,17 @@ void invalidateTextCacheForRenderer(SDL_Renderer *renderer);
  */
 void invalidateTextCacheForFont(Font fontXid);
 void freeTextCache(void);
+
+/* Paint a glyph surface as a bitmap, the way a server draws core text: each ink
+ * pixel goes once through the paint context's fill style, function and plane
+ * mask. The surface is averaged down (or repeated up) to dest, after its
+ * coverage is stretched in place so that thin glyphs still leave ink.
+ */
+Bool drawTextMask(SDL_Renderer *renderer,
+                  GC gc,
+                  Drawable drawable,
+                  SDL_Surface *glyphs,
+                  const SDL_Rect *dest,
+                  GraphicContext *paint);
 
 #endif /* FONT_H */

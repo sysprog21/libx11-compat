@@ -14,7 +14,6 @@ set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 DEST="$ROOT/third_party/glu"
-URL="https://gitlab.freedesktop.org/mesa/glu.git"
 
 # Read the pin defensively: a missing file must reach the explicit error below
 # rather than abort the script on the input redirection under set -e.
@@ -27,32 +26,8 @@ fi
     exit 1
 }
 
-if [ -d "$DEST/.git" ]; then
-    current="$(git -C "$DEST" rev-parse HEAD 2>/dev/null || echo none)"
-    if [ "$current" = "$PIN" ]; then
-        # Already at the pin, but a prior build or a stray edit can leave
-        # tracked files modified or deleted; reset so the OGL userlib build
-        # cannot consume a dirty tree as if it were verified.
-        git -C "$DEST" reset --hard -q "$PIN"
-        git -C "$DEST" clean -fdxq
-        echo "glu already at $PIN (reset to pin)"
-        exit 0
-    fi
-    echo "glu at $current, expected $PIN; re-fetching" >&2
-fi
-
-mkdir -p "$DEST"
-git -C "$DEST" init -q
-git -C "$DEST" remote add origin "$URL" 2>/dev/null \
-    || git -C "$DEST" remote set-url origin "$URL"
-git -C "$DEST" fetch --depth=1 origin "$PIN"
-git -C "$DEST" checkout -q --detach FETCH_HEAD
-git -C "$DEST" reset --hard -q FETCH_HEAD
-git -C "$DEST" clean -fdxq
-
-current="$(git -C "$DEST" rev-parse HEAD)"
-if [ "$current" != "$PIN" ]; then
-    echo "glu fetched $current, expected $PIN" >&2
-    exit 1
-fi
-echo "glu fetched at $PIN"
+"$ROOT/scripts/fetch-git-pin.sh" "$DEST" "$PIN" \
+    https://gitlab.freedesktop.org/mesa/glu.git \
+    https://github.com/gaming-vault/mesa-glu \
+    https://github.com/sgothel/glutess2
+echo "glu at $PIN"

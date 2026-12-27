@@ -536,7 +536,8 @@ static Bool realizeTopLevelWindow(Display *display, Window window)
      */
     if (windowStruct->overrideRedirect && windowStruct->popupParent == None) {
 #if SDL_VERSION_ATLEAST(2, 0, 16)
-        SDL_SetWindowAlwaysOnTop(sdlWindow, SDL_TRUE);
+        if (compatSdlAtLeast(2, 0, 16))
+            SDL_SetWindowAlwaysOnTop(sdlWindow, SDL_TRUE);
 #endif
     }
     windowStruct->needsPresent = True;
@@ -1032,6 +1033,15 @@ static Bool validDoNotPropagateMask(Display *display, long mask)
     return False;
 }
 
+static Bool screenHasDepth(Display *display, int depth)
+{
+    const Screen *screen = DefaultScreenOfDisplay(display);
+    for (int i = 0; i < screen->ndepths; i++)
+        if (screen->depths[i].depth == depth)
+            return True;
+    return False;
+}
+
 static Window createWindowImpl(Display *display,
                                Window requestedID,
                                Window parent,
@@ -1070,6 +1080,20 @@ static Window createWindowImpl(Display *display,
     if (inputOnly && border_width != 0) {
         LOG("Bad argument: Given class is InputOnly but border_with is not 0 "
             "in XCreateWindow!\n");
+        handleError(0, display, None, 0, BadMatch, 0);
+        releaseReservedWindowId(requestedID);
+        return None;
+    }
+
+    /* CopyFromParent takes the parent's depth now; a later reparent does not
+     * change it. InputOnly windows have none, so asking for one is an error.
+     */
+    if (depth == CopyFromParent && !inputOnly)
+        depth = GET_WINDOW_STRUCT(parent)->depth;
+    if (inputOnly ? depth != 0 : !screenHasDepth(display, depth)) {
+        LOG("Bad argument: Given depth %d does not fit the window class in "
+            "XCreateWindow!\n",
+            depth);
         handleError(0, display, None, 0, BadMatch, 0);
         releaseReservedWindowId(requestedID);
         return None;
@@ -1115,6 +1139,7 @@ static Window createWindowImpl(Display *display,
         "globalScale=%.3f\n",
         windowID, parent, parent == SCREEN_WINDOW, x, y, width, height,
         compatGlobalHiDpiScale());
+
     windowStruct->depth = depth;
     windowStruct->borderWidth = border_width;
     if (!addChildToWindow(parent, windowID)) {
@@ -1510,6 +1535,10 @@ static int mapWindowImpl(Display *display, Window window)
             }
             WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
             windowStruct->mapState = Mapped;
+
+            /* Merging may have cached the parent's region without this child.
+             */
+            invalidateVisibleRegionForTopLevel(window);
             if (!windowStruct->inputOnly)
                 XClearArea(display, window, 0, 0, 0, 0, False);
             windowStruct->contentsMergedToParent = False;
@@ -2288,10 +2317,7 @@ Status XGetWindowAttributes(Display *display,
             window_attributes_return->map_state = IsViewable;
         }
     }
-    window_attributes_return->depth =
-        windowStruct->depth == CopyFromParent
-            ? DefaultDepth(display, DefaultScreen(display))
-            : windowStruct->depth;
+    window_attributes_return->depth = windowStruct->depth;
     window_attributes_return->colormap = GET_WINDOW_STRUCT(window)->colormap;
     window_attributes_return->override_redirect =
         GET_WINDOW_STRUCT(window)->overrideRedirect;
@@ -2319,7 +2345,8 @@ int XSetWindowBackground(Display *display,
             handleError(0, display, window, 0, BadMatch, 0);
             return 0;
         }
-        GET_WINDOW_STRUCT(window)->backgroundColor = background_pixel;
+        WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
+        setWindowBackgroundPixel(windowStruct, background_pixel);
     }
     return 1;
 }
@@ -2338,13 +2365,10 @@ int XSetWindowBackgroundPixmap(Display *display,
             handleError(0, display, window, 0, BadMatch, 0);
             return 0;
         }
-        if (background_pixmap == None ||
-            background_pixmap == (Pixmap) ParentRelative) {
-            windowStruct->background = background_pixmap;
-        } else {
+        if (background_pixmap != None &&
+            background_pixmap != (Pixmap) ParentRelative)
             TYPE_CHECK(background_pixmap, PIXMAP, display, 0);
-            windowStruct->background = background_pixmap;
-        }
+        setWindowBackgroundPixmap(windowStruct, background_pixmap);
     }
     return 1;
 }

@@ -70,6 +70,11 @@ void compatPublishHiDpiScaleProperty(Display *display);
 #define HIDPI_SCALE_PROPERTY_NAME "_LIBX11_COMPAT_HIDPI_SCALE"
 #define HIDPI_SCALE_PROPERTY_FIXED_POINT 1000
 
+/* Whether the SDL2 loaded at runtime is this new; SDL3 always is. It can be
+ * older than the headers, and calling a function it lacks aborts.
+ */
+Bool compatSdlAtLeast(int major, int minor, int patch);
+
 /* True when the SDL library loaded at runtime provides
  * SDL_GetWindowSizeInPixels (added in SDL 2.26.0). The wrapper thunk for that
  * symbol is compiled in whenever the build headers are >= 2.26, but invoking it

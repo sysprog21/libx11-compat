@@ -26,8 +26,7 @@ int main(void)
     XSetTile(d, gc, tile);
 #ifdef PROBE_ARC_NONCARDINAL
     const int sweeps[] = {-271, -179, 17, 181, 359};
-    /* The host comparison covers clipped noncardinal arcs at moderate sizes. */
-    const int sizes[] = {2, 256, 1023};
+    const int sizes[] = {2, 255, 256, 1023, 32767, 32768, 65533, 65534, 65535};
     const int firstStart = 17;
 #else
     const int sweeps[] = {-270, -180, 45, 270, 360};
@@ -46,6 +45,15 @@ int main(void)
                             for (int edge = 0; edge < 4; edge++)
                                 for (int rop = 0; rop < 2; rop++) {
                                     int w = sizes[wi], h = sizes[hi];
+
+                                    /* Four spans, but the X server makes room
+                                     * for three: the last one overwrites a
+                                     * width, and the server can hang.
+                                     * test_extreme_pie has it instead.
+                                     */
+                                    if (w == 65534 && h == 2 && !mode &&
+                                        start == 17 && sweeps[e] == 359)
+                                        continue;
                                     XSetFunction(d, gc, GXcopy);
                                     XSetPlaneMask(d, gc, AllPlanes);
                                     XSetFillStyle(d, gc, FillSolid);

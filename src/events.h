@@ -102,10 +102,6 @@ void postExposeEvent(Display *display,
                      Window window,
                      const SDL_Rect *damagedAreaList,
                      size_t numAreas);
-void postExposeEventsForMappedChildren(Display *display,
-                                       Window window,
-                                       const SDL_Rect *damagedAreaList,
-                                       size_t numAreas);
 void postSyntheticWindowResize(Display *display,
                                Window eventWindow,
                                int width,

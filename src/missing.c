@@ -636,24 +636,20 @@ int XSetClipRectangles(register Display *dpy,
     GraphicContext *gContext = GET_GC(gc);
     if (!gContext)
         return 0;
-    if (gContext->clipRects) {
-        free(gContext->clipRects);
-        gContext->clipRects = NULL;
-        gContext->clipRectCount = 0;
+    SDL_Rect *copy = NULL;
+    if (n > 0) {
+        if ((size_t) n > SIZE_MAX / sizeof(*copy))
+            return 0;
+        copy = malloc((size_t) n * sizeof(*copy));
+        if (!copy)
+            return 0;
+        for (int i = 0; i < n; i++)
+            copy[i] = (SDL_Rect) {rectangles[i].x, rectangles[i].y,
+                                  rectangles[i].width, rectangles[i].height};
     }
-    gContext->clipRectanglesSet = False;
+    setGcClip(gContext, None, True, copy, n);
     gContext->clipOriginX = clip_x_origin;
     gContext->clipOriginY = clip_y_origin;
-    if (n > 0) {
-        gContext->clipRects = malloc(sizeof(XRectangle) * (size_t) n);
-        if (!gContext->clipRects)
-            return 0;
-        memcpy(gContext->clipRects, rectangles,
-               sizeof(XRectangle) * (size_t) n);
-        gContext->clipRectCount = n;
-    }
-    gContext->clipRectanglesSet = True;
-    GC_BUMP_GENERATION(gContext);
     return 1;
 }
 

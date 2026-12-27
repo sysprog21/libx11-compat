@@ -1,6 +1,8 @@
 #include <X11/Xlib.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include "gc.h"
 #include "display.h"
 #include "drawing.h"
@@ -14,14 +16,10 @@ int XFreeGC(Display *display, GC gc)
     GraphicContext *gContext = GET_GC(gc);
     if (gContext->dashes)
         free(gContext->dashes);
-    if (gContext->clipRects) {
-        free(gContext->clipRects);
-        gContext->clipRects = NULL;
-        gContext->clipRectCount = 0;
-    }
+    free(gContext->clipRects);
     compatFontReleaseForGC(gContext->font);
     releasePixmap(gContext->tilePixmap);
-    gContext->clipRectanglesSet = False;
+    releasePixmap(gContext->stipplePixmap);
     free(gContext);
     XExtData *extData = gc->ext_data;
     while (extData) {
@@ -96,6 +94,7 @@ GC libx11CompatCreateGCWithId(Display *display,
     gc->tile = None;
     gc->tilePixmap = NULL;
     gc->stipple = None;
+    gc->stipplePixmap = NULL;
     gc->tileStipOriginX = 0;
     gc->tileStipOriginY = 0;
     gc->font = None;
@@ -251,13 +250,28 @@ int XChangeGC(Display *display,
     return 1;
 }
 
-static void setGcTile(GraphicContext *gc, Pixmap id, PixmapStruct *pixmap)
+/* A GC keeps its tile and stipple alive after the client frees them. */
+static void setGcPattern(GraphicContext *gc,
+                         Pixmap *idSlot,
+                         PixmapStruct **slot,
+                         Pixmap id,
+                         PixmapStruct *pixmap)
 {
     retainPixmap(pixmap);
-    releasePixmap(gc->tilePixmap);
-    gc->tile = id;
-    gc->tilePixmap = pixmap;
+    releasePixmap(*slot);
+    *idSlot = id;
+    *slot = pixmap;
     GC_BUMP_GENERATION(gc);
+}
+
+static void setGcTile(GraphicContext *gc, Pixmap id, PixmapStruct *pixmap)
+{
+    setGcPattern(gc, &gc->tile, &gc->tilePixmap, id, pixmap);
+}
+
+static void setGcStipple(GraphicContext *gc, Pixmap id, PixmapStruct *pixmap)
+{
+    setGcPattern(gc, &gc->stipple, &gc->stipplePixmap, id, pixmap);
 }
 
 int XCopyGC(Display *display, GC src, unsigned long valuemask, GC dest)
@@ -268,16 +282,42 @@ int XCopyGC(Display *display, GC src, unsigned long valuemask, GC dest)
     if (!XGetGCValues(display, src, valuemask, &gcValues))
         return 0;
     GraphicContext *srcGraphicContext = GET_GC(src);
-    gcValues.clip_mask = srcGraphicContext->clipMask;
-    if (!XChangeGC(display, dest, valuemask & ~GCTile, &gcValues))
+    Bool copyClip = HAS_VALUE(valuemask, GCClipMask) && src != dest;
+    SDL_Rect *rects = NULL;
+    int count = srcGraphicContext->clipRectCount;
+    if (copyClip && count > 0) {
+        /* Rectangle clips have no pixmap to hand over, and a mask's may be
+         * gone.
+         */
+        rects = malloc((size_t) count * sizeof(*rects));
+        if (!rects) {
+            handleOutOfMemory(0, display, 0, 0);
+            return 0;
+        }
+        memcpy(rects, srcGraphicContext->clipRects,
+               (size_t) count * sizeof(*rects));
+    }
+    if (!XChangeGC(display, dest,
+                   valuemask & ~(GCTile | GCStipple | GCClipMask | GCDashList),
+                   &gcValues)) {
+        free(rects);
         return 0;
+    }
+    /* After the origins, so that a failed copy leaves no clip without them. */
+    if (copyClip)
+        setGcClip(GET_GC(dest), srcGraphicContext->clipMask,
+                  srcGraphicContext->clipRectanglesSet, rects, count);
     if (HAS_VALUE(valuemask, GCTile))
         setGcTile(GET_GC(dest), srcGraphicContext->tile,
                   srcGraphicContext->tilePixmap);
-    return setDashes(display, GET_GC(dest), srcGraphicContext->dashes,
-                     srcGraphicContext->numDashes, False)
-               ? 1
-               : 0;
+    if (HAS_VALUE(valuemask, GCStipple))
+        setGcStipple(GET_GC(dest), srcGraphicContext->stipple,
+                     srcGraphicContext->stipplePixmap);
+    if (HAS_VALUE(valuemask, GCDashList) &&
+        !setDashes(display, GET_GC(dest), srcGraphicContext->dashes,
+                   srcGraphicContext->numDashes, False))
+        return 0;
+    return 1;
 }
 
 Status XGetGCValues(Display *display,
@@ -400,21 +440,113 @@ int XSetDashes(Display *display,
     return 1;
 }
 
+void setGcClip(GraphicContext *gc,
+               Pixmap mask,
+               Bool clipped,
+               SDL_Rect *rects,
+               int count)
+{
+    free(gc->clipRects);
+    gc->clipMask = mask;
+    gc->clipRectanglesSet = clipped;
+    gc->clipRects = rects;
+    gc->clipRectCount = count;
+    GC_BUMP_GENERATION(gc);
+}
+
+/* The set bits of a bitmap as rectangles, one per run and as tall as the run
+ * repeats on the rows below.
+ *
+ * Returns False when out of memory.
+ */
+static Bool bitmapToRectangles(Pixmap bitmap,
+                               SDL_Rect **rectsOut,
+                               int *countOut)
+{
+    PixmapStruct *pixmap = GET_PIXMAP_STRUCT(bitmap);
+    int width = (int) pixmap->width;
+    int height = (int) pixmap->height;
+
+    /* Not XGetImage, which would count as a request of its own and leave its
+     * code on errors raised later in this one.
+     */
+    SDL_Rect area = {0, 0, width, height};
+    SDL_Surface *image = getPixmapSurfaceRect(bitmap, &area);
+    if (!image)
+        return False;
+    SDL_Rect *rects = NULL;
+    int count = 0;
+    size_t capacity = 0;
+    int above = 0; /* first rectangle of the previous row with new runs */
+    for (int y = 0; y < height; y++) {
+        const Uint32 *row =
+            (const Uint32 *) ((const char *) image->pixels +
+                              (size_t) y * (size_t) image->pitch);
+        int rowStart = count;
+        for (int x = 0; x < width; x++) {
+            /* A set bit is any color in the RGBA8888 readback. */
+            if (!(row[x] >> 8))
+                continue;
+            int start = x;
+            while (x < width && row[x] >> 8)
+                x++;
+            if ((size_t) count == capacity) {
+                capacity = capacity ? capacity * 2 : 32;
+                SDL_Rect *grown = NULL;
+                if (capacity <= INT_MAX &&
+                    capacity <= SIZE_MAX / sizeof(*rects))
+                    grown = realloc(rects, capacity * sizeof(*rects));
+                if (!grown) {
+                    free(rects);
+                    SDL_FreeSurface(image);
+                    return False;
+                }
+                rects = grown;
+            }
+            rects[count++] = (SDL_Rect) {start, y, x - start, 1};
+        }
+        /* A row with the same runs as the one above only makes it taller. */
+        int runs = count - rowStart;
+        Bool same = runs > 0 && rowStart - above == runs;
+        for (int i = 0; same && i < runs; i++)
+            same = rects[above + i].x == rects[rowStart + i].x &&
+                   rects[above + i].w == rects[rowStart + i].w;
+        if (same) {
+            for (int i = 0; i < runs; i++)
+                rects[above + i].h++;
+            count = rowStart;
+        } else {
+            above = rowStart;
+        }
+    }
+    SDL_FreeSurface(image);
+    *rectsOut = rects;
+    *countOut = count;
+    return True;
+}
+
 int XSetClipMask(Display *display, GC gc, Pixmap pixmap)
 {
     // http://www.net.uom.gr/Books/Manuals/xlib/GC/convenience-functions/XSetClipMask.html
     if (pixmap != None)
         TYPE_CHECK(pixmap, PIXMAP, display, 0);
-    GraphicContext *graphicContext = GET_GC(gc);
     SET_X_SERVER_REQUEST(display, X_ChangeGC);
-    graphicContext->clipMask = pixmap;
-    if (graphicContext->clipRects) {
-        free(graphicContext->clipRects);
-        graphicContext->clipRects = NULL;
-        graphicContext->clipRectCount = 0;
+    SDL_Rect *rects = NULL;
+    int count = 0;
+    if (pixmap != None) {
+        if (GET_PIXMAP_STRUCT(pixmap)->depth != 1) {
+            handleError(0, display, pixmap, 0, BadMatch, 0);
+            return 0;
+        }
+
+        /* The server reads the bitmap here; later changes to it do not count.
+         */
+        if (!bitmapToRectangles(pixmap, &rects, &count)) {
+            handleOutOfMemory(0, display, 0, 0);
+            return 0;
+        }
     }
-    graphicContext->clipRectanglesSet = False;
-    GC_BUMP_GENERATION(graphicContext);
+    setGcClip(GET_GC(gc), pixmap, pixmap != None, rects, count);
     return 1;
 }
 
@@ -432,7 +564,8 @@ int XSetStipple(Display *display, GC gc, Pixmap stipple)
     if (stipple != None)
         TYPE_CHECK(stipple, PIXMAP, display, 0);
     SET_X_SERVER_REQUEST(display, X_ChangeGC);
-    GET_GC(gc)->stipple = stipple;
+    setGcStipple(GET_GC(gc), stipple,
+                 stipple != None ? GET_PIXMAP_STRUCT(stipple) : NULL);
     return 1;
 }
 

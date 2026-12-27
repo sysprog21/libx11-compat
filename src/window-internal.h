@@ -97,6 +97,12 @@ void topLevelWindowLogicalPosition(Window window,
 Bool isParent(Window window1, Window window2);
 void releaseActiveGrabsForUnviewableWindow(Display *display, Window window);
 Bool isWindowEffectivelyViewable(Window window);
+
+/* True for a viewable window, and for one that is hidden only because the host
+ * hid or minimized its top-level. That one keeps its pixels: showing it again
+ * need not send an Expose.
+ */
+Bool windowKeepsPixels(Window window);
 WindowProperty *findProperty(Array *properties, Atom property, size_t *index);
 void freeWindowProperty(WindowProperty *property);
 Bool mergeWindowDrawables(Window parent, Window child);
@@ -159,6 +165,39 @@ void regionInitRectSafe(pixman_region32_t *region,
  */
 void computeVisibleRegion(Window window, pixman_region32_t *out);
 const pixman_region32_t *ensureVisibleRegion(Window window);
+
+/* The visible region minus the window's mapped InputOutput children, which is
+ * the X ClipByChildren area. The compute variant writes a caller-owned region
+ * limited to within, and leaves exceptChild in the area.
+ */
+void computeUnobscuredRegion(Window window,
+                             Window exceptChild,
+                             const SDL_Rect *within,
+                             pixman_region32_t *out);
+const pixman_region32_t *ensureUnobscuredRegion(Window window);
+
+/* Cut a region in window coordinates to the window's own bounding and clip
+ * shapes, which the cached regions above leave out.
+ */
+void intersectWindowShape(Window window, pixman_region32_t *region);
+
+/* Set a window's background pixmap (None and ParentRelative included) and keep
+ * it alive until it is replaced or the window goes away.
+ */
+void setWindowBackgroundPixmap(WindowStruct *windowStruct, Pixmap background);
+void setWindowBackgroundPixel(WindowStruct *windowStruct, unsigned long pixel);
+
+static inline SDL_Rect boxRect(const pixman_box32_t *box)
+{
+    return (SDL_Rect) {box->x1, box->y1, box->x2 - box->x1, box->y2 - box->y1};
+}
+
+/* The window whose background applies to this one: itself, or for
+ * ParentRelative the nearest ancestor with its own. tileOrigin, when given,
+ * receives that ancestor's origin in the window's coordinates.
+ */
+const WindowStruct *windowBackgroundSource(Window window,
+                                           SDL_Point *tileOrigin);
 void invalidateVisibleRegionForTopLevel(Window window);
 
 /* Tear down a window's renderer. Every per-renderer texture cache (put-image

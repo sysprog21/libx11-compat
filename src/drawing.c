@@ -86,7 +86,9 @@ static SDL_atomic_t coalesceDeadlineLoNs = {0};
  */
 #define COALESCE_CLIENT_REPAINT_MAX_MS 150
 
-static Bool getDrawableSize(Drawable drawable, int *width, int *height);
+static Bool paintWindowBackground(SDL_Renderer *renderer,
+                                  Window w,
+                                  pixman_region32_t *region);
 
 /* Rectangles produced by scan-converting a polygon or an arc. Non-solid fill
  * styles are painted from the span list in one batch so the stipple and tile
@@ -98,10 +100,18 @@ typedef struct {
     int clipX1, clipX2; /* inclusive column bounds applied on append */
     Bool failed;
 } SpanList;
+static Bool drawPixelsRasterOp(SDL_Renderer *renderer,
+                               GC gc,
+                               Drawable d,
+                               const Uint32 *pixels,
+                               const SDL_Rect *dest);
+static Bool fillRectsWithPixel(SDL_Renderer *renderer,
+                               GC gc,
+                               Drawable d,
+                               const SDL_Rect *rects,
+                               int count,
+                               const GraphicContext *paint);
 static Bool tileFillUsable(Display *display, Drawable d, GC gc);
-static void resolveWindowBackground(Window window,
-                                    Pixmap *backgroundPixmap,
-                                    unsigned long *backgroundColor);
 
 /* Forward-defined here so callers earlier in the file (the shape-mask
  * snapshot/composite helpers) can stack-allocate a ShapeMaskView. The
@@ -206,6 +216,7 @@ static Bool presentWasmOverlayToHost(Window overlay,
         0, srcW, srcH, 32, SDL_PIXELFORMAT_RGBA8888);
     if (!staging)
         return False;
+    SDL_SetSurfaceBlendMode(staging, SDL_BLENDMODE_NONE);
     SDL_Texture *prevTarget = SDL_GetRenderTarget(screen);
     if (SDL_SetRenderTarget(screen, child->sdlTexture) != 0 ||
         SDL_RenderReadPixels(screen, &src, SDL_PIXELFORMAT_RGBA8888,
@@ -452,12 +463,7 @@ static int buildPresentDirtyRects(WindowStruct *child,
             pixman_box32_t *boxes =
                 pixman_region32_rectangles(&child->dirty, NULL);
             for (int b = 0; b < rn; b++) {
-                SDL_Rect r = {
-                    .x = boxes[b].x1,
-                    .y = boxes[b].y1,
-                    .w = boxes[b].x2 - boxes[b].x1,
-                    .h = boxes[b].y2 - boxes[b].y1,
-                };
+                SDL_Rect r = boxRect(&boxes[b]);
                 if (!SDL_IntersectRect(&r, bounds, &r))
                     continue;
                 out[nrects++] = r;
@@ -978,6 +984,8 @@ static Bool presentWindowAccelerated(Window win,
             child->presentTexH = 0;
             return False;
         }
+        /* SDL3 blends by default; a depth-32 window can hold zero alpha. */
+        SDL_SetTextureBlendMode(child->presentTexture, SDL_BLENDMODE_NONE);
         child->presentTexW = bw;
         child->presentTexH = bh;
 
@@ -1160,9 +1168,10 @@ static Bool presentWindowAccelerated(Window win,
      * rewritten on monitor moves, so a creation-time mode would go stale.
      */
 #if defined(LIBX11_COMPAT_SDL3) || SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(child->presentTexture, integerScalePresent
-                                                       ? XC_SCALEMODE_NEAREST
-                                                       : XC_SCALEMODE_LINEAR);
+    if (compatSdlAtLeast(2, 0, 12))
+        SDL_SetTextureScaleMode(
+            child->presentTexture,
+            integerScalePresent ? XC_SCALEMODE_NEAREST : XC_SCALEMODE_LINEAR);
 #endif
     if (SDL_RenderCopy(child->presentRenderer, child->presentTexture, NULL,
                        &dstCopy) != 0) {
@@ -1435,6 +1444,7 @@ void drawWindowDataToScreen()
                 0, source.w, source.h, 32, SDL_PIXELFORMAT_RGBA8888);
             if (!staging)
                 continue;
+            SDL_SetSurfaceBlendMode(staging, SDL_BLENDMODE_NONE);
             uint64_t readStart = monotonicNowNs();
             int readRc =
                 SDL_RenderReadPixels(screen, &source, SDL_PIXELFORMAT_RGBA8888,
@@ -1594,6 +1604,7 @@ void drawWindowDataToScreen()
                     readRc = -1;
                     break;
                 }
+                SDL_SetSurfaceBlendMode(staging, SDL_BLENDMODE_NONE);
                 int rc = SDL_RenderReadPixels(screen, &rects[r], readFmt,
                                               staging->pixels, staging->pitch);
                 if (rc == 0) {
@@ -1850,6 +1861,10 @@ static Bool drawableTopLevelRect(Drawable drawable,
 #define TEXT_STAMP_CAPACITY 256
 
 typedef struct {
+    /* What was drawn to: a parent's clipped text must not stand in for the same
+     * text in a child that covers it.
+     */
+    Drawable drawable;
     Window topWindow;
     SDL_Rect topRect;
     Font fontXid;
@@ -1956,8 +1971,8 @@ Bool textStampLookup(Drawable drawable,
     textStampLock();
     for (int i = 0; i < TEXT_STAMP_CAPACITY; i++) {
         TextStampEntry *e = &textStamps[i];
-        if (!e->inUse || e->topWindow != topWindow || e->fontXid != fontXid ||
-            e->foreground != foreground)
+        if (!e->inUse || e->drawable != drawable || e->topWindow != topWindow ||
+            e->fontXid != fontXid || e->foreground != foreground)
             continue;
         if (e->topRect.x != topRect.x || e->topRect.y != topRect.y ||
             e->topRect.w != topRect.w || e->topRect.h != topRect.h)
@@ -2008,6 +2023,7 @@ void textStampRecord(Drawable drawable,
     }
     if (textStamps[slot].inUse)
         textStampEvict(&textStamps[slot]);
+    textStamps[slot].drawable = drawable;
     textStamps[slot].topWindow = topWindow;
     textStamps[slot].topRect = topRect;
     textStamps[slot].fontXid = fontXid;
@@ -2176,9 +2192,9 @@ SDL_Renderer *getWindowRenderer(Window window)
         SDL_Texture *prevTarget = SDL_GetRenderTarget(renderer);
         SDL_Texture *initTarget = GET_WINDOW_STRUCT(drawWindow)->sdlTexture;
         SDL_SetRenderTarget(renderer, initTarget);
-        Pixmap backgroundPixmap = None;
-        unsigned long bg = 0;
-        resolveWindowBackground(drawWindow, &backgroundPixmap, &bg);
+        Uint32 bg = drawablePixel(
+            drawWindow,
+            windowBackgroundSource(drawWindow, NULL)->backgroundColor);
         SDL_SetRenderDrawColor(
             renderer, GET_RED_FROM_COLOR(bg), GET_GREEN_FROM_COLOR(bg),
             GET_BLUE_FROM_COLOR(bg), GET_ALPHA_FROM_COLOR(bg));
@@ -2360,36 +2376,20 @@ SDL_Surface *getRenderSurfaceRect(SDL_Renderer *renderer,
 
 unsigned long x11compat_pixmap_readback_reads = 0;
 
-/* GET_RENDERER binds a pixmap as a render target for both draws and source
- * readbacks (XCopyArea, XShape), so this over-approximates: a source read of a
- * pixmap also dirties its cache. That never returns stale pixels, it only drops
- * the cache after read-only use. Routing those source reads through
- * getPixmapSurfaceRect would recover the caching, but the win is confined to
- * apps that interleave XCopyArea-from-pixmap with XGetImage-of-the-same-pixmap,
- * so it is left out until a workload asks for it. Access is unguarded, matching
- * the single-threaded SDL renderer path the rest of the drawing code assumes.
- * Live stipple stamps across all pixmaps. Lets
- * invalidateStippleStampsForRenderer skip the resource-table sweep on window
- * teardown when nothing stippled, which is every app that is not Magic.
- * Single-threaded SDL path, so no locking.
- */
-static int liveStippleStampCount = 0;
+/* Pixmaps with a cached stipple stamp, freed ones a GC still holds included. */
+static PixmapStruct *stampedPixmaps = NULL;
 
 void freePixmapStippleStamp(PixmapStruct *pixmap)
 {
     if (!pixmap || !pixmap->stippleStamp)
         return;
+    PixmapStruct **link = &stampedPixmaps;
+    while (*link != pixmap)
+        link = &(*link)->nextStamped;
+    *link = pixmap->nextStamped;
     SDL_DestroyTexture(pixmap->stippleStamp);
     pixmap->stippleStamp = NULL;
     pixmap->stampRenderer = NULL;
-    liveStippleStampCount--;
-}
-
-static void dropStampIfRenderer(void *data, void *ctx)
-{
-    PixmapStruct *pixmap = data;
-    if (pixmap && pixmap->stampRenderer == (SDL_Renderer *) ctx)
-        freePixmapStippleStamp(pixmap);
 }
 
 /* A stipple stamp texture is created on the renderer of whatever drawable last
@@ -2402,9 +2402,13 @@ static void dropStampIfRenderer(void *data, void *ctx)
  */
 void invalidateStippleStampsForRenderer(SDL_Renderer *renderer)
 {
-    if (!renderer || liveStippleStampCount == 0)
+    if (!renderer)
         return;
-    forEachXidResourceOfType(PIXMAP, dropStampIfRenderer, renderer);
+    for (PixmapStruct *pixmap = stampedPixmaps, *next; pixmap; pixmap = next) {
+        next = pixmap->nextStamped;
+        if (pixmap->stampRenderer == renderer)
+            freePixmapStippleStamp(pixmap);
+    }
 }
 
 void (*glxBeforePixmapWriteHook)(Drawable drawable) = NULL;
@@ -2568,9 +2572,9 @@ static SDL_Surface *readPixmapRectUncached(PixmapStruct *pixmap,
     return out;
 }
 
-SDL_Surface *getPixmapSurfaceRect(Pixmap pixmap, const SDL_Rect *source)
+static SDL_Surface *pixmapSurfaceRect(PixmapStruct *pixmapStruct,
+                                      const SDL_Rect *source)
 {
-    PixmapStruct *pixmapStruct = GET_PIXMAP_STRUCT(pixmap);
     if (!pixmapStruct || !source || source->w <= 0 || source->h <= 0)
         return NULL;
 
@@ -2609,6 +2613,11 @@ SDL_Surface *getPixmapSurfaceRect(Pixmap pixmap, const SDL_Rect *source)
         SDL_BlitSurface(cache, &clipped, out, &dst);
     }
     return out;
+}
+
+SDL_Surface *getPixmapSurfaceRect(Pixmap pixmap, const SDL_Rect *source)
+{
+    return pixmapSurfaceRect(GET_PIXMAP_STRUCT(pixmap), source);
 }
 
 
@@ -2724,21 +2733,39 @@ Bool applyShapeMaskOverDrawnRect(Drawable d,
     return ok;
 }
 
-/* Returns the cached visible region for "d" along with its rect count.
+/* While a copy whose source is not one rectangle draws, the only part of its
+ * destination it may touch.
+ */
+static struct {
+    Drawable dest;
+    pixman_region32_t *region;
+} copyClip;
+
+/* Returns the cached region "gc" may draw in "d" along with its rect count.
  *   - (NULL, 1): "d" is None or a pixmap, so no sibling occlusion applies.
  *   - (&region, N): "d" is a window; the region holds N >= 1 visible rects
  *     (top-levels see their full frame as one rect).
  *   - (&region, 0): "d" is a window fully covered by higher-stacked siblings;
  *     the caller must skip drawing.
+ * Under an active copyClip, that region instead, for a pixmap too.
  */
-static const pixman_region32_t *drawableVisibleRegion(Drawable d,
-                                                      int *visCountOut)
+static const pixman_region32_t *drawableRegion(Drawable d,
+                                               GC gc,
+                                               int *visCountOut)
 {
+    if (copyClip.region && copyClip.dest == d) {
+        *visCountOut = pixman_region32_n_rects(copyClip.region);
+        return copyClip.region;
+    }
     if (d == None || !IS_TYPE(d, WINDOW)) {
         *visCountOut = 1;
         return NULL;
     }
-    const pixman_region32_t *region = ensureVisibleRegion(d);
+    GraphicContext *gContext = gc ? GET_GC(gc) : NULL;
+    const pixman_region32_t *region =
+        gContext && gContext->subWindowMode == IncludeInferiors
+            ? ensureVisibleRegion(d)
+            : ensureUnobscuredRegion(d);
     if (!region) {
         *visCountOut = 1;
         return NULL;
@@ -2747,163 +2774,13 @@ static const pixman_region32_t *drawableVisibleRegion(Drawable d,
     return region;
 }
 
-void invalidatePrimitiveClipCache(void)
-{
-    /* No-op kept as a stable exported symbol so window-internal.c can
-     * unconditionally call this from invalidateVisibleRegionSubtree. The
-     * previous primitive-clip cache was rolled back after benchmarks showed no
-     * net win.
-     */
-}
-
-/* Cartesian product of GC-clip and visible-region rect counts, capped at
- * INT_MAX in int64_t. A shape-fragmented visible region multiplied by a long GC
- * clip list can otherwise wrap negative and either skip drawing entirely or
- * desynchronize the gcIdx / visIdx decode below.
- */
-static int cappedClipIterationCount(int gcCount, int visCount)
-{
-    return clampToInt((int64_t) gcCount * (int64_t) visCount);
-}
-
-int getGcClipIterationCount(GC gc, Drawable d)
-{
-    int gcCount = 1;
-    if (gc) {
-        GraphicContext *gContext = GET_GC(gc);
-        if (gContext && gContext->clipRectanglesSet) {
-            if (gContext->clipRectCount <= 0)
-                return 0;
-            gcCount = gContext->clipRectCount;
-        }
-    }
-    int visCount = 1;
-    (void) drawableVisibleRegion(d, &visCount);
-    if (visCount <= 0)
-        return 0;
-    return cappedClipIterationCount(gcCount, visCount);
-}
-
-/* Centralize the graphics-exposures lookup so every XCopyArea exit path
- * tolerates a NULL gc the same way the clip helpers already do.
- */
+/* XCopyArea tolerates a NULL gc, like the clip helpers. */
 static Bool gcWantsGraphicsExposures(GC gc)
 {
     if (!gc)
         return False;
     GraphicContext *gContext = GET_GC(gc);
     return gContext ? gContext->graphicsExposures : False;
-}
-
-static Bool rectInsideDrawable(Drawable drawable, const SDL_Rect *rect)
-{
-    if (!rect)
-        return False;
-    int width = 0;
-    int height = 0;
-    if (!getDrawableSize(drawable, &width, &height))
-        return False;
-    return rect->x >= 0 && rect->y >= 0 && rect->w >= 0 && rect->h >= 0 &&
-           rect->x <= width && rect->y <= height &&
-           rect->w <= width - rect->x && rect->h <= height - rect->y;
-}
-
-static Bool clipCopyAreaRects(Drawable src,
-                              Drawable dest,
-                              int srcX,
-                              int srcY,
-                              unsigned int width,
-                              unsigned int height,
-                              int destX,
-                              int destY,
-                              SDL_Rect *srcOut,
-                              SDL_Rect *destOut)
-{
-    int srcWidth = 0, srcHeight = 0, destWidth = 0, destHeight = 0;
-    if (!getDrawableSize(src, &srcWidth, &srcHeight) ||
-        !getDrawableSize(dest, &destWidth, &destHeight))
-        return False;
-
-    SDL_Rect requestedDest = {destX, destY, (int) width, (int) height};
-    SDL_Rect destBounds = {0, 0, destWidth, destHeight};
-    SDL_Rect clippedDest;
-    if (!SDL_IntersectRect(&requestedDest, &destBounds, &clippedDest))
-        return False;
-
-    SDL_Rect shiftedSrc = {
-        .x = srcX + (clippedDest.x - destX),
-        .y = srcY + (clippedDest.y - destY),
-        .w = clippedDest.w,
-        .h = clippedDest.h,
-    };
-    SDL_Rect srcBounds = {0, 0, srcWidth, srcHeight};
-    SDL_Rect clippedSrc;
-    if (!SDL_IntersectRect(&shiftedSrc, &srcBounds, &clippedSrc))
-        return False;
-
-    clippedDest.x += clippedSrc.x - shiftedSrc.x;
-    clippedDest.y += clippedSrc.y - shiftedSrc.y;
-    clippedDest.w = clippedSrc.w;
-    clippedDest.h = clippedSrc.h;
-    *srcOut = clippedSrc;
-    *destOut = clippedDest;
-    return clippedSrc.w > 0 && clippedSrc.h > 0;
-}
-
-static void postCopyAreaExposure(Display *display,
-                                 Drawable src,
-                                 Drawable dest,
-                                 GC gc,
-                                 const SDL_Rect *srcRect,
-                                 const SDL_Rect *requestedDestRect,
-                                 const SDL_Rect *copiedDestRect)
-{
-    if (!gcWantsGraphicsExposures(gc))
-        return;
-    if (rectInsideDrawable(src, srcRect)) {
-        postEvent(display, dest, NoExpose, X_CopyArea, 0);
-        return;
-    }
-    int destWidth = 0, destHeight = 0;
-    SDL_Rect destBounds;
-    SDL_Rect visibleDest;
-    if (!getDrawableSize(dest, &destWidth, &destHeight))
-        return;
-    destBounds = (SDL_Rect) {0, 0, destWidth, destHeight};
-    if (!SDL_IntersectRect(requestedDestRect, &destBounds, &visibleDest))
-        return;
-
-    SDL_Rect expose[4];
-    size_t exposeCount = 0;
-    if (!copiedDestRect) {
-        expose[exposeCount++] = visibleDest;
-    } else {
-        SDL_Rect copied;
-        if (!SDL_IntersectRect(copiedDestRect, &visibleDest, &copied)) {
-            expose[exposeCount++] = visibleDest;
-        } else {
-            if (copied.y > visibleDest.y)
-                expose[exposeCount++] =
-                    (SDL_Rect) {visibleDest.x, visibleDest.y, visibleDest.w,
-                                copied.y - visibleDest.y};
-            if (copied.y + copied.h < visibleDest.y + visibleDest.h)
-                expose[exposeCount++] = (SDL_Rect) {
-                    visibleDest.x, copied.y + copied.h, visibleDest.w,
-                    visibleDest.y + visibleDest.h - (copied.y + copied.h)};
-            if (copied.x > visibleDest.x)
-                expose[exposeCount++] =
-                    (SDL_Rect) {visibleDest.x, copied.y,
-                                copied.x - visibleDest.x, copied.h};
-            if (copied.x + copied.w < visibleDest.x + visibleDest.w)
-                expose[exposeCount++] = (SDL_Rect) {
-                    copied.x + copied.w, copied.y,
-                    visibleDest.x + visibleDest.w - (copied.x + copied.w),
-                    copied.h};
-        }
-    }
-    for (size_t i = 0; i < exposeCount; i++)
-        postEvent(display, dest, GraphicsExpose, &expose[i], exposeCount - i,
-                  X_CopyArea, 0);
 }
 
 void setRendererDrawableClip(SDL_Renderer *renderer, const SDL_Rect *clip)
@@ -2923,101 +2800,172 @@ void setRendererDrawableClip(SDL_Renderer *renderer, const SDL_Rect *clip)
     SDL_RenderSetClipRect(renderer, clip);
 }
 
-Bool setGcClipForIteration(SDL_Renderer *renderer,
-                           GC gc,
-                           int iteration,
-                           Drawable d)
+/* Where gc may draw in d, within bounds: its clip, the drawable's own and the
+ * windows above, as disjoint boxes sorted by row. The caller frees out, unless
+ * this returns False for lack of memory.
+ */
+static Bool gcClipRegion(SDL_Renderer *renderer,
+                         GC gc,
+                         Drawable d,
+                         const SDL_Rect *bounds,
+                         pixman_region32_t *out)
 {
-    if (!renderer)
-        return False;
-
-    GraphicContext *gContext = gc ? GET_GC(gc) : NULL;
-    Bool hasGcClip = gContext && gContext->clipRectanglesSet;
-    int gcCount = 1;
-    if (hasGcClip) {
-        if (gContext->clipRectCount <= 0)
-            return False;
-        gcCount = gContext->clipRectCount;
-    }
-
-    int visCount = 1;
-    const pixman_region32_t *region = drawableVisibleRegion(d, &visCount);
-    if (visCount <= 0)
-        return False;
-
-    /* The bounds check must agree with the cap reported by
-     * getGcClipIterationCount; visIdx / gcIdx stay safe because the caller only
-     * iterates up to that returned int.
-     */
-    int total = cappedClipIterationCount(gcCount, visCount);
-    if (iteration < 0 || iteration >= total)
-        return False;
-
-    int visIdx = iteration / gcCount;
-    int gcIdx = iteration % gcCount;
-
-    /* The gc clip slot determines the starting rect: an explicit gc clip rect
-     * when one is installed, otherwise the parent-chain drawable clip pushed by
-     * getWindowRenderer. When neither source is present, the fallback uses the
-     * whole renderer target so the subsequent sibling-region intersect still
-     * produces a meaningful rect.
-     */
-    SDL_Rect clip;
-    if (hasGcClip) {
-        XRectangle *source = &gContext->clipRects[gcIdx];
-        if (source->width == 0 || source->height == 0)
-            return False;
-        clip.x = gContext->clipOriginX + source->x;
-        clip.y = gContext->clipOriginY + source->y;
-        clip.w = source->width;
-        clip.h = source->height;
-    } else if (rendererDrawableClip.valid &&
-               rendererDrawableClip.renderer == renderer) {
-        clip = rendererDrawableClip.clip;
-    } else {
-        SDL_RenderGetViewport(renderer, &clip);
-        clip.x = 0;
-        clip.y = 0;
-    }
-
-    if (hasGcClip && rendererDrawableClip.valid &&
+    SDL_Rect base;
+    if (rendererDrawableClip.valid &&
         rendererDrawableClip.renderer == renderer) {
-        if (!SDL_IntersectRect(&clip, &rendererDrawableClip.clip, &clip))
-            return False;
+        base = rendererDrawableClip.clip;
+    } else {
+        SDL_RenderGetViewport(renderer, &base);
+        base.x = base.y = 0;
+    }
+    int visCount = 1;
+    const pixman_region32_t *visible = drawableRegion(d, gc, &visCount);
+    if (visCount <= 0 || !SDL_IntersectRect(&base, bounds, &base)) {
+        pixman_region32_init(out);
+        return True;
     }
 
-    /* Sibling occlusion: drop any pixels that would have landed under a
-     * higher-stacked sibling on the same parent (or any ancestor's higher
-     * sibling). Pixmaps and the (NULL, 1) fallback above leave "region" NULL,
-     * so this branch is a no-op for them.
-     */
-    if (region && visIdx < visCount) {
-        pixman_box32_t *boxes =
-            pixman_region32_rectangles((pixman_region32_t *) region, NULL);
-        pixman_box32_t b = boxes[visIdx];
-        SDL_Rect visRect = {
-            .x = b.x1,
-            .y = b.y1,
-            .w = b.x2 - b.x1,
-            .h = b.y2 - b.y1,
-        };
-        if (visRect.w <= 0 || visRect.h <= 0)
+    const GraphicContext *gContext = gc ? GET_GC(gc) : NULL;
+    if (gContext && gContext->clipRectanglesSet) {
+        enum { INLINE_BOXES = 16 };
+        pixman_box32_t inlineBoxes[INLINE_BOXES], *boxes = inlineBoxes;
+        int used = 0;
+        if (gContext->clipRectCount > INLINE_BOXES) {
+            boxes = malloc((size_t) gContext->clipRectCount * sizeof(*boxes));
+            if (!boxes)
+                return False;
+        }
+        for (int i = 0; i < gContext->clipRectCount; i++) {
+            const SDL_Rect *source = &gContext->clipRects[i];
+            int64_t left = (int64_t) gContext->clipOriginX + source->x;
+            int64_t top = (int64_t) gContext->clipOriginY + source->y;
+            int64_t right = MIN(left + source->w, base.x + base.w);
+            int64_t bottom = MIN(top + source->h, base.y + base.h);
+            left = MAX(left, base.x);
+            top = MAX(top, base.y);
+            if (left < right && top < bottom)
+                boxes[used++] = (pixman_box32_t) {(int) left, (int) top,
+                                                  (int) right, (int) bottom};
+        }
+        Bool ok = pixman_region32_init_rects(out, boxes, used);
+        if (boxes != inlineBoxes)
+            free(boxes);
+        if (!ok)
             return False;
-        if (!SDL_IntersectRect(&clip, &visRect, &clip))
-            return False;
+    } else {
+        pixman_region32_init_rect(out, base.x, base.y, (unsigned int) base.w,
+                                  (unsigned int) base.h);
     }
-
-    return SDL_RenderSetClipRect(renderer, &clip) == 0 ? True : False;
+    if (visible &&
+        !pixman_region32_intersect(out, out, (pixman_region32_t *) visible)) {
+        pixman_region32_fini(out);
+        return False;
+    }
+    return True;
 }
 
-void clearRendererClip(SDL_Renderer *renderer)
+typedef Bool (*PaintRects)(SDL_Renderer *renderer,
+                           const SDL_Rect *rects,
+                           int count,
+                           const void *context);
+
+/* Paint rects under the GC's clip. Each is cut on its own, in order, so where
+ * two overlap a raster op still applies twice. Leaving the clip to SDL would
+ * mean painting once per clip rectangle.
+ */
+static Bool paintClipped(SDL_Renderer *renderer,
+                         GC gc,
+                         Drawable d,
+                         const SDL_Rect *rects,
+                         int count,
+                         PaintRects paint,
+                         const void *context)
 {
-    if (!renderer)
-        return;
-    if (rendererDrawableClip.valid && rendererDrawableClip.renderer == renderer)
-        SDL_RenderSetClipRect(renderer, &rendererDrawableClip.clip);
-    else
-        SDL_RenderSetClipRect(renderer, NULL);
+    /* Enough that a raster op, which reads back per batch, rarely needs two. */
+    enum { FIRST_PIECES = 256, MOST_PIECES = 1 << 18 };
+    if (count <= 0)
+        return True;
+
+    /* In 64 bits, and kept to where any drawable is: the union of far-off rects
+     * can be wider than an int.
+     */
+    const int64_t limit = 1 << 28;
+    int64_t left = limit, top = limit, farX = -limit, farY = -limit;
+    for (int i = 0; i < count; i++) {
+        left = MIN(left, rects[i].x);
+        top = MIN(top, rects[i].y);
+        farX = MAX(farX, (int64_t) rects[i].x + rects[i].w);
+        farY = MAX(farY, (int64_t) rects[i].y + rects[i].h);
+    }
+    left = MAX(left, -limit);
+    top = MAX(top, -limit);
+    farX = MIN(farX, limit);
+    farY = MIN(farY, limit);
+    if (left >= farX || top >= farY)
+        return True;
+    SDL_Rect bounds = {(int) left, (int) top, (int) (farX - left),
+                       (int) (farY - top)};
+    pixman_region32_t region;
+    if (!gcClipRegion(renderer, gc, d, &bounds, &region))
+        return False;
+    int boxCount;
+    const pixman_box32_t *boxes =
+        pixman_region32_rectangles(&region, &boxCount);
+    Bool ok = True;
+    if (boxCount == 1 && boxes->x1 == bounds.x && boxes->y1 == bounds.y &&
+        boxes->x2 - boxes->x1 == bounds.w &&
+        boxes->y2 - boxes->y1 == bounds.h) {
+        ok = paint(renderer, rects, count, context);
+        boxCount = 0;
+    }
+
+    SDL_Rect *pieces = NULL;
+    int used = 0, capacity = 0;
+    for (int i = 0; boxCount && i < count; i++) {
+        int64_t right = (int64_t) rects[i].x + rects[i].w;
+        int64_t bottom = (int64_t) rects[i].y + rects[i].h;
+        /* The first box that ends below the top of the rect. */
+        int low = 0, high = boxCount;
+        while (low < high) {
+            int middle = low + (high - low) / 2;
+            if (boxes[middle].y2 > rects[i].y)
+                high = middle;
+            else
+                low = middle + 1;
+        }
+        for (int b = low; b < boxCount && boxes[b].y1 < bottom; b++) {
+            int x1 = MAX(rects[i].x, boxes[b].x1);
+            int x2 = (int) MIN(right, boxes[b].x2);
+            if (x1 >= x2)
+                continue;
+            if (used == capacity) {
+                int grown = capacity ? 2 * capacity : FIRST_PIECES;
+                SDL_Rect *more =
+                    grown <= MOST_PIECES
+                        ? realloc(pieces, (size_t) grown * sizeof(*pieces))
+                        : NULL;
+                if (more) {
+                    pieces = more;
+                    capacity = grown;
+                } else if (used) {
+                    ok = paint(renderer, pieces, used, context) && ok;
+                    used = 0;
+                } else {
+                    ok = False;
+                    boxCount = 0;
+                    break;
+                }
+            }
+            int y1 = MAX(rects[i].y, boxes[b].y1);
+            int y2 = (int) MIN(bottom, boxes[b].y2);
+            pieces[used++] = (SDL_Rect) {x1, y1, x2 - x1, y2 - y1};
+        }
+    }
+    if (used)
+        ok = paint(renderer, pieces, used, context) && ok;
+    free(pieces);
+    pixman_region32_fini(&region);
+    return ok;
 }
 
 static struct {
@@ -3028,19 +2976,15 @@ static struct {
     unsigned long color;
 } lastDrawState;
 
-void applySdlDrawState(SDL_Renderer *renderer, GC gc, unsigned long color)
+void applySdlDrawState(SDL_Renderer *renderer,
+                       Drawable d,
+                       GC gc,
+                       unsigned long pixel)
 {
     if (!renderer)
         return;
 
-    /* Core X11 pixels have no alpha; the upper byte is conventionally zero
-     * (e.g., BlackPixel = 0x00000000, WhitePixel = 0x00FFFFFF). SDL2 treats
-     * alpha=0 as fully transparent, so passing those pixels through verbatim
-     * makes everything drawn with the default GC foreground invisible. Promote
-     * at the single entry point so every primitive routed through
-     * applySdlDrawState() inherits the fix.
-     */
-    color = colorWithOpaqueDefault(color);
+    unsigned long color = drawablePixel(d, pixel);
 
     GraphicContext *gContext = gc ? GET_GC(gc) : NULL;
     unsigned long generation = gContext ? gContext->generation : 0;
@@ -3073,310 +3017,7 @@ void invalidateSdlDrawStateCache(void)
     lastDrawState.valid = False;
 }
 
-static void repaintMappedChildrenInRect(Display *display,
-                                        Drawable drawable,
-                                        const SDL_Rect *rect)
-{
-    if (rect && IS_TYPE(drawable, WINDOW))
-        postExposeEventsForMappedChildren(display, drawable, rect, 1);
-    presentDrawableRectIfVisible(drawable, rect);
-}
-
-static int compareInts(const void *a, const void *b)
-{
-    int lhs = *(const int *) a;
-    int rhs = *(const int *) b;
-    return (lhs > rhs) - (lhs < rhs);
-}
-
-/* Splits and removals can produce more outputs than inputs at any given index,
- * so the helper cannot write back into "segments" in place: a write to
- * segments[outCount] when outCount > i would overwrite an unread input segment.
- * Output through a caller-provided scratch buffer sized for the worst case
- * (every segment splits in two), then copy back.
- */
-static void subtractSegment(SDL_Rect *segments,
-                            SDL_Rect *scratch,
-                            int *segmentCount,
-                            int removeX1,
-                            int removeX2)
-{
-    int outCount = 0;
-    int count = *segmentCount;
-    for (int i = 0; i < count; i++) {
-        /* Extents in int64 so a segment near INT_MAX cannot wrap when width is
-         * added. Width differences are clamped back into int before writing
-         * into SDL_Rect.w (caller-side checks guarantee the post-clamp values
-         * are well-formed).
-         */
-        int64_t segX1 = segments[i].x;
-        int64_t segX2 = (int64_t) segments[i].x + (int64_t) segments[i].w;
-        if ((int64_t) removeX2 <= segX1 || (int64_t) removeX1 >= segX2) {
-            scratch[outCount++] = segments[i];
-            continue;
-        }
-        if ((int64_t) removeX1 > segX1) {
-            int64_t w = (int64_t) removeX1 - segX1;
-            if (w > INT_MAX)
-                w = INT_MAX;
-            scratch[outCount++] = (SDL_Rect) {
-                .x = (int) segX1,
-                .y = segments[i].y,
-                .w = (int) w,
-                .h = segments[i].h,
-            };
-        }
-        if ((int64_t) removeX2 < segX2) {
-            int64_t w = segX2 - (int64_t) removeX2;
-            if (w > INT_MAX)
-                w = INT_MAX;
-            scratch[outCount++] = (SDL_Rect) {
-                .x = removeX2,
-                .y = segments[i].y,
-                .w = (int) w,
-                .h = segments[i].h,
-            };
-        }
-    }
-    if (outCount > 0)
-        memcpy(segments, scratch, sizeof(SDL_Rect) * (size_t) outCount);
-    *segmentCount = outCount;
-}
-
-/* exceptChild, when not None, is a mapped child of window whose area must NOT
- * be clipped out of the fill. This is for clearing a moved child's vacated
- * footprint: child windows share the top-level backing, so a child's old pixels
- * physically remain in the parent backing after it moves. When the old and new
- * footprints overlap, the ordinary clip-by-children would protect the child at
- * its new position and leave those stale overlap pixels behind (a ghost). The
- * mover repaints its new footprint immediately afterward, so filling across it
- * here is safe.
- */
-static Bool renderFillRectClipByChildren(SDL_Renderer *renderer,
-                                         Window window,
-                                         const SDL_Rect *rect,
-                                         Window exceptChild)
-{
-    if (!renderer || !rect || rect->w <= 0 || rect->h <= 0)
-        return True;
-    if (!IS_TYPE(window, WINDOW) ||
-        GET_WINDOW_STRUCT(window)->children.length == 0) {
-        return SDL_RenderFillRect(renderer, rect) == 0 ? True : False;
-    }
-
-    WindowStruct *parent = GET_WINDOW_STRUCT(window);
-    size_t childCount = parent->children.length;
-
-    /* Bound the allocation so a pathological window tree can't wrap the malloc
-     * size and bypass the OOM guard.
-     */
-    size_t childLimit = SIZE_MAX / sizeof(SDL_Rect) / 4;
-    if (childCount > childLimit)
-        return SDL_RenderFillRect(renderer, rect) == 0 ? True : False;
-    int *edges = malloc(sizeof(int) * (childCount * 2 + 2));
-    SDL_Rect *segments = malloc(sizeof(SDL_Rect) * (childCount + 1));
-    SDL_Rect *segScratch = malloc(sizeof(SDL_Rect) * (childCount + 1) * 2);
-    if (!edges || !segments || !segScratch) {
-        free(edges);
-        free(segments);
-        free(segScratch);
-        return SDL_RenderFillRect(renderer, rect) == 0 ? True : False;
-    }
-
-    /* Compute rect extents in int64_t so a rect at the int range cannot wrap
-     * before clamping.
-     */
-    int64_t rectX1_64 = rect->x;
-    int64_t rectX2_64 = (int64_t) rect->x + (int64_t) rect->w;
-    int64_t rectY2_64 = (int64_t) rect->y + (int64_t) rect->h;
-    if (rectX2_64 > INT_MAX)
-        rectX2_64 = INT_MAX;
-    if (rectY2_64 > INT_MAX)
-        rectY2_64 = INT_MAX;
-    int rectY2 = (int) rectY2_64;
-
-    int edgeCount = 0;
-    edges[edgeCount++] = rect->y;
-    edges[edgeCount++] = rectY2;
-    Window *children = GET_CHILDREN(window);
-    for (size_t i = 0; i < childCount; i++) {
-        Window child = children[i];
-        if (child == None || !IS_TYPE(child, WINDOW))
-            continue;
-        if (exceptChild != None && child == exceptChild)
-            continue;
-        WindowStruct *childStruct = GET_WINDOW_STRUCT(child);
-        if (childStruct->inputOnly || childStruct->mapState != Mapped)
-            continue;
-        SDL_Rect childRect = {
-            .x = childStruct->x,
-            .y = childStruct->y,
-            .w = clampToInt(childStruct->w),
-            .h = clampToInt(childStruct->h),
-        };
-        SDL_Rect overlap;
-        if (!SDL_IntersectRect(rect, &childRect, &overlap))
-            continue;
-        int64_t overlapY2 = (int64_t) overlap.y + (int64_t) overlap.h;
-        if (overlapY2 > INT_MAX)
-            overlapY2 = INT_MAX;
-        edges[edgeCount++] = overlap.y;
-        edges[edgeCount++] = (int) overlapY2;
-    }
-    qsort(edges, (size_t) edgeCount, sizeof(int), compareInts);
-
-    Bool ok = True;
-    for (int e = 0; e + 1 < edgeCount; e++) {
-        int bandY1 = edges[e], bandY2 = edges[e + 1];
-        if (bandY1 == bandY2)
-            continue;
-        int segmentCount = 1;
-        segments[0] = (SDL_Rect) {
-            .x = rect->x,
-            .y = bandY1,
-            .w = rect->w,
-            .h = bandY2 - bandY1,
-        };
-        for (size_t i = 0; i < childCount && segmentCount > 0; i++) {
-            Window child = children[i];
-            if (child == None || !IS_TYPE(child, WINDOW))
-                continue;
-            if (exceptChild != None && child == exceptChild)
-                continue;
-            WindowStruct *childStruct = GET_WINDOW_STRUCT(child);
-            if (childStruct->inputOnly || childStruct->mapState != Mapped)
-                continue;
-            int64_t childY1_64 = childStruct->y;
-            int64_t childY2_64 =
-                (int64_t) childStruct->y + (int64_t) clampToInt(childStruct->h);
-            if (childY2_64 <= bandY1 || childY1_64 >= bandY2)
-                continue;
-            int64_t childX1_64 = childStruct->x;
-            int64_t childX2_64 =
-                (int64_t) childStruct->x + (int64_t) clampToInt(childStruct->w);
-            if (childX2_64 <= rectX1_64 || childX1_64 >= rectX2_64)
-                continue;
-            if (childX1_64 < rectX1_64)
-                childX1_64 = rectX1_64;
-            if (childX2_64 > rectX2_64)
-                childX2_64 = rectX2_64;
-            subtractSegment(segments, segScratch, &segmentCount,
-                            (int) childX1_64, (int) childX2_64);
-        }
-        for (int i = 0; i < segmentCount; i++) {
-            if (segments[i].w <= 0 || segments[i].h <= 0)
-                continue;
-            if (SDL_RenderFillRect(renderer, &segments[i]) != 0)
-                ok = False;
-        }
-    }
-
-    free(edges);
-    free(segments);
-    free(segScratch);
-    return ok;
-}
-
-/* Initialize `region` to `rect` minus the areas covered by `window`'s mapped
- * InputOutput child windows: the X ClipByChildren geometry. InputOnly children
- * are invisible event targets and must not punch holes in parent drawing. The
- * layer flattens the window tree into one texture per top level, so any parent
- * draw that must not touch a visible child window subtracts the child rects
- * first (copies, stipple fills). Leaf windows have no mapped children, so the
- * region stays the full rect. Caller owns the region and must
- * pixman_region32_fini it.
- */
-static void childExcludedRegion(Window window,
-                                const SDL_Rect *rect,
-                                pixman_region32_t *region)
-{
-    regionInitRectSafe(region, rect->x, rect->y, (unsigned int) rect->w,
-                       (unsigned int) rect->h);
-    Window *children = GET_CHILDREN(window);
-    size_t childCount = GET_WINDOW_STRUCT(window)->children.length;
-    for (size_t i = 0; i < childCount; i++) {
-        Window child = children[i];
-        if (child == None || !IS_TYPE(child, WINDOW))
-            continue;
-        WindowStruct *childStruct = GET_WINDOW_STRUCT(child);
-        if (childStruct->inputOnly || childStruct->mapState != Mapped)
-            continue;
-        pixman_region32_t childRegion;
-        regionInitRectSafe(&childRegion, childStruct->x, childStruct->y,
-                           childStruct->w, childStruct->h);
-        pixman_region32_subtract(region, region, &childRegion);
-        pixman_region32_fini(&childRegion);
-    }
-}
-
-/* Copy srcTexture into a ClipByChildren window, skipping the regions covered by
- * mapped child windows. The layer flattens the window tree into one texture per
- * top level, so a plain copy of a parent's whole area (a Tk frame flushing its
- * double-buffer pixmap, say) overwrites the child widgets drawn into the same
- * texture; their repaint arrives later via an async Expose, so an intervening
- * present samples the erased gap and the window flashes blank. Subtracting the
- * child rects reproduces X ClipByChildren, which never writes child-window
- * pixels. Leaf windows collapse to a single copy.
- *
- * Returns 0 on success, -1 on an SDL error.
- */
-static int renderCopyClipByChildren(SDL_Renderer *renderer,
-                                    Window window,
-                                    SDL_Texture *texture,
-                                    const SDL_Rect *srcRect,
-                                    const SDL_Rect *destRect)
-{
-    /* Callers clamp destRect to the drawable before reaching here (XCopyArea
-     * rejects zero/overflow, clipCopyAreaRects clips to bounds). Guard anyway:
-     * a negative width/height would wrap to a huge unsigned extent and make
-     * pixman allocate an enormous region.
-     */
-    if (destRect->w <= 0 || destRect->h <= 0)
-        return 0;
-
-    /* A Pixmap destination has no children, so ClipByChildren collapses to a
-     * plain copy. Guard here because GET_WINDOW_STRUCT inside
-     * childExcludedRegion would reinterpret a PixmapStruct as a WindowStruct
-     * and read a garbage child count: XCopyArea into a double-buffer pixmap
-     * with a default GC (subWindowMode ClipByChildren) reaches this with a
-     * non-window drawable.
-     */
-    if (!IS_TYPE(window, WINDOW)) {
-        if (SDL_RenderCopy(renderer, texture, srcRect, destRect) != 0) {
-            LOG("SDL_RenderCopy failed in %s: %s\n", __func__, SDL_GetError());
-            return -1;
-        }
-        return 0;
-    }
-    pixman_region32_t region;
-    childExcludedRegion(window, destRect, &region);
-    int nRects = 0;
-    pixman_box32_t *boxes = pixman_region32_rectangles(&region, &nRects);
-    int rc = 0;
-    for (int i = 0; i < nRects; i++) {
-        SDL_Rect dst = {
-            boxes[i].x1,
-            boxes[i].y1,
-            boxes[i].x2 - boxes[i].x1,
-            boxes[i].y2 - boxes[i].y1,
-        };
-        SDL_Rect src = {
-            srcRect->x + (dst.x - destRect->x),
-            srcRect->y + (dst.y - destRect->y),
-            dst.w,
-            dst.h,
-        };
-        if (SDL_RenderCopy(renderer, texture, &src, &dst) != 0) {
-            LOG("SDL_RenderCopy failed in %s: %s\n", __func__, SDL_GetError());
-            rc = -1;
-            break;
-        }
-    }
-    pixman_region32_fini(&region);
-    return rc;
-}
-
-static Bool getDrawableSize(Drawable drawable, int *width, int *height)
+Bool getDrawableSize(Drawable drawable, int *width, int *height)
 {
     if (IS_TYPE(drawable, WINDOW)) {
         unsigned int w = 0, h = 0;
@@ -3397,10 +3038,10 @@ static Bool getDrawableSize(Drawable drawable, int *width, int *height)
 }
 
 /* Cap per-side stroke padding so the bbox arithmetic can't overflow signed int
- * when an X client passes an extreme lineWidth. SDL_Rect is signed int wide;
- * values larger than this practically can't draw anyway.
+ * when an X client passes an extreme lineWidth. This much covers every 16-bit
+ * coordinate from any other.
  */
-#define DAMAGE_PAD_CAP 16384
+#define DAMAGE_PAD_CAP 65536
 
 static int64_t arcStrokePad(GC gc)
 {
@@ -3454,6 +3095,17 @@ static SDL_Rect filledArcDamage(Drawable d,
     return arcDamageRect(x, y, w, h, 0);
 }
 
+/* The width of a square around an end point that holds the end of the line. The
+ * corners of a projecting cap reach further on a slanted line.
+ */
+static int lineEndWidth(const GraphicContext *gContext)
+{
+    int64_t width = gContext->lineWidth;
+    if (gContext->capStyle == CapProjecting)
+        width += (width + 1) / 2;
+    return (int) MIN(width, 2 * DAMAGE_PAD_CAP);
+}
+
 static SDL_Rect lineDamageRect(int x1, int y1, int x2, int y2, int lineWidth)
 {
     int64_t minX = x1 < x2 ? x1 : x2, minY = y1 < y2 ? y1 : y2;
@@ -3472,22 +3124,63 @@ static SDL_Rect lineDamageRect(int x1, int y1, int x2, int y2, int lineWidth)
     return rect;
 }
 
+/* Add the tip of the miter at a corner between two directions. */
+static void addMiterDamage(SDL_Rect *rect,
+                           SDL_Point corner,
+                           double ux,
+                           double uy,
+                           double vx,
+                           double vy,
+                           int lineWidth)
+{
+    double cosine = (ux * vx + uy * vy) / (hypot(ux, uy) * hypot(vx, vy));
+    double sine = sqrt(fmax(0.0, (1.0 + cosine) / 2.0));
+    /* Below 5.5 degrees, half the X miter limit, the corner is beveled. */
+    if (sine < 0.0958)
+        return;
+    int reach = (int) ceil(fmin(lineWidth / sine, 2.0 * DAMAGE_PAD_CAP));
+    SDL_Rect tip =
+        lineDamageRect(corner.x, corner.y, corner.x, corner.y, reach);
+    unionRect(rect, &tip, rect);
+}
+
 static SDL_Rect polylineDamageRect(const SDL_Point *points,
                                    int npoints,
-                                   int lineWidth)
+                                   const GraphicContext *gContext)
 {
+    int lineWidth = gContext->lineWidth, endWidth = lineEndWidth(gContext);
     SDL_Rect rect = lineDamageRect(points[0].x, points[0].y, points[1].x,
-                                   points[1].y, lineWidth);
+                                   points[1].y, endWidth);
     for (int i = 2; i < npoints; i++) {
         SDL_Rect segment = lineDamageRect(points[i - 1].x, points[i - 1].y,
-                                          points[i].x, points[i].y, lineWidth);
+                                          points[i].x, points[i].y, endWidth);
         unionRect(&rect, &segment, &rect);
     }
+    if (lineWidth < 1 || gContext->joinStyle != JoinMiter || npoints < 3)
+        return rect;
+    double firstX = 0, firstY = 0, lastX = 0, lastY = 0;
+    for (int i = 1; i < npoints; i++) {
+        double x = (double) points[i].x - points[i - 1].x;
+        double y = (double) points[i].y - points[i - 1].y;
+        if (x == 0 && y == 0)
+            continue;
+        if (lastX == 0 && lastY == 0) {
+            firstX = x;
+            firstY = y;
+        } else {
+            addMiterDamage(&rect, points[i - 1], lastX, lastY, x, y, lineWidth);
+        }
+        lastX = x;
+        lastY = y;
+    }
+    if ((lastX != 0 || lastY != 0) && points[0].x == points[npoints - 1].x &&
+        points[0].y == points[npoints - 1].y)
+        addMiterDamage(&rect, points[0], lastX, lastY, firstX, firstY,
+                       lineWidth);
     return rect;
 }
 
-static void repaintSegmentDamage(Display *display,
-                                 Drawable d,
+static void presentSegmentDamage(Drawable d,
                                  const XSegment *segments,
                                  int nsegments,
                                  int lineWidth)
@@ -3496,7 +3189,7 @@ static void repaintSegmentDamage(Display *display,
         SDL_Rect damage =
             lineDamageRect(segments[i].x1, segments[i].y1, segments[i].x2,
                            segments[i].y2, lineWidth);
-        repaintMappedChildrenInRect(display, d, &damage);
+        presentDrawableRectIfVisible(d, &damage);
     }
 }
 
@@ -3513,27 +3206,6 @@ static SDL_Rect segmentsUnionBbox(const XSegment *segments,
         unionRect(&bbox, &d_i, &bbox);
     }
     return bbox;
-}
-
-static void resolveWindowBackground(Window window,
-                                    Pixmap *backgroundPixmap,
-                                    unsigned long *backgroundColor)
-{
-    Pixmap pixmap = None;
-    unsigned long color = 0;
-    Window current = window;
-    while (current != None && IS_TYPE(current, WINDOW)) {
-        WindowStruct *windowStruct = GET_WINDOW_STRUCT(current);
-        pixmap = windowStruct->background;
-        color = windowStruct->backgroundColor;
-        if (pixmap != (Pixmap) ParentRelative)
-            break;
-        current = GET_PARENT(current);
-    }
-    if (backgroundPixmap)
-        *backgroundPixmap = pixmap;
-    if (backgroundColor)
-        *backgroundColor = colorWithOpaqueDefault(color);
 }
 
 /* X Shape semantics intersect the two masks: a pixel is "inside" the window iff
@@ -3681,34 +3353,31 @@ static Bool shouldUsePathArc(Drawable d,
                              unsigned int width,
                              unsigned int height)
 {
-    GraphicContext *gContext = GET_GC(gc);
-
-    if (!arcPointLoopCanPaint(gContext, d))
-        return True;
-    /* Stroke path handles wide lines and dashing; the legacy point-spray loop
-     * draws disconnected dots for wide arcs and ignores LineOnOffDash /
-     * LineDoubleDash entirely.
-     */
-    if (gContext->lineWidth > 1)
-        return True;
-    if (gContext->lineStyle != LineSolid)
-        return True;
-    return width >= 16 || height >= 16;
+    const GraphicContext *gContext = GET_GC(gc);
+    /* The legacy point loop paints one plain color and has no dashes. */
+    return !arcPointLoopCanPaint(gContext, d) ||
+           gContext->lineStyle != LineSolid || width >= 16 || height >= 16;
 }
 
-static Bool strokeLineOnRenderer(SDL_Renderer *renderer,
-                                 Drawable d,
-                                 GC gc,
-                                 int x1,
-                                 int y1,
-                                 int x2,
-                                 int y2)
+/* Stroke one primitive: a pixel its segments share is painted once, except that
+ * a thin line repeats the crossings of segments that do not adjoin.
+ */
+static Bool strokePolyline(SDL_Renderer *renderer,
+                           Drawable d,
+                           GC gc,
+                           const SDL_Point *points,
+                           int count,
+                           Bool joined)
 {
+    if (GET_GC(gc)->lineWidth == 0)
+        return rasterThinLines(renderer, d, gc, points, count, joined);
     Path path;
     if (!pathInit(&path))
         return False;
-    Bool ok = pathMoveTo(&path, x1, y1) && pathLineTo(&path, x2, y2) &&
-              rasterStrokePathOnRenderer(renderer, d, gc, &path);
+    Bool ok = pathMoveTo(&path, points[0].x, points[0].y);
+    for (int i = 1; ok && i < count; i++)
+        ok = pathLineTo(&path, points[i].x, points[i].y);
+    ok = ok && rasterStrokePathOnRenderer(renderer, d, gc, &path);
     pathFree(&path);
     return ok;
 }
@@ -3797,44 +3466,45 @@ typedef struct {
     int function;
     Uint32 planeMask;
     Bool bitmap;
-    unsigned long source;
+    Uint32 source; /* as stored: see drawablePixel */
 } RasterOp;
 
-static int drawableDepth(Drawable d)
+int drawableDepth(Drawable d)
 {
-    if (IS_TYPE(d, PIXMAP))
-        return (int) GET_PIXMAP_STRUCT(d)->depth;
-    while (IS_TYPE(d, WINDOW)) {
-        int depth = GET_WINDOW_STRUCT(d)->depth;
-        if (depth != CopyFromParent)
-            return depth;
-        d = GET_PARENT(d);
-    }
-    return 24;
+    return IS_TYPE(d, PIXMAP)   ? (int) GET_PIXMAP_STRUCT(d)->depth
+           : IS_TYPE(d, WINDOW) ? GET_WINDOW_STRUCT(d)->depth
+                                : 0;
 }
 
-/* True when the mask names every plane of the drawable. This is the X depth,
- * not the storage: depth-16 values are kept as 24-bit color.
- */
+Uint32 pixmapPixel(unsigned int depth, unsigned long pixel)
+{
+    /* Bitmaps are kept black and white so any color test reads them right. */
+    if (depth == 1)
+        return pixel & 1 ? 0xffffffffu : 0xff000000u;
+    Uint32 value = (Uint32) pixel & depthPlanes((int) depth);
+    return depth == 32 ? value : value | 0xff000000u;
+}
+
+Uint32 drawablePixel(Drawable d, unsigned long pixel)
+{
+    return pixmapPixel((unsigned int) drawableDepth(d), pixel);
+}
+
 static Bool planeMaskCovers(Drawable d, unsigned long planeMask)
 {
-    int depth = drawableDepth(d);
-    Uint32 planes = depth >= 32 ? UINT32_MAX : (1u << depth) - 1;
+    Uint32 planes = depthPlanes(drawableDepth(d));
     return (planeMask & planes) == planes;
 }
 
 static RasterOp rasterOpFor(const GraphicContext *gContext, Drawable d)
 {
-    int depth = drawableDepth(d);
-    Uint32 stored = depth == 32 ? UINT32_MAX : depth == 1 ? 1u : 0x00ffffffu;
-    Uint32 planeMask = planeMaskCovers(d, gContext->planeMask)
-                           ? stored
-                           : (Uint32) gContext->planeMask & stored;
-    /* A depth-1 pixel value is its low bit; a stored sample is set if nonzero.
-     */
-    unsigned long source =
-        depth == 1 ? gContext->foreground & 1 : gContext->foreground;
-    return (RasterOp) {gContext->function, planeMask, depth == 1, source};
+    return (RasterOp) {
+        .function = gContext->function,
+        .planeMask =
+            (Uint32) gContext->planeMask & depthPlanes(drawableDepth(d)),
+        .bitmap = drawableDepth(d) == 1,
+        .source = drawablePixel(d, gContext->foreground),
+    };
 }
 
 static Uint32 applyRasterOp(const RasterOp *op, Uint32 src, Uint32 dst)
@@ -3849,27 +3519,13 @@ static Uint32 applyRasterOp(const RasterOp *op, Uint32 src, Uint32 dst)
         return dst;
     Uint32 bit = applyRasterFunctionBits(
         op->function, 1, (src & 0x00ffffffu) != 0, (dst & 0x00ffffffu) != 0);
-    return (dst & 0xff000000u) | (bit & 1);
+    return pixmapPixel(1, bit);
 }
 
 Bool gcIsPlainCopy(const GraphicContext *gContext, Drawable d)
 {
-    /* A nonzero even foreground is a clear bit on a bitmap, but the renderer
-     * would store it as a set one.
-     */
-    unsigned long fg = gContext->foreground;
-    if (fg && !(fg & 1) && drawableDepth(d) == 1)
-        return False;
     return gContext->function == GXcopy &&
            planeMaskCovers(d, gContext->planeMask);
-}
-
-static Uint32 colorToArgb8888(unsigned long color)
-{
-    return ((Uint32) GET_ALPHA_FROM_COLOR(color) << 24) |
-           ((Uint32) GET_RED_FROM_COLOR(color) << 16) |
-           ((Uint32) GET_GREEN_FROM_COLOR(color) << 8) |
-           (Uint32) GET_BLUE_FROM_COLOR(color);
 }
 
 /* Resolve the renderer's current target texture and its pixel format.
@@ -3896,21 +3552,17 @@ static SDL_Texture *rasterOpResolveTarget(SDL_Renderer *renderer,
     return target;
 }
 
-/* Limit a raster-op rect, given in viewport coordinates, to what may be
- * rewritten: the viewport, the renderer's clip and the target's own extent.
- * Pixel reads and texture uploads ignore the first two, so the caller also gets
- * the rect in target coordinates.
+/* The area a raster op may rewrite: the viewport, the renderer's clip and the
+ * target's own extent. Pixel reads and texture uploads ignore the first two, so
+ * the caller also gets it in target coordinates.
  */
 static Bool rasterOpArea(SDL_Renderer *renderer,
-                         const SDL_Rect *rect,
                          SDL_Rect *area,
                          SDL_Rect *onTarget)
 {
     SDL_Rect viewport;
     SDL_RenderGetViewport(renderer, &viewport);
-    SDL_Rect bounds = {0, 0, viewport.w, viewport.h};
-    if (!SDL_IntersectRect(rect, &bounds, area))
-        return False;
+    *area = (SDL_Rect) {0, 0, viewport.w, viewport.h};
     if (SDL_RenderIsClipEnabled(renderer) == SDL_TRUE) {
         SDL_Rect clip;
         SDL_RenderGetClipRect(renderer, &clip);
@@ -3989,14 +3641,15 @@ static Bool rasterOpCommitPixels(SDL_Renderer *renderer,
     return ok;
 }
 
-/* An ARGB8888 snapshot of a GC tile plus the tile/stipple origin that phases
- * it. Used when a fill needs a per-pixel source instead of one solid color.
+/* Per-pixel source for a fill: stored pixels repeated from an origin. For a
+ * stipple the pixels only select fg or bg (bg is skipped unless opaque).
  */
 typedef struct {
     const Uint32 *pixels;
     int w, h, pitchPixels;
     int originX, originY;
-    Bool transparentZeros;
+    Bool stipple, opaque;
+    Uint32 fg, bg;
 } TileSource;
 
 static int tilePhase(int64_t coordinate, int origin, int period)
@@ -4005,251 +3658,108 @@ static int tilePhase(int64_t coordinate, int origin, int period)
     return phase < 0 ? phase + period : phase;
 }
 
-static Bool rasterOpRectImpl(SDL_Renderer *renderer,
-                             const SDL_Rect *rect,
-                             const RasterOp *op,
-                             const TileSource *tile)
+/* Apply op to one rect of a pixel buffer that covers area. */
+static void rasterOpBufferRect(Uint32 *pixels,
+                               const SDL_Rect *area,
+                               const SDL_Rect *rect,
+                               const RasterOp *op,
+                               const TileSource *tile)
 {
-    if (!renderer || !rect || rect->w <= 0 || rect->h <= 0)
-        return True;
-    if (op->function == GXnoop)
-        return True;
-
-    SDL_Rect clipped, onTarget;
-    if (!rasterOpArea(renderer, rect, &clipped, &onTarget))
-        return True;
-
-    /* Guard the row * height multiplication so an oversize intersect cannot
-     * wrap size_t before malloc; also keep the pitch within
-     * SDL_RenderReadPixels' int pitch argument.
-     */
-    if (clipped.w <= 0 || clipped.h <= 0 ||
-        (size_t) clipped.w > SIZE_MAX / 4u ||
-        (size_t) clipped.h > SIZE_MAX / ((size_t) clipped.w * 4u) ||
-        (size_t) clipped.w * 4u > (size_t) INT_MAX)
-        return False;
-    size_t pitch = (size_t) clipped.w * 4u;
-    unsigned char *pixels = malloc(pitch * (size_t) clipped.h);
-    if (!pixels)
-        return False;
-
-    Uint32 format;
-    SDL_Texture *target = rasterOpResolveTarget(renderer, &format);
-
-    Bool ok = False;
-    /* Operate on logical X pixel bits in ARGB8888. The commit path converts
-     * back to the target's native storage format. */
-    if (SDL_RenderReadPixels(renderer, &onTarget, SDL_PIXELFORMAT_ARGB8888,
-                             pixels, (int) pitch) == 0) {
-        Uint32 src = colorToArgb8888(op->source);
-        int firstTileColumn =
-            tile ? tilePhase(clipped.x, tile->originX, tile->w) : 0;
-        for (int py = 0; py < clipped.h; py++) {
-            Uint32 *row = (Uint32 *) (pixels + (size_t) py * pitch);
-            const Uint32 *tileRow = NULL;
-            if (tile) {
-                int ty =
-                    tilePhase((int64_t) clipped.y + py, tile->originY, tile->h);
-                tileRow = tile->pixels + (size_t) ty * tile->pitchPixels;
-            }
-            int tx = firstTileColumn;
-            for (int px = 0; px < clipped.w; px++) {
-                if (tileRow) {
-                    src = tileRow[tx++];
-                    if (tx == tile->w)
-                        tx = 0;
-                    if (tile->transparentZeros && src == 0)
+    Uint32 src = op->source;
+    int firstTileColumn = tile ? tilePhase(rect->x, tile->originX, tile->w) : 0;
+    for (int y = rect->y; y < rect->y + rect->h; y++) {
+        Uint32 *row =
+            pixels + (size_t) (y - area->y) * area->w + (rect->x - area->x);
+        const Uint32 *tileRow = NULL;
+        if (tile)
+            tileRow =
+                tile->pixels + (size_t) tilePhase(y, tile->originY, tile->h) *
+                                   tile->pitchPixels;
+        int tx = firstTileColumn;
+        for (int px = 0; px < rect->w; px++) {
+            if (tileRow) {
+                src = tileRow[tx++];
+                if (tx == tile->w)
+                    tx = 0;
+                if (tile->stipple) {
+                    Bool set = (src & 0x00ffffffu) != 0;
+                    if (!set && !tile->opaque)
                         continue;
+                    src = set ? tile->fg : tile->bg;
                 }
-                row[px] = applyRasterOp(op, src, row[px]);
             }
+            row[px] = applyRasterOp(op, src, row[px]);
         }
-        ok = rasterOpCommitPixels(renderer, target, &clipped, &onTarget, pixels,
-                                  pitch, format);
+    }
+}
+
+/* Combine rects, in order, with the target. Neighboring rects (the spans of a
+ * glyph or a polygon) share one readback and one upload of their bounding box;
+ * a list spread over mostly untouched pixels is split in half until it is not.
+ */
+static Bool rasterOpRects(SDL_Renderer *renderer,
+                          const SDL_Rect *rects,
+                          int count,
+                          const RasterOp *op,
+                          const TileSource *tile)
+{
+    enum { BATCH_SLACK = 16384 };
+    if (!renderer || op->function == GXnoop)
+        return True;
+    SDL_Rect limit, onTarget;
+    if (!rasterOpArea(renderer, &limit, &onTarget))
+        return True;
+    SDL_Point shift = {onTarget.x - limit.x, onTarget.y - limit.y};
+
+    SDL_Rect area = {0};
+    int64_t covered = 0;
+    for (int i = 0; i < count; i++) {
+        SDL_Rect r;
+        if (!SDL_IntersectRect(&rects[i], &limit, &r))
+            continue;
+        if (covered == 0)
+            area = r;
+        else
+            unionRect(&area, &r, &area);
+        covered += (int64_t) r.w * r.h;
+    }
+    if (covered == 0)
+        return True;
+    if (count > 1 && (int64_t) area.w * area.h > 4 * covered + BATCH_SLACK) {
+        int half = count / 2;
+        Bool ok = rasterOpRects(renderer, rects, half, op, tile);
+        return rasterOpRects(renderer, rects + half, count - half, op, tile) &&
+               ok;
     }
 
+    /* Keep the pitch within SDL's int argument and the buffer within size_t. */
+    if (area.w > INT_MAX / 4 ||
+        (size_t) area.h > SIZE_MAX / 4u / (size_t) area.w)
+        return False;
+    size_t pitch = (size_t) area.w * 4u;
+    Uint32 *pixels = malloc(pitch * (size_t) area.h);
+    if (!pixels)
+        return False;
+    Uint32 format;
+    SDL_Texture *target = rasterOpResolveTarget(renderer, &format);
+    onTarget = (SDL_Rect) {area.x + shift.x, area.y + shift.y, area.w, area.h};
+
+    /* Operate on logical X pixel bits in ARGB8888. The commit path converts
+     * back to the target's native storage format.
+     */
+    Bool ok =
+        SDL_RenderReadPixels(renderer, &onTarget, SDL_PIXELFORMAT_ARGB8888,
+                             pixels, (int) pitch) == 0;
+    for (int i = 0; ok && i < count; i++) {
+        SDL_Rect r;
+        if (SDL_IntersectRect(&rects[i], &area, &r))
+            rasterOpBufferRect(pixels, &area, &r, op, tile);
+    }
+    if (ok)
+        ok = rasterOpCommitPixels(renderer, target, &area, &onTarget,
+                                  (unsigned char *) pixels, pitch, format);
     free(pixels);
     return ok;
-}
-
-static Bool rasterOpRendererRect(SDL_Renderer *renderer,
-                                 const SDL_Rect *rect,
-                                 const RasterOp *op)
-{
-    return rasterOpRectImpl(renderer, rect, op, NULL);
-}
-
-static void rasterOpRendererPoint(SDL_Renderer *renderer,
-                                  int x,
-                                  int y,
-                                  const RasterOp *op)
-{
-    SDL_Rect point = {
-        .x = x,
-        .y = y,
-        .w = 1,
-        .h = 1,
-    };
-    rasterOpRendererRect(renderer, &point, op);
-}
-
-/* int64 math: abs(INT_MIN) and 2*err would overflow at 32-bit width. Fast path
- * reads the line's bounding box once, walks Bresenham mutating the in-memory
- * buffer, and blits back once instead of doing a full SDL_RenderReadPixels
- * round trip per pixel. The per-pixel fallback kicks in for huge bboxes so the
- * fast path does not try to allocate gigabytes for a pathological diagonal.
- */
-static void rasterOpRendererLine(SDL_Renderer *renderer,
-                                 int x1,
-                                 int y1,
-                                 int x2,
-                                 int y2,
-                                 const RasterOp *op,
-                                 Bool includeFirst)
-{
-    enum { BATCH_AREA_LIMIT = 1024 * 1024 };
-    int xLo = x1 < x2 ? x1 : x2, xHi = x1 < x2 ? x2 : x1;
-    int yLo = y1 < y2 ? y1 : y2, yHi = y1 < y2 ? y2 : y1;
-    int64_t bboxArea = ((int64_t) xHi - xLo + 1) * ((int64_t) yHi - yLo + 1);
-
-    int64_t dx = llabs((int64_t) x2 - (int64_t) x1);
-    int64_t sx = x1 < x2 ? 1 : -1;
-    int64_t dy = -llabs((int64_t) y2 - (int64_t) y1);
-    int64_t sy = y1 < y2 ? 1 : -1;
-
-    if (bboxArea > BATCH_AREA_LIMIT) {
-        int64_t err = dx + dy;
-        int64_t px = x1, py = y1;
-        Bool first = True;
-        for (;;) {
-            if (includeFirst || !first) {
-                rasterOpRendererPoint(renderer, (int) px, (int) py, op);
-            }
-            if (px == x2 && py == y2)
-                break;
-            first = False;
-            int64_t e2 = 2 * err;
-            if (e2 >= dy) {
-                err += dy;
-                px += sx;
-            }
-            if (e2 <= dx) {
-                err += dx;
-                py += sy;
-            }
-        }
-        return;
-    }
-
-    SDL_Rect bbox = {
-        .x = xLo,
-        .y = yLo,
-        .w = xHi - xLo + 1,
-        .h = yHi - yLo + 1,
-    };
-    SDL_Rect clipped, onTarget;
-    if (!rasterOpArea(renderer, &bbox, &clipped, &onTarget))
-        return;
-
-    /* Guard the row * height multiplication so an oversize intersect cannot
-     * wrap size_t before malloc; also keep the pitch within
-     * SDL_RenderReadPixels' int pitch argument.
-     */
-    if (clipped.w <= 0 || clipped.h <= 0 ||
-        (size_t) clipped.w > SIZE_MAX / 4u ||
-        (size_t) clipped.h > SIZE_MAX / ((size_t) clipped.w * 4u) ||
-        (size_t) clipped.w * 4u > (size_t) INT_MAX)
-        return;
-    size_t pitch = (size_t) clipped.w * 4u;
-    unsigned char *pixels = malloc(pitch * (size_t) clipped.h);
-    if (!pixels)
-        return;
-
-    Uint32 format;
-    SDL_Texture *target = rasterOpResolveTarget(renderer, &format);
-
-    /* See the matching block in rasterOpRendererRect for why this stays locked
-     * to ARGB8888 - format-aware writeback happens in the commit helper, not in
-     * the XOR step.
-     */
-    if (SDL_RenderReadPixels(renderer, &onTarget, SDL_PIXELFORMAT_ARGB8888,
-                             pixels, (int) pitch) == 0) {
-        Uint32 src = colorToArgb8888(op->source);
-        int64_t err = dx + dy;
-        int64_t px = x1, py = y1;
-        Bool first = True;
-        for (;;) {
-            if (includeFirst || !first) {
-                int relX = (int) px - clipped.x, relY = (int) py - clipped.y;
-                if (relX >= 0 && relX < clipped.w && relY >= 0 &&
-                    relY < clipped.h) {
-                    Uint32 *p = (Uint32 *) (pixels + (size_t) relY * pitch +
-                                            (size_t) relX * 4u);
-                    *p = applyRasterOp(op, src, *p);
-                }
-            }
-            if (px == x2 && py == y2)
-                break;
-            first = False;
-            int64_t e2 = 2 * err;
-            if (e2 >= dy) {
-                err += dy;
-                px += sx;
-            }
-            if (e2 <= dx) {
-                err += dx;
-                py += sy;
-            }
-        }
-        rasterOpCommitPixels(renderer, target, &clipped, &onTarget, pixels,
-                             pitch, format);
-    }
-    free(pixels);
-}
-
-/* Trace a rectangle outline of (w+1) by (h+1) pixels (the X11 spec for
- * XDrawRectangle) under a non-GXcopy GC function. Each pixel must be touched
- * exactly once or raster ops like XOR cancel themselves at the corners; the
- * helper sequences the four edges so corner pixels appear in exactly one
- * segment.
- */
-static void rasterOpRendererRectOutline(SDL_Renderer *renderer,
-                                        int x,
-                                        int y,
-                                        unsigned int width,
-                                        unsigned int height,
-                                        const RasterOp *op)
-{
-    /* Match the int64 clamp XDrawRectangle uses on the fast path: an
-     * attacker-controlled width near UINT_MAX would otherwise wrap the
-     * right-edge / bottom-edge computation before any subsequent clipping in
-     * the per-edge raster-op walk could catch it.
-     */
-    int xRight = clampToInt((int64_t) x + (int64_t) width);
-    int yBot = clampToInt((int64_t) y + (int64_t) height);
-    if (width == 0 && height == 0) {
-        rasterOpRendererPoint(renderer, x, y, op);
-        return;
-    }
-    if (width == 0) {
-        rasterOpRendererLine(renderer, x, y, x, yBot, op, True);
-        return;
-    }
-    if (height == 0) {
-        rasterOpRendererLine(renderer, x, y, xRight, y, op, True);
-        return;
-    }
-    /* Top: full, including both top corners. */
-    rasterOpRendererLine(renderer, x, y, xRight, y, op, True);
-    /* Right: skip top-right corner (just drawn). */
-    rasterOpRendererLine(renderer, xRight, y, xRight, yBot, op, False);
-    /* Bottom: skip bottom-right corner (just drawn). */
-    rasterOpRendererLine(renderer, xRight, yBot, x, yBot, op, False);
-
-    /* Left: skip bottom-left corner (just drawn) AND stop one short of the
-     * top-left corner (first edge already drew it).
-     */
-    rasterOpRendererLine(renderer, x, yBot, x, y + 1, op, False);
 }
 
 /* Cap on collected span rects. A fill is clamped to the drawable first, so a
@@ -4744,37 +4254,6 @@ static Bool clipPieSpan(const ArcPieClip *clip,
     return True;
 }
 
-static void drawFilledSpan(SDL_Renderer *renderer,
-                           Drawable d,
-                           const GraphicContext *gContext,
-                           SpanList *sink,
-                           int x1,
-                           int y,
-                           int x2)
-{
-    if (x1 > x2)
-        return;
-    if (sink) {
-        spanListAppend(sink, x1, y, x2);
-        return;
-    }
-
-    if (gContext->fillStyle == FillSolid && !gcIsPlainCopy(gContext, d)) {
-        SDL_Rect span = {
-            .x = x1,
-            .y = y,
-            .w = x2 - x1 + 1,
-            .h = 1,
-        };
-        RasterOp op = rasterOpFor(gContext, d);
-        rasterOpRendererRect(renderer, &span, &op);
-        return;
-    }
-
-    if (SDL_RenderDrawLine(renderer, x1, y, x2, y) != 0)
-        LOG("SDL_RenderDrawLine failed in %s: %s\n", __func__, SDL_GetError());
-}
-
 int XFillPolygon(Display *display,
                  Drawable d,
                  GC gc,
@@ -4873,125 +4352,88 @@ int XFillPolygon(Display *display,
     GraphicContext *gContext = GET_GC(gc);
     Bool useConvexFastPath = shape == Convex && isConvexPolygon(poly, npoints);
 
-    /* Non-solid styles scan-convert once into a span list and hand it to the
-     * stipple/tile renderers, which do their own clip iteration. The scan is
-     * clamped to the drawable so a huge polygon cannot allocate unbounded
-     * spans.
+    /* Scan-convert once into a span list and hand it to the fill paths, which
+     * clip it. The scan is clamped to the drawable so a huge polygon cannot
+     * allocate unbounded spans.
      */
-    SpanList spans = {0};
-    SpanList *sink = NULL;
-    int scanMinY = minY, scanMaxY = maxY;
-    Bool collect = gContext->fillStyle != FillSolid;
-    if (collect) {
-        if (gContext->fillStyle != FillTiled &&
-            gContext->fillStyle != FillStippled &&
-            gContext->fillStyle != FillOpaqueStippled) {
-            LOG("Fill_style is unsupported in %s: %d\n", __func__,
-                gContext->fillStyle);
-            shapeGuardEnd(&sg);
-            free(crossings);
-            free(heapPoints);
-            return 1;
+    int dw = 0, dh = 0;
+    Bool usable = tileFillUsable(display, d, gc);
+    if (!usable || !getDrawableSize(d, &dw, &dh) || dw <= 0 || dh <= 0) {
+        shapeGuardEnd(&sg);
+        free(crossings);
+        free(heapPoints);
+        return usable;
+    }
+    int scanMinY = minY < 0 ? 0 : minY;
+    int scanMaxY = maxY > dh - 1 ? dh - 1 : maxY;
+    SpanList spans = {.clipX2 = dw - 1};
+    for (int y = scanMinY; y <= scanMaxY; y++) {
+        /* X's polygon scan conversion samples integer scanlines and uses the
+         * upper-inclusive, lower-exclusive edge rule.
+         */
+        double scanY = y;
+        int crossingCount = 0;
+        for (int i = 0; i < npoints; i++) {
+            SDL_Point a = poly[i];
+            SDL_Point b = poly[(i + 1) % npoints];
+            if (a.y == b.y)
+                continue;
+            int edgeMinY = a.y < b.y ? a.y : b.y;
+            int edgeMaxY = a.y > b.y ? a.y : b.y;
+            if (scanY < edgeMinY || scanY >= edgeMaxY)
+                continue;
+            crossings[crossingCount].x = a.x + (scanY - a.y) *
+                                                   (double) (b.x - a.x) /
+                                                   (double) (b.y - a.y);
+            crossings[crossingCount].winding = b.y > a.y ? 1 : -1;
+            crossingCount++;
         }
-        if (!tileFillUsable(display, d, gc)) {
-            shapeGuardEnd(&sg);
-            free(crossings);
-            free(heapPoints);
-            return 0;
+        if (crossingCount < 2)
+            continue;
+        if (useConvexFastPath) {
+            double minX = crossings[0].x;
+            double maxX = crossings[0].x;
+            for (int i = 1; i < crossingCount; i++) {
+                if (crossings[i].x < minX)
+                    minX = crossings[i].x;
+                if (crossings[i].x > maxX)
+                    maxX = crossings[i].x;
+            }
+            int x1 = (int) ceil(minX), x2 = (int) ceil(maxX) - 1;
+            spanListAppend(&spans, x1, y, x2);
+            continue;
         }
-        int dw = 0, dh = 0;
-        if (!getDrawableSize(d, &dw, &dh) || dw <= 0 || dh <= 0) {
-            shapeGuardEnd(&sg);
-            free(crossings);
-            free(heapPoints);
-            return 1;
+        qsort(crossings, (size_t) crossingCount, sizeof(PolygonCrossing),
+              compareCrossings);
+        if (gContext->fillRule == WindingRule) {
+            int winding = 0;
+            int x1 = 0;
+            for (int i = 0; i < crossingCount; i++) {
+                int oldWinding = winding;
+                winding += crossings[i].winding;
+                if (oldWinding == 0 && winding != 0) {
+                    x1 = (int) ceil(crossings[i].x);
+                } else if (oldWinding != 0 && winding == 0) {
+                    int x2 = (int) ceil(crossings[i].x) - 1;
+                    spanListAppend(&spans, x1, y, x2);
+                }
+            }
+        } else {
+            for (int i = 0; i + 1 < crossingCount; i += 2) {
+                int x1 = (int) ceil(crossings[i].x);
+                int x2 = (int) ceil(crossings[i + 1].x) - 1;
+                spanListAppend(&spans, x1, y, x2);
+            }
         }
-        if (scanMinY < 0)
-            scanMinY = 0;
-        if (scanMaxY > dh - 1)
-            scanMaxY = dh - 1;
-        spans.clipX1 = 0;
-        spans.clipX2 = dw - 1;
-        sink = &spans;
-    } else {
-        LOG("Fill_style is %s\n", "FillSolid");
-        applySdlDrawState(renderer, gc, gContext->foreground);
     }
 
-    int clipCount = collect ? 1 : getGcClipIterationCount(gc, d);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!collect && !setGcClipForIteration(renderer, gc, clip, d))
-            continue;
-        for (int y = scanMinY; y <= scanMaxY; y++) {
-            /* X's polygon scan conversion samples integer scanlines and uses
-             * the upper-inclusive, lower-exclusive edge rule. */
-            double scanY = y;
-            int crossingCount = 0;
-            for (int i = 0; i < npoints; i++) {
-                SDL_Point a = poly[i];
-                SDL_Point b = poly[(i + 1) % npoints];
-                if (a.y == b.y)
-                    continue;
-                int edgeMinY = a.y < b.y ? a.y : b.y;
-                int edgeMaxY = a.y > b.y ? a.y : b.y;
-                if (scanY < edgeMinY || scanY >= edgeMaxY)
-                    continue;
-                crossings[crossingCount].x = a.x + (scanY - a.y) *
-                                                       (double) (b.x - a.x) /
-                                                       (double) (b.y - a.y);
-                crossings[crossingCount].winding = b.y > a.y ? 1 : -1;
-                crossingCount++;
-            }
-            if (crossingCount < 2)
-                continue;
-            if (useConvexFastPath) {
-                double minX = crossings[0].x;
-                double maxX = crossings[0].x;
-                for (int i = 1; i < crossingCount; i++) {
-                    if (crossings[i].x < minX)
-                        minX = crossings[i].x;
-                    if (crossings[i].x > maxX)
-                        maxX = crossings[i].x;
-                }
-                int x1 = (int) ceil(minX), x2 = (int) ceil(maxX) - 1;
-                drawFilledSpan(renderer, d, gContext, sink, x1, y, x2);
-                continue;
-            }
-            qsort(crossings, (size_t) crossingCount, sizeof(PolygonCrossing),
-                  compareCrossings);
-            if (gContext->fillRule == WindingRule) {
-                int winding = 0;
-                int x1 = 0;
-                for (int i = 0; i < crossingCount; i++) {
-                    int oldWinding = winding;
-                    winding += crossings[i].winding;
-                    if (oldWinding == 0 && winding != 0) {
-                        x1 = (int) ceil(crossings[i].x);
-                    } else if (oldWinding != 0 && winding == 0) {
-                        int x2 = (int) ceil(crossings[i].x) - 1;
-                        drawFilledSpan(renderer, d, gContext, sink, x1, y, x2);
-                    }
-                }
-            } else {
-                for (int i = 0; i + 1 < crossingCount; i += 2) {
-                    int x1 = (int) ceil(crossings[i].x);
-                    int x2 = (int) ceil(crossings[i + 1].x) - 1;
-                    drawFilledSpan(renderer, d, gContext, sink, x1, y, x2);
-                }
-            }
-        }
-    }
-    clearRendererClip(renderer);
-    Bool spanFailure = False;
-    if (collect) {
-        /* A truncated span list must not be painted: it would be a partial
-         * polygon. Report the failure instead.
-         */
-        spanFailure = spans.failed || spans.count > INT_MAX;
-        if (!spanFailure && spans.count > 0)
-            spanFailure = !fillRectsWithStyle(renderer, gc, d, spans.rects,
-                                              (int) spans.count);
-    }
+    /* A truncated span list must not be painted: it would be a partial polygon.
+     * Report the failure instead.
+     */
+    Bool spanFailure =
+        spans.failed ||
+        (spans.count > 0 &&
+         !fillRectsWithStyle(renderer, gc, d, spans.rects, (int) spans.count));
     free(spans.rects);
     shapeGuardEnd(&sg);
     free(crossings);
@@ -5129,16 +4571,184 @@ int XFillArc(Display *display,
     return result;
 }
 
+/* Absolute position along one half-axis of an ellipse, exact on the axes. */
+static double arcAxisExtent(int angle, Bool vertical, double radius)
+{
+    if (angle % (180 * 64) == (vertical ? 90 * 64 : 0))
+        return radius;
+    if (angle % (90 * 64) == 0)
+        return 0.0;
+    double radians = angle / 64.0 * M_PI / 180.0;
+    return fabs(vertical ? sin(radians) : cos(radians)) * radius;
+}
+
+/* Pixels a zero-width line covers for an ellipse flattened to a line, as an
+ * inclusive range from the arc's x (or y). Each quadrant uses the rounding of
+ * Xorg's mizerarc setup. first and last are the sweep in [0, 720) degrees.
+ */
+static Bool flatThinArcRange(int size,
+                             Bool vertical,
+                             int first,
+                             int last,
+                             int *low,
+                             int *high)
+{
+    const int quadrant = 90 * 64;
+    int odd = size & 1;
+    *low = INT_MAX;
+    *high = INT_MIN;
+    for (int q = first / quadrant; q * quadrant <= last; q++) {
+        int from = q * quadrant < first ? first : q * quadrant;
+        int to = (q + 1) * quadrant > last ? last : (q + 1) * quadrant;
+        /* Right or top half: positions there mirror the other half. */
+        Bool farX = q % 4 == 0 || q % 4 == 3, top = q % 4 < 2;
+        for (int end = 0; end < 2; end++) {
+            int angle = end ? to : from;
+            int at;
+            if (vertical) {
+                int row = (int) ceil(size / 2 -
+                                     arcAxisExtent(angle, True, size / 2.0));
+                at = top ? row : size - row;
+            } else {
+                int column =
+                    (int) floor(arcAxisExtent(angle, False, (size + 1) / 2.0)) -
+                    odd;
+                if (column < 0) {
+                    /* Nothing at this end; the axis pixel starts the half. */
+                    if (from == to || arcAxisExtent(end ? from : to, False,
+                                                    (size + 1) / 2.0) < odd + 1)
+                        continue;
+                    column = 0;
+                }
+                at = farX ? size / 2 + odd + column : size / 2 - column;
+            }
+            if (at < *low)
+                *low = at;
+            if (at > *high)
+                *high = at;
+        }
+    }
+    return *low <= *high;
+}
+
+/* Signed position along the flattened axis, in drawable directions: x grows
+ * rightward and y downward while arc angles run counterclockwise.
+ */
+static double flatArcPosition(int angle, Bool vertical, double radius)
+{
+    const int turn = 360 * 64;
+    int phase = angle % turn;
+    double at = arcAxisExtent(angle, vertical, radius);
+    Bool negative =
+        vertical ? phase < turn / 2 : phase > turn / 4 && phase < turn / 4 * 3;
+    return negative ? -at : at;
+}
+
+/* Thin dashed flattened arc: stroke the axis as a polyline that follows the
+ * sweep, so the dashes start at the arc's first angle and carry on where it
+ * doubles back.
+ */
+static Bool drawFlatDashedArc(SDL_Renderer *renderer,
+                              Drawable d,
+                              GC gc,
+                              int x,
+                              int y,
+                              int size,
+                              Bool vertical,
+                              int first,
+                              int last,
+                              Bool clockwise)
+{
+    const int quadrant = 90 * 64;
+    double radius = size / 2.0;
+    /* The two ends of a sweep and at most two turns between them. */
+    double points[4];
+    int count = 0;
+    int angle = clockwise ? last : first, stop = clockwise ? first : last;
+    points[count++] = radius + flatArcPosition(angle, vertical, radius);
+    while (angle != stop) {
+        if (clockwise) {
+            int next = (angle - 1) / quadrant * quadrant;
+            angle = next > stop ? next : stop;
+        } else {
+            int next = (angle / quadrant + 1) * quadrant;
+            angle = next < stop ? next : stop;
+        }
+        /* Only the ends of the axis turn the line around. */
+        if (angle == stop || angle % (180 * 64) == (vertical ? quadrant : 0))
+            points[count++] = radius + flatArcPosition(angle, vertical, radius);
+    }
+
+    const GraphicContext *gContext = GET_GC(gc);
+    if (gContext->lineStyle == LineOnOffDash) {
+        SDL_Point pixels[4];
+        for (int i = 0; i < count; i++) {
+            int at = (int) lround(points[i]);
+            pixels[i] =
+                vertical ? (SDL_Point) {x, y + at} : (SDL_Point) {x + at, y};
+        }
+        return rasterThinLines(renderer, d, gc, pixels, count, True);
+    }
+    Path path;
+    if (!pathInit(&path))
+        return False;
+    Bool ok = True;
+    for (int i = 0; ok && i < count; i++) {
+        double px = vertical ? x : x + points[i];
+        double py = vertical ? y + points[i] : y;
+        ok = i ? pathLineTo(&path, px, py) : pathMoveTo(&path, px, py);
+    }
+    ok = ok && rasterStrokePathOnRenderer(renderer, d, gc, &path);
+    pathFree(&path);
+    return ok;
+}
+
+/* A thin arc with a zero width or height is a segment of its axis. */
+static Bool drawFlatArc(SDL_Renderer *renderer,
+                        Drawable d,
+                        GC gc,
+                        int x,
+                        int y,
+                        unsigned int width,
+                        unsigned int height,
+                        int angle1,
+                        int angle2)
+{
+    const int turn = 360 * 64;
+    Bool vertical = width == 0;
+    int size = (int) (vertical ? height : width);
+    if (angle2 > turn)
+        angle2 = turn;
+    else if (angle2 < -turn)
+        angle2 = -turn;
+    int first = angle1 % turn + (angle2 < 0 ? angle2 : 0);
+    first = (first % turn + turn) % turn;
+    int last = first + abs(angle2);
+    const GraphicContext *gContext = GET_GC(gc);
+    if (gContext->lineStyle != LineSolid && gContext->numDashes > 0 &&
+        size > 0 && first != last)
+        return drawFlatDashedArc(renderer, d, gc, x, y, size, vertical, first,
+                                 last, angle2 < 0);
+
+    int low, high;
+    if (size == 0 ||
+        !flatThinArcRange(size, vertical, first, last, &low, &high))
+        return True;
+    SDL_Rect run = vertical ? (SDL_Rect) {x, y + low, 1, high - low + 1}
+                            : (SDL_Rect) {x + low, y, high - low + 1, 1};
+    return fillRectsWithStyle(renderer, gc, d, &run, 1);
+}
+
 static int drawArcOnRenderer(SDL_Renderer *renderer,
                              Drawable d,
                              GC gc,
-                             int x,
-                             int y,
-                             unsigned int width,
-                             unsigned int height,
-                             int angle1,
-                             int angle2)
+                             const XArc *arc)
 {
+    int x = arc->x, y = arc->y, angle1 = arc->angle1, angle2 = arc->angle2;
+    unsigned int width = arc->width, height = arc->height;
+    if (width == 0 || height == 0)
+        return drawFlatArc(renderer, d, gc, x, y, width, height, angle1,
+                           angle2);
     GraphicContext *gContext = GET_GC(gc);
     if (shouldUsePathArc(d, gc, width, height)) {
         Path path;
@@ -5155,74 +4765,54 @@ static int drawArcOnRenderer(SDL_Renderer *renderer,
     /* Report failure instead of painting the plain foreground color. */
     if (!arcPointLoopCanPaint(gContext, d))
         return 0;
-    applySdlDrawState(renderer, gc, gContext->foreground);
     double rx = width / 2.0, ry = height / 2.0;
-    if (rx <= 0.0 || ry <= 0.0)
-        return 1;
     double cx = x + rx, cy = y + ry;
     double start = angle1 / 64.0;
-    double extent = angle2 / 64.0;
+    double extent = fmax(-360.0, fmin(angle2 / 64.0, 360.0));
     int steps = (int) ceil(fabs(extent));
     if (steps < 1)
         steps = 1;
-    int lineWidth = gContext->lineWidth <= 0 ? 1 : gContext->lineWidth;
-    int radius = lineWidth / 2;
-    int clipCount = getGcClipIterationCount(gc, d);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, d))
-            continue;
-
-        for (int i = 0; i <= steps; i++) {
-            double degrees = start + extent * (double) i / (double) steps;
-            double radians = degrees * M_PI / 180.0;
-            int px = (int) lround(cx + cos(radians) * rx);
-            int py = (int) lround(cy - sin(radians) * ry);
-            for (int oy = -radius; oy <= radius; oy++) {
-                for (int ox = -radius; ox <= radius; ox++)
-                    SDL_RenderDrawPoint(renderer, px + ox, py + oy);
-            }
-        }
+    SDL_Rect points[361];
+    for (int i = 0; i <= steps; i++) {
+        double degrees = start + extent * (double) i / (double) steps;
+        double radians = degrees * M_PI / 180.0;
+        points[i] = (SDL_Rect) {(int) lround(cx + cos(radians) * rx),
+                                (int) lround(cy - sin(radians) * ry), 1, 1};
     }
-    clearRendererClip(renderer);
-    return 1;
+    return fillRectsWithPixel(renderer, gc, d, points, steps + 1, gContext);
 }
 
-int XDrawArc(Display *display,
-             Drawable d,
-             GC gc,
-             int x,
-             int y,
-             unsigned int width,
-             unsigned int height,
-             int angle1,
-             int angle2)
+static Bool drawThinArcs(SDL_Renderer *renderer,
+                         Drawable d,
+                         GC gc,
+                         const XArc *arcs,
+                         int n_arcs)
 {
-    // https://tronche.com/gui/x/xlib/graphics/drawing/XDrawArc.html
-    SET_X_SERVER_REQUEST(display, X_PolyArc);
-    TYPE_CHECK(d, DRAWABLE, display, 0);
-    if (!gc) {
-        handleError(0, display, None, 0, BadGC, 0);
-        return 0;
+    /* Separate arcs are independent primitives. In particular overlapping
+     * arcs must each apply a non-idempotent raster operation such as XOR. */
+    Bool canBatchPath = gcIsPlainCopy(GET_GC(gc), d);
+    for (int i = 0; canBatchPath && i < n_arcs; i++) {
+        canBatchPath = arcs[i].width && arcs[i].height &&
+                       shouldUsePathArc(d, gc, arcs[i].width, arcs[i].height);
     }
-    SDL_Renderer *renderer;
-    GET_RENDERER(d, renderer);
-    if (!renderer) {
-        handleError(0, display, d, 0, BadDrawable, 0);
-        return 0;
+    Path path;
+    if (canBatchPath && pathInit(&path)) {
+        Bool ok = True;
+        for (int i = 0; ok && i < n_arcs; i++) {
+            ok = appendXArcPath(&path, arcs[i].x, arcs[i].y, arcs[i].width,
+                                arcs[i].height, arcs[i].angle1, arcs[i].angle2,
+                                -1);
+        }
+        ok = ok && rasterStrokePathOnRenderer(renderer, d, gc, &path);
+        pathFree(&path);
+        if (ok)
+            return True;
     }
-    if (!tileFillUsable(display, d, gc))
-        return 0;
-    SDL_Rect arcBbox = arcDamageRect(x, y, width, height, arcStrokePad(gc));
-    ShapeGuard sg;
-    shapeGuardBegin(&sg, d, renderer, &arcBbox);
-    int result =
-        drawArcOnRenderer(renderer, d, gc, x, y, width, height, angle1, angle2);
-    shapeGuardEnd(&sg);
-    if (result)
-        presentDrawableRectIfVisible(d, &arcBbox);
-    else
-        handleError(0, display, d, 0, BadAlloc, 0);
-    return result;
+    for (int i = 0; i < n_arcs; i++) {
+        if (!drawArcOnRenderer(renderer, d, gc, &arcs[i]))
+            return False;
+    }
+    return True;
 }
 
 int XDrawArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
@@ -5244,49 +4834,47 @@ int XDrawArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
     }
     if (!tileFillUsable(display, d, gc))
         return 0;
-    SDL_Rect arcsBbox = arcsUnionBbox(arcs, n_arcs, arcStrokePad(gc));
-    ShapeGuard sg;
-    shapeGuardBegin(&sg, d, renderer, &arcsBbox);
-    /* Separate arcs are independent primitives. In particular overlapping
-     * arcs must each apply a non-idempotent raster operation such as XOR. */
-    Bool canBatchPath = gcIsPlainCopy(GET_GC(gc), d);
-    for (int i = 0; i < n_arcs; i++) {
-        if (!shouldUsePathArc(d, gc, arcs[i].width, arcs[i].height)) {
-            canBatchPath = False;
+    int64_t pad = arcStrokePad(gc);
+    /* Arcs that join can have a miter, 5.2 widths long at 11 degrees. */
+    for (int i = 0; i < n_arcs && n_arcs > 1; i++) {
+        if (GET_GC(gc)->lineWidth > 0 && GET_GC(gc)->joinStyle == JoinMiter &&
+            abs(arcs[i].angle2) < 360 * 64) {
+            pad *= 6;
             break;
         }
     }
-    if (canBatchPath) {
-        Path path;
-        if (pathInit(&path)) {
-            Bool ok = True;
-            for (int i = 0; ok && i < n_arcs; i++) {
-                ok = appendXArcPath(&path, arcs[i].x, arcs[i].y, arcs[i].width,
-                                    arcs[i].height, arcs[i].angle1,
-                                    arcs[i].angle2, -1);
-            }
-            if (ok)
-                ok = rasterStrokePathOnRenderer(renderer, d, gc, &path);
-            pathFree(&path);
-            if (ok) {
-                shapeGuardEnd(&sg);
-                presentDrawableRectIfVisible(d, &arcsBbox);
-                return 1;
-            }
-        }
-    }
-    for (int i = 0; i < n_arcs; i++) {
-        if (!drawArcOnRenderer(renderer, d, gc, arcs[i].x, arcs[i].y,
-                               arcs[i].width, arcs[i].height, arcs[i].angle1,
-                               arcs[i].angle2)) {
-            shapeGuardEnd(&sg);
-            handleError(0, display, d, 0, BadAlloc, 0);
-            return 0;
-        }
-    }
+    SDL_Rect arcsBbox = arcsUnionBbox(arcs, n_arcs, pad);
+    ShapeGuard sg;
+    shapeGuardBegin(&sg, d, renderer, &arcsBbox);
+    Bool ok = GET_GC(gc)->lineWidth > 0
+                  ? rasterWideArcs(renderer, d, gc, arcs, n_arcs)
+                  : drawThinArcs(renderer, d, gc, arcs, n_arcs);
     shapeGuardEnd(&sg);
     presentDrawableRectIfVisible(d, &arcsBbox);
-    return 1;
+    if (!ok)
+        handleError(0, display, d, 0, BadAlloc, 0);
+    return ok;
+}
+
+int XDrawArc(Display *display,
+             Drawable d,
+             GC gc,
+             int x,
+             int y,
+             unsigned int width,
+             unsigned int height,
+             int angle1,
+             int angle2)
+{
+    // https://tronche.com/gui/x/xlib/graphics/drawing/XDrawArc.html
+    /* The protocol has 16 bits for each of these. */
+    XArc arc = {(short) x,
+                (short) y,
+                (unsigned short) width,
+                (unsigned short) height,
+                (short) angle1,
+                (short) angle2};
+    return XDrawArcs(display, d, gc, &arc, 1);
 }
 
 int XFillArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
@@ -5332,6 +4920,432 @@ int XFillArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
     return 1;
 }
 
+typedef struct {
+    SDL_Texture *texture;
+    int64_t shiftX, shiftY; /* from the target to the texture */
+} CopyRects;
+
+static Bool paintCopyRects(SDL_Renderer *renderer,
+                           const SDL_Rect *rects,
+                           int count,
+                           const void *context)
+{
+    const CopyRects *copy = context;
+    for (int i = 0; i < count; i++) {
+        SDL_Rect source = {(int) (rects[i].x + copy->shiftX),
+                           (int) (rects[i].y + copy->shiftY), rects[i].w,
+                           rects[i].h};
+        if (SDL_RenderCopy(renderer, copy->texture, &source, &rects[i]) != 0) {
+            LOG("SDL_RenderCopy failed in %s: %s\n", __func__, SDL_GetError());
+            return False;
+        }
+    }
+    return True;
+}
+
+/* Copy a texture from srcX, srcY, pixel for pixel, under the GC's clip. That
+ * keeps it off mapped children for ClipByChildren: the layer flattens the
+ * window tree into one texture per top level, so a plain copy of a parent's
+ * area (a Tk frame flushing its double buffer, say) would erase the child
+ * widgets.
+ */
+Bool copyTextureClipped(SDL_Renderer *renderer,
+                        GC gc,
+                        Drawable dest,
+                        SDL_Texture *texture,
+                        int srcX,
+                        int srcY,
+                        const SDL_Rect *destRect)
+{
+    CopyRects copy = {texture, (int64_t) srcX - destRect->x,
+                      (int64_t) srcY - destRect->y};
+    return paintClipped(renderer, gc, dest, destRect, 1, paintCopyRects, &copy);
+}
+
+Bool drawPixels(SDL_Renderer *renderer,
+                GC gc,
+                Drawable dest,
+                const Uint32 *pixels,
+                const SDL_Rect *destRect)
+{
+    ShapeGuard sg;
+    shapeGuardBegin(&sg, dest, renderer, destRect);
+    Bool ok;
+    if (!gcIsPlainCopy(GET_GC(gc), dest)) {
+        ok = drawPixelsRasterOp(renderer, gc, dest, pixels, destRect);
+    } else {
+        SDL_Texture *texture = SDL_CreateTexture(
+            renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC,
+            destRect->w, destRect->h);
+        if (texture)
+            SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
+        ok = texture &&
+             SDL_UpdateTexture(texture, NULL, pixels,
+                               destRect->w * (int) sizeof(Uint32)) == 0 &&
+             copyTextureClipped(renderer, gc, dest, texture, 0, 0, destRect);
+        if (texture)
+            SDL_DestroyTexture(texture);
+    }
+    if (shapeGuardEnd(&sg) && ok)
+        presentDrawableRectIfVisible(dest, destRect);
+    return ok;
+}
+
+/* Read a rect of a drawable as stored ARGB8888 pixels, tightly packed and zero
+ * where it leaves the drawable. Caller frees the surface.
+ */
+static SDL_Surface *readDrawablePixels(Drawable d, const SDL_Rect *rect)
+{
+    SDL_Renderer *renderer;
+    GET_RENDERER_READONLY(d, renderer);
+    if (!renderer)
+        return NULL;
+    SDL_Surface *surface = getRenderSurfaceRect(renderer, rect);
+    if (!surface)
+        return NULL;
+    /* 32-bit rows need no padding. */
+    Uint32 *pixels = surface->pixels;
+    size_t total = (size_t) rect->w * (size_t) rect->h;
+    for (size_t i = 0; i < total; i++)
+        pixels[i] = rgbaToArgb(pixels[i]);
+    return surface;
+}
+
+/* What a copy moves and what its source cannot supply. */
+typedef struct {
+    SDL_Rect srcRect, destRect; /* bounds of the copied part; w 0 if none */
+    pixman_region32_t copied;   /* both regions in destination coordinates */
+    pixman_region32_t missing;
+} CopyPlan;
+
+/* The part of a window in area that a copy from it may read. An unmapped window
+ * keeps no pixels, nor do the covered and clipped parts of a mapped one.
+ */
+static Bool readableWindowRegion(Display *display,
+                                 Window window,
+                                 GC gc,
+                                 const SDL_Rect *area,
+                                 pixman_region32_t *out)
+{
+    if (!windowKeepsPixels(window))
+        return True;
+    if (!getWindowRenderer(window)) {
+        handleError(0, display, window, 0, BadDrawable, 0);
+        return False;
+    }
+    /* Binding the renderer clipped it to the window's ancestors. */
+    SDL_Rect readable;
+    if (!SDL_IntersectRect(area, &rendererDrawableClip.clip, &readable))
+        return True;
+    pixman_region32_union_rect(out, out, readable.x, readable.y,
+                               (unsigned int) readable.w,
+                               (unsigned int) readable.h);
+    /* The root has no region of its own. */
+    int count;
+    const pixman_region32_t *region =
+        window == SCREEN_WINDOW ? NULL : drawableRegion(window, gc, &count);
+    if (region)
+        pixman_region32_intersect(out, out, (pixman_region32_t *) region);
+    intersectWindowShape(window, out);
+    return True;
+}
+
+/* Split a copy into the part its source can supply and the missing rest, both
+ * within the destination's bounds. The caller releases both regions. On failure
+ * the error has been raised and there is nothing to release.
+ */
+static Bool planCopy(Display *display,
+                     Drawable src,
+                     Drawable dest,
+                     GC gc,
+                     int srcX,
+                     int srcY,
+                     int width,
+                     int height,
+                     int destX,
+                     int destY,
+                     CopyPlan *plan)
+{
+    plan->srcRect = plan->destRect = (SDL_Rect) {0};
+    pixman_region32_init(&plan->copied);
+    pixman_region32_init(&plan->missing);
+    SDL_Rect srcBounds = {0}, destBounds = {0}, wanted, target;
+    if (!getDrawableSize(src, &srcBounds.w, &srcBounds.h) ||
+        !getDrawableSize(dest, &destBounds.w, &destBounds.h))
+        return True;
+    SDL_Rect requestedDest = {destX, destY, width, height};
+    if (!SDL_IntersectRect(&requestedDest, &destBounds, &target))
+        return True;
+    pixman_region32_union_rect(&plan->missing, &plan->missing, target.x,
+                               target.y, (unsigned int) target.w,
+                               (unsigned int) target.h);
+    SDL_Rect requestedSrc = {srcX + (target.x - destX),
+                             srcY + (target.y - destY), target.w, target.h};
+    if (!SDL_IntersectRect(&requestedSrc, &srcBounds, &wanted))
+        return True;
+
+    if (!IS_TYPE(src, WINDOW)) {
+        pixman_region32_union_rect(&plan->copied, &plan->copied, wanted.x,
+                                   wanted.y, (unsigned int) wanted.w,
+                                   (unsigned int) wanted.h);
+    } else if (!readableWindowRegion(display, src, gc, &wanted,
+                                     &plan->copied)) {
+        pixman_region32_fini(&plan->copied);
+        pixman_region32_fini(&plan->missing);
+        return False;
+    }
+    if (!pixman_region32_not_empty(&plan->copied))
+        return True;
+    const pixman_box32_t *box = pixman_region32_extents(&plan->copied);
+    plan->srcRect = boxRect(box);
+    plan->destRect = plan->srcRect;
+    plan->destRect.x += target.x - requestedSrc.x;
+    plan->destRect.y += target.y - requestedSrc.y;
+    pixman_region32_translate(&plan->copied, target.x - requestedSrc.x,
+                              target.y - requestedSrc.y);
+    pixman_region32_subtract(&plan->missing, &plan->missing, &plan->copied);
+
+    return True;
+}
+
+/* Keep drawing to the copied part of the destination, until endCopyClip. Raise
+ * no X error in between: its handler may draw, or jump away for good.
+ */
+static void beginCopyClip(Drawable dest, GC gc, CopyPlan *plan)
+{
+    /* One rectangle is destRect itself. */
+    if (pixman_region32_n_rects(&plan->copied) <= 1)
+        return;
+    int count;
+    const pixman_region32_t *region = drawableRegion(dest, gc, &count);
+    if (region)
+        pixman_region32_intersect(&plan->copied, &plan->copied,
+                                  (pixman_region32_t *) region);
+    copyClip.dest = dest;
+    copyClip.region = &plan->copied;
+}
+
+static void endCopyClip(void)
+{
+    copyClip.region = NULL;
+}
+
+/* Cut a region of d down to where gc draws, which is nowhere in an unmapped
+ * window. The renderer must be bound to d.
+ */
+static Bool clipRegionToGc(SDL_Renderer *renderer,
+                           Drawable d,
+                           GC gc,
+                           pixman_region32_t *region)
+{
+    if (IS_TYPE(d, WINDOW) && !windowKeepsPixels(d)) {
+        pixman_region32_clear(region);
+        return True;
+    }
+    SDL_Rect bounds = boxRect(pixman_region32_extents(region));
+    pixman_region32_t drawn;
+    if (!gcClipRegion(renderer, gc, d, &bounds, &drawn))
+        return False;
+    Bool ok = pixman_region32_intersect(region, region, &drawn);
+    pixman_region32_fini(&drawn);
+    if (!ok)
+        return False;
+    if (IS_TYPE(d, WINDOW))
+        intersectWindowShape(d, region);
+    return True;
+}
+
+/* False for background None, which leaves exposed pixels alone. */
+static Bool windowHasBackground(Window window)
+{
+    const WindowStruct *source = windowBackgroundSource(window, NULL);
+    return source->backgroundTile || source->hasBackgroundPixel;
+}
+
+/* Copy the part of a plan that its source can supply: one bit plane of it in
+ * gc's colors, or for plane 0 the pixels.
+ */
+static Bool copyPlannedPixels(Display *display,
+                              Drawable src,
+                              Drawable dest,
+                              GC gc,
+                              CopyPlan *plan,
+                              unsigned long plane)
+{
+    const SDL_Rect *srcRect = &plan->srcRect, *destRect = &plan->destRect;
+
+    /* Plane copies, non-GXcopy functions and partial plane masks need per-pixel
+     * arithmetic that SDL_RenderCopy cannot express. Read the source before the
+     * destination renderer is touched: both can share one renderer.
+     */
+    if (plane || (gc && !gcIsPlainCopy(GET_GC(gc), dest))) {
+        SDL_Surface *surface = readDrawablePixels(src, srcRect);
+        if (!surface) {
+            handleError(0, display, src, 0, BadAlloc, 0);
+            return False;
+        }
+        Uint32 *pixels = surface->pixels;
+        if (plane) {
+            GraphicContext *gContext = GET_GC(gc);
+            Uint32 foreground = drawablePixel(dest, gContext->foreground);
+            Uint32 background = drawablePixel(dest, gContext->background);
+            int srcDepth = drawableDepth(src);
+            size_t pixelCount = (size_t) srcRect->w * (size_t) srcRect->h;
+            for (size_t i = 0; i < pixelCount; i++)
+                pixels[i] = pixelFromStorage(srcDepth, pixels[i]) & plane
+                                ? foreground
+                                : background;
+        }
+        SDL_Renderer *renderer;
+        GET_RENDERER(dest, renderer);
+        beginCopyClip(dest, gc, plan);
+        Bool ok = renderer && drawPixels(renderer, gc, dest, pixels, destRect);
+        endCopyClip();
+        SDL_FreeSurface(surface);
+        if (!ok)
+            handleError(0, display, dest, 0, BadAlloc, 0);
+        return ok;
+    }
+
+    /* A pixmap is already a texture of the renderer everything draws on, so it
+     * needs no readback, except to copy onto itself.
+     */
+    SDL_Renderer *destRenderer;
+    SDL_Texture *texture = NULL;
+    SDL_Rect textureRect = *srcRect;
+    Bool direct = IS_TYPE(src, PIXMAP) && src != dest;
+    if (direct) {
+        GET_RENDERER(dest, destRenderer);
+        direct = destRenderer == GET_WINDOW_STRUCT(SCREEN_WINDOW)->sdlRenderer;
+        texture = GET_PIXMAP_TEXTURE(src);
+    }
+    if (!direct) {
+        SDL_Renderer *srcRenderer;
+        GET_RENDERER_READONLY(src, srcRenderer);
+        if (!srcRenderer) {
+            handleError(0, display, src, 0, BadDrawable, 0);
+            return False;
+        }
+        SDL_Surface *surface = getRenderSurfaceRect(srcRenderer, srcRect);
+        if (!surface) {
+            handleError(0, display, src, 0, BadMatch, 0);
+            return False;
+        }
+        GET_RENDERER(dest, destRenderer);
+        texture = destRenderer
+                      ? SDL_CreateTextureFromSurface(destRenderer, surface)
+                      : NULL;
+        SDL_FreeSurface(surface);
+        textureRect.x = 0;
+        textureRect.y = 0;
+    }
+    if (!destRenderer) {
+        handleError(0, display, dest, 0, BadDrawable, 0);
+        return False;
+    }
+    if (!texture) {
+        LOG("No source texture in %s: %s\n", __func__, SDL_GetError());
+        handleError(0, display, src, 0, BadMatch, 0);
+        return False;
+    }
+
+    beginCopyClip(dest, gc, plan);
+    ShapeGuard sg;
+    shapeGuardBegin(&sg, dest, destRenderer, destRect);
+    SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
+    Bool copied = copyTextureClipped(destRenderer, gc, dest, texture,
+                                     textureRect.x, textureRect.y, destRect);
+    Bool shapeOk = shapeGuardEnd(&sg);
+    endCopyClip();
+    if (!direct)
+        SDL_DestroyTexture(texture);
+    if (!copied) {
+        handleError(0, display, src, 0, BadMatch, 0);
+        return False;
+    }
+    if (shapeOk)
+        presentDrawableRectIfVisible(dest, destRect);
+    return True;
+}
+
+/* Cut the missing part of a copy to where gc draws, and give a window its
+ * background there. Skipped when that would be neither seen nor reported.
+ */
+static Bool settleMissing(Display *display,
+                          Drawable dest,
+                          GC gc,
+                          pixman_region32_t *missing)
+{
+    Bool paint = IS_TYPE(dest, WINDOW) && windowHasBackground(dest);
+    if (!pixman_region32_not_empty(missing) ||
+        (!paint && !gcWantsGraphicsExposures(gc)))
+        return True;
+    SDL_Renderer *renderer;
+    GET_RENDERER_READONLY(dest, renderer);
+    if (!renderer) {
+        handleError(0, display, dest, 0, BadDrawable, 0);
+        return False;
+    }
+    Bool ok = clipRegionToGc(renderer, dest, gc, missing);
+    if (ok && paint) {
+        /* Even with IncludeInferiors, X keeps this off children. */
+        pixman_region32_t area;
+        pixman_region32_init(&area);
+        pixman_region32_intersect(
+            &area, missing, (pixman_region32_t *) ensureUnobscuredRegion(dest));
+        ok = paintWindowBackground(renderer, dest, &area);
+        pixman_region32_fini(&area);
+    }
+    if (!ok)
+        handleError(0, display, dest, 0, BadAlloc, 0);
+    return ok;
+}
+
+/* The shared body of XCopyArea (plane 0) and XCopyPlane. */
+static int copyDrawable(Display *display,
+                        Drawable src,
+                        Drawable dest,
+                        GC gc,
+                        int srcX,
+                        int srcY,
+                        unsigned int width,
+                        unsigned int height,
+                        int destX,
+                        int destY,
+                        unsigned long plane)
+{
+    /* SDL_Rect math needs both rectangles to end within int. */
+    if ((int64_t) srcX + width > INT_MAX || (int64_t) srcY + height > INT_MAX ||
+        (int64_t) destX + width > INT_MAX ||
+        (int64_t) destY + height > INT_MAX) {
+        handleError(0, display, src, 0, BadValue, 0);
+        return 0;
+    }
+    CopyPlan plan;
+    if (!planCopy(display, src, dest, gc, srcX, srcY, (int) width, (int) height,
+                  destX, destY, &plan))
+        return 0;
+    Bool ok = plan.destRect.w == 0 ||
+              copyPlannedPixels(display, src, dest, gc, &plan, plane);
+    ok = ok && settleMissing(display, dest, gc, &plan.missing);
+    if (ok && gcWantsGraphicsExposures(gc)) {
+        int request = plane ? X_CopyPlane : X_CopyArea;
+        int count = 0;
+        const pixman_box32_t *boxes =
+            pixman_region32_rectangles(&plan.missing, &count);
+        for (int i = 0; i < count; i++) {
+            SDL_Rect area = boxRect(&boxes[i]);
+            postEvent(display, dest, GraphicsExpose, &area,
+                      (size_t) (count - i), request, 0);
+        }
+        if (count == 0)
+            postEvent(display, dest, NoExpose, request, 0);
+    }
+    pixman_region32_fini(&plan.copied);
+    pixman_region32_fini(&plan.missing);
+    return ok ? 1 : 0;
+}
+
 int XCopyPlane(Display *display,
                Drawable src,
                Drawable dest,
@@ -5365,148 +5379,15 @@ int XCopyPlane(Display *display,
         return 0;
     }
 
-    /* SDL_Rect and SDL_CreateTexture take signed ints, and the pixel scratch
-     * buffer is width * height * sizeof(Uint32) bytes. Reject dimensions that
-     * would overflow either signed int or size_t before touching the allocator.
-     */
-    if (width > (unsigned int) INT_MAX || height > (unsigned int) INT_MAX ||
-        (height != 0 && width > SIZE_MAX / sizeof(Uint32) / (size_t) height)) {
-        handleError(0, display, dest, 0, BadValue, 0);
+    if (plane & ~(unsigned long) depthPlanes(drawableDepth(src))) {
+        handleError(0, display, None, 0, BadValue, 0);
         return 0;
     }
+    width = (uint16_t) width;
+    height = (uint16_t) height;
 
-    SDL_Renderer *srcRenderer;
-    GET_RENDERER_READONLY(src, srcRenderer);
-    if (!srcRenderer) {
-        handleError(0, display, src, 0, BadDrawable, 0);
-        return 0;
-    }
-
-    SDL_Rect srcRect = {
-        .x = src_x,
-        .y = src_y,
-        .w = (int) width,
-        .h = (int) height,
-    };
-    SDL_Surface *srcSurface = getRenderSurfaceRect(srcRenderer, &srcRect);
-    if (!srcSurface) {
-        handleError(0, display, src, 0, BadMatch, 0);
-        return 0;
-    }
-
-    SDL_Renderer *destRenderer;
-    GET_RENDERER(dest, destRenderer);
-    if (!destRenderer) {
-        SDL_FreeSurface(srcSurface);
-        handleError(0, display, dest, 0, BadDrawable, 0);
-        return 0;
-    }
-
-    GraphicContext *gContext = GET_GC(gc);
-    XcPixelFormat format = xcAllocFormat(SDL_PIXELFORMAT_RGBA8888);
-    if (!format) {
-        SDL_FreeSurface(srcSurface);
-        handleOutOfMemory(0, display, 0, 0);
-        return 0;
-    }
-    Uint32 foreground = mapColorToPixel(format, gContext->foreground);
-    Uint32 background = mapColorToPixel(format, gContext->background);
-    SDL_Rect destRect = {
-        .x = dest_x,
-        .y = dest_y,
-        .w = (int) width,
-        .h = (int) height,
-    };
-    SDL_Surface *destSurface = NULL;
-    WindowStruct *destWindow =
-        IS_TYPE(dest, WINDOW) ? GET_WINDOW_STRUCT(dest) : NULL;
-    ShapeMaskView shapeView;
-    Bool hasShape = resolveShapeMasks(destWindow, &shapeView);
-    if (hasShape) {
-        /* Shape composite needs the destination's prior pixels for
-         * mask-excluded positions. Fail rather than mix synthetic GC background
-         * into preserved pixels.
-         */
-        destSurface = getRenderSurfaceRect(destRenderer, &destRect);
-        if (!destSurface) {
-            xcFreeFormat(format);
-            SDL_FreeSurface(srcSurface);
-            handleError(0, display, dest, 0, BadMatch, 0);
-            return 0;
-        }
-    }
-    Uint32 *pixels = malloc((size_t) width * (size_t) height * sizeof(Uint32));
-    if (!pixels) {
-        SDL_FreeSurface(destSurface);
-        xcFreeFormat(format);
-        SDL_FreeSurface(srcSurface);
-        handleOutOfMemory(0, display, 0, 0);
-        return 0;
-    }
-    for (unsigned int y = 0; y < height; y++) {
-        for (unsigned int x = 0; x < width; x++) {
-            if (hasShape) {
-                /* 64-bit math avoids signed overflow when dest_x/dest_y are
-                 * near INT_MAX.
-                 */
-                int64_t wx = (int64_t) dest_x + (int64_t) x;
-                int64_t wy = (int64_t) dest_y + (int64_t) y;
-                if (!pixelInsideShape(&shapeView, wx, wy)) {
-                    pixels[y * width + x] =
-                        destSurface ? getPixel(destSurface, x, y) : background;
-                    continue;
-                }
-            }
-            Uint32 srcPixel = getPixel(srcSurface, x, y);
-            Uint8 red = 0, green = 0, blue = 0;
-            SDL_GetRGB(srcPixel, XC_SURFACE_FORMAT(srcSurface), &red, &green,
-                       &blue);
-            Bool bitSet =
-                plane == 1 ? (red || green || blue) : ((srcPixel & plane) != 0);
-            pixels[y * width + x] = bitSet ? foreground : background;
-        }
-    }
-    SDL_FreeSurface(destSurface);
-    xcFreeFormat(format);
-    SDL_FreeSurface(srcSurface);
-
-    SDL_Texture *texture =
-        SDL_CreateTexture(destRenderer, SDL_PIXELFORMAT_RGBA8888,
-                          SDL_TEXTUREACCESS_STATIC, (int) width, (int) height);
-    if (!texture) {
-        free(pixels);
-        handleError(0, display, dest, 0, BadAlloc, 0);
-        return 0;
-    }
-    if (SDL_UpdateTexture(texture, NULL, pixels,
-                          (int) (width * sizeof(Uint32))) != 0) {
-        SDL_DestroyTexture(texture);
-        free(pixels);
-        handleError(0, display, dest, 0, BadMatch, 0);
-        return 0;
-    }
-    free(pixels);
-    SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
-    int clipCount = getGcClipIterationCount(gc, dest);
-    int rcCopy = 0;
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(destRenderer, gc, clip, dest))
-            continue;
-        if (SDL_RenderCopy(destRenderer, texture, NULL, &destRect) != 0) {
-            rcCopy = -1;
-            break;
-        }
-    }
-    clearRendererClip(destRenderer);
-    SDL_DestroyTexture(texture);
-    if (rcCopy != 0) {
-        handleError(0, display, dest, 0, BadMatch, 0);
-        return 0;
-    }
-    if (gContext->graphicsExposures)
-        postEvent(display, dest, NoExpose, X_CopyPlane, 0);
-    presentDrawableRectIfVisible(dest, &destRect);
-    return 1;
+    return copyDrawable(display, src, dest, gc, src_x, src_y, width, height,
+                        dest_x, dest_y, plane);
 }
 
 int XDrawPoint(Display *display, Drawable d, GC gc, int x, int y)
@@ -5525,29 +5406,15 @@ int XDrawPoint(Display *display, Drawable d, GC gc, int x, int y)
         handleError(0, display, d, 0, BadDrawable, 0);
         return 0;
     }
-    GraphicContext *gContext = GET_GC(gc);
-    applySdlDrawState(renderer, gc, gContext->foreground);
     SDL_Rect pointRect = {.x = x, .y = y, .w = 1, .h = 1};
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &pointRect);
-    int clipCount = getGcClipIterationCount(gc, d);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, d))
-            continue;
-        if (!gcIsPlainCopy(gContext, d)) {
-            RasterOp op = rasterOpFor(gContext, d);
-            rasterOpRendererPoint(renderer, x, y, &op);
-        } else if (SDL_RenderDrawPoint(renderer, x, y) != 0) {
-            clearRendererClip(renderer);
-            shapeGuardEnd(&sg);
-            LOG("SDL_RenderDrawPoint failed in %s: %s\n", __func__,
-                SDL_GetError());
-            handleError(0, display, d, 0, BadDrawable, 0);
-            return 0;
-        }
-    }
-    clearRendererClip(renderer);
+    Bool ok = fillRectsWithPixel(renderer, gc, d, &pointRect, 1, GET_GC(gc));
     shapeGuardEnd(&sg);
+    if (!ok) {
+        handleError(0, display, d, 0, BadAlloc, 0);
+        return 0;
+    }
     presentDrawableRectIfVisible(d, &pointRect);
     return 1;
 }
@@ -5578,80 +5445,41 @@ int XDrawPoints(Display *display,
         handleError(0, display, d, 0, BadDrawable, 0);
         return 0;
     }
-    GraphicContext *gContext = GET_GC(gc);
-    applySdlDrawState(renderer, gc, gContext->foreground);
-
-    /* Compute the bbox of all points (post-CoordMode resolution) so the shape
-     * guard can capture once. An empty/degenerate bbox (no in-range points)
-     * yields w/h == 0; shapeGuardBegin treats that as a no-op.
-     */
-    SDL_Rect pointsBbox = {0, 0, 0, 0};
+    SDL_Rect *pixels = (size_t) n_points <= SIZE_MAX / sizeof(*pixels)
+                           ? malloc((size_t) n_points * sizeof(*pixels))
+                           : NULL;
+    if (!pixels) {
+        handleOutOfMemory(0, display, 0, 0);
+        return 0;
+    }
+    SDL_Rect bounds = {0};
+    int count = 0;
+    /* 64-bit so a hostile list of relative points cannot overflow. */
     int64_t px = 0, py = 0;
-    int minX = 0, maxX = 0, minY = 0, maxY = 0;
-    Bool haveBbox = False;
     for (int i = 0; i < n_points; i++) {
-        if (mode == CoordModePrevious && i > 0) {
-            px += points[i].x;
-            py += points[i].y;
-        } else {
-            px = points[i].x;
-            py = points[i].y;
-        }
-        if (px < INT_MIN || px > INT_MAX || py < INT_MIN || py > INT_MAX)
+        if (mode == CoordModeOrigin)
+            px = py = 0;
+        px += points[i].x;
+        py += points[i].y;
+        if (px != clampToInt(px) || py != clampToInt(py))
             continue;
-        int ix = (int) px, iy = (int) py;
-        if (!haveBbox) {
-            minX = maxX = ix;
-            minY = maxY = iy;
-            haveBbox = True;
-        } else {
-            if (ix < minX)
-                minX = ix;
-            if (ix > maxX)
-                maxX = ix;
-            if (iy < minY)
-                minY = iy;
-            if (iy > maxY)
-                maxY = iy;
-        }
+        pixels[count] = (SDL_Rect) {(int) px, (int) py, 1, 1};
+        if (count++)
+            unionRect(&bounds, &pixels[count - 1], &bounds);
+        else
+            bounds = pixels[0];
     }
-    if (haveBbox) {
-        pointsBbox.x = minX;
-        pointsBbox.y = minY;
-        pointsBbox.w = clampToInt((int64_t) maxX - minX + 1);
-        pointsBbox.h = clampToInt((int64_t) maxY - minY + 1);
-    }
-    RasterOp op = rasterOpFor(gContext, d);
     ShapeGuard sg;
-    shapeGuardBegin(&sg, d, renderer, &pointsBbox);
-    int clipCount = getGcClipIterationCount(gc, d);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, d))
-            continue;
-        /* int64 accumulator dodges signed overflow on hostile point lists. */
-        int64_t px = 0, py = 0;
-        for (int i = 0; i < n_points; i++) {
-            if (mode == CoordModePrevious && i > 0) {
-                px += points[i].x;
-                py += points[i].y;
-            } else {
-                px = points[i].x;
-                py = points[i].y;
-            }
-            if (px < INT_MIN || px > INT_MAX || py < INT_MIN || py > INT_MAX)
-                continue;
-            if (!gcIsPlainCopy(gContext, d)) {
-                rasterOpRendererPoint(renderer, (int) px, (int) py, &op);
-            } else if (SDL_RenderDrawPoint(renderer, (int) px, (int) py) != 0) {
-                LOG("SDL_RenderDrawPoint failed in %s: %s\n", __func__,
-                    SDL_GetError());
-            }
-        }
-    }
-    clearRendererClip(renderer);
+    shapeGuardBegin(&sg, d, renderer, &bounds);
+    Bool ok = fillRectsWithPixel(renderer, gc, d, pixels, count, GET_GC(gc));
     shapeGuardEnd(&sg);
-    if (haveBbox)
-        presentDrawableRectIfVisible(d, &pointsBbox);
+    free(pixels);
+    if (!ok) {
+        handleError(0, display, d, 0, BadAlloc, 0);
+        return 0;
+    }
+    if (count)
+        presentDrawableRectIfVisible(d, &bounds);
     return 1;
 }
 
@@ -5680,92 +5508,36 @@ int XDrawSegments(Display *display,
     if (!tileFillUsable(display, d, gc))
         return 0;
     SDL_Rect segUnion =
-        segmentsUnionBbox(segments, nsegments, gContext->lineWidth);
+        segmentsUnionBbox(segments, nsegments, lineEndWidth(gContext));
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &segUnion);
-    if (gContext->fillStyle == FillTiled) {
-        /* XDrawSegments paints each segment independently: intersecting
-         * segments apply the raster operation once for each segment. */
-        Bool ok = True;
-        for (int i = 0; ok && i < nsegments; i++) {
-            if (gContext->lineWidth == 0) {
-                SDL_Point pair[] = {{segments[i].x1, segments[i].y1},
-                                    {segments[i].x2, segments[i].y2}};
-                ok = rasterThinPolyline(renderer, d, gc, pair, 2);
-                continue;
-            }
-            Path path;
-            if (!pathInit(&path)) {
-                ok = False;
-                break;
-            }
-            ok = pathMoveTo(&path, segments[i].x1, segments[i].y1) &&
-                 pathLineTo(&path, segments[i].x2, segments[i].y2) &&
-                 rasterStrokePathOnRenderer(renderer, d, gc, &path);
-            pathFree(&path);
-        }
-        shapeGuardEnd(&sg);
-        if (!ok) {
-            handleError(0, display, d, 0, BadAlloc, 0);
-            return 0;
-        }
-        repaintSegmentDamage(display, d, segments, nsegments,
-                             gContext->lineWidth);
-        return 1;
-    }
-    if (gContext->lineWidth > 0 || gContext->lineStyle != LineSolid ||
-        gContext->fillStyle != FillSolid) {
-        /* Each XDrawSegments segment is an independent primitive, so overlap
-         * must apply non-idempotent raster operations once per segment. */
-        Bool ok = True;
-        for (int i = 0; ok && i < nsegments; ++i)
-            ok = strokeLineOnRenderer(renderer, d, gc, segments[i].x1,
-                                      segments[i].y1, segments[i].x2,
-                                      segments[i].y2);
-        shapeGuardEnd(&sg);
-        if (!ok) {
-            handleError(0, display, d, 0, BadAlloc, 0);
-            return 0;
-        }
-        repaintSegmentDamage(display, d, segments, nsegments,
-                             gContext->lineWidth);
-        return 1;
-    }
-    if (!gcIsPlainCopy(gContext, d)) {
-        RasterOp op = rasterOpFor(gContext, d);
-        int clipCount = getGcClipIterationCount(gc, d);
-        for (int clip = 0; clip < clipCount; clip++) {
-            if (!setGcClipForIteration(renderer, gc, clip, d))
-                continue;
-            for (int i = 0; i < nsegments; i++) {
-                rasterOpRendererLine(renderer, segments[i].x1, segments[i].y1,
-                                     segments[i].x2, segments[i].y2, &op, True);
-            }
-        }
-        clearRendererClip(renderer);
-        shapeGuardEnd(&sg);
-        repaintSegmentDamage(display, d, segments, nsegments,
-                             gContext->lineWidth);
-        return 1;
-    }
-    applySdlDrawState(renderer, gc, gContext->foreground);
 
-    /* SDL_RenderDrawLines would connect the segments; XSegment is disjoint. */
-    int clipCount = getGcClipIterationCount(gc, d);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, d))
-            continue;
-        for (int i = 0; i < nsegments; i++) {
-            if (SDL_RenderDrawLine(renderer, segments[i].x1, segments[i].y1,
-                                   segments[i].x2, segments[i].y2) != 0) {
-                LOG("SDL_RenderDrawLine failed in %s: %s\n", __func__,
-                    SDL_GetError());
-            }
-        }
+    /* Segments are independent, so where they cross a raster operation applies
+     * once for each.
+     */
+    SDL_Point *points =
+        nsegments <= INT_MAX / 2 &&
+                (size_t) nsegments <= SIZE_MAX / 2 / sizeof(*points)
+            ? malloc((size_t) nsegments * 2 * sizeof(*points))
+            : NULL;
+    Bool ok = points != NULL;
+    for (int i = 0; ok && i < nsegments; i++) {
+        points[2 * i] = (SDL_Point) {segments[i].x1, segments[i].y1};
+        points[2 * i + 1] = (SDL_Point) {segments[i].x2, segments[i].y2};
     }
-    clearRendererClip(renderer);
+    if (ok && gContext->lineWidth == 0) {
+        ok = rasterThinLines(renderer, d, gc, points, 2 * nsegments, False);
+    } else {
+        for (int i = 0; ok && i < nsegments; i++)
+            ok = strokePolyline(renderer, d, gc, &points[2 * i], 2, False);
+    }
+    free(points);
     shapeGuardEnd(&sg);
-    repaintSegmentDamage(display, d, segments, nsegments, gContext->lineWidth);
+    presentSegmentDamage(d, segments, nsegments, lineEndWidth(gContext));
+    if (!ok) {
+        handleError(0, display, d, 0, BadAlloc, 0);
+        return 0;
+    }
     return 1;
 }
 
@@ -5789,60 +5561,17 @@ int XDrawLine(Display *display,
     GraphicContext *gContext = GET_GC(gc);
     if (!tileFillUsable(display, d, gc))
         return 0;
-    SDL_Rect damage = lineDamageRect(x1, y1, x2, y2, gContext->lineWidth);
+    SDL_Rect damage = lineDamageRect(x1, y1, x2, y2, lineEndWidth(gContext));
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &damage);
-    Bool thinSolid = gContext->lineWidth == 0 &&
-                     gContext->lineStyle == LineSolid &&
-                     gContext->fillStyle == FillSolid;
-    if (gContext->fillStyle == FillTiled || thinSolid) {
-        SDL_Point pair[] = {{x1, y1}, {x2, y2}};
-        Bool ok = gContext->lineWidth == 0
-                      ? rasterThinPolyline(renderer, d, gc, pair, 2)
-                      : strokeLineOnRenderer(renderer, d, gc, x1, y1, x2, y2);
-        shapeGuardEnd(&sg);
-        if (!ok) {
-            handleError(0, display, d, 0, BadAlloc, 0);
-            return 0;
-        }
-        repaintMappedChildrenInRect(display, d, &damage);
-        return 1;
-    }
-    Bool wideStrokeWanted = gContext->lineWidth > 0 ||
-                            gContext->lineStyle != LineSolid ||
-                            gContext->fillStyle != FillSolid;
-    if (wideStrokeWanted &&
-        strokeLineOnRenderer(renderer, d, gc, x1, y1, x2, y2)) {
-        shapeGuardEnd(&sg);
-        repaintMappedChildrenInRect(display, d, &damage);
-        return 1;
-    }
-
-    /* Wide / non-solid stroke wanted but the path rasterizer failed (typically
-     * pathInit OOM). The fallback below uses SDL_RenderDrawLine which is
-     * single-pixel only; flag the silent lineWidth downgrade so a regression in
-     * the path rasterizer isn't invisible.
-     */
-    if (wideStrokeWanted)
-        LOG("%s: wide-stroke rasterizer failed; falling back to 1-pixel "
-            "line (lineWidth=%d, style=%d)\n",
-            __func__, gContext->lineWidth, gContext->lineStyle);
-    applySdlDrawState(renderer, gc, gContext->foreground);
-    int clipCount = getGcClipIterationCount(gc, d);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, d))
-            continue;
-        if (!gcIsPlainCopy(gContext, d)) {
-            RasterOp op = rasterOpFor(gContext, d);
-            rasterOpRendererLine(renderer, x1, y1, x2, y2, &op, True);
-        } else if (SDL_RenderDrawLine(renderer, x1, y1, x2, y2) != 0) {
-            LOG("SDL_RenderDrawLine failed in %s: %s\n", __func__,
-                SDL_GetError());
-        }
-    }
-    clearRendererClip(renderer);
+    SDL_Point pair[] = {{x1, y1}, {x2, y2}};
+    Bool ok = strokePolyline(renderer, d, gc, pair, 2, False);
     shapeGuardEnd(&sg);
-    repaintMappedChildrenInRect(display, d, &damage);
+    presentDrawableRectIfVisible(d, &damage);
+    if (!ok) {
+        handleError(0, display, d, 0, BadAlloc, 0);
+        return 0;
+    }
     return 1;
 }
 
@@ -5914,83 +5643,38 @@ int XDrawLines(Display *display,
         free(heapPoints);
         return 0;
     }
-    SDL_Rect lineDamage =
-        polylineDamageRect(sdlPoints, npoints, gContext->lineWidth);
+    SDL_Rect lineDamage = polylineDamageRect(sdlPoints, npoints, gContext);
+
+    /* The start of a closed line that ends in a gap gets a projecting cap. If
+     * the first segment goes straight up, that cap reaches as far below it.
+     */
+    if (gContext->lineWidth > 0 && gContext->lineStyle == LineOnOffDash &&
+        gContext->capStyle == CapProjecting &&
+        sdlPoints[0].x == sdlPoints[npoints - 1].x &&
+        sdlPoints[0].y == sdlPoints[npoints - 1].y) {
+        SDL_Point start = sdlPoints[0];
+        int next = 1;
+        while (next < npoints - 1 && sdlPoints[next].x == start.x &&
+               sdlPoints[next].y == start.y)
+            next++;
+        if (sdlPoints[next].x == start.x && sdlPoints[next].y < start.y) {
+            int64_t below = 2 * (int64_t) start.y - sdlPoints[next].y;
+            SDL_Rect cap =
+                lineDamageRect(start.x, start.y, start.x, clampToInt(below),
+                               gContext->lineWidth);
+            unionRect(&lineDamage, &cap, &lineDamage);
+        }
+    }
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &lineDamage);
-    if (gContext->fillStyle == FillTiled) {
-        Bool ok;
-        if (gContext->lineWidth == 0) {
-            ok = rasterThinPolyline(renderer, d, gc, sdlPoints, npoints);
-        } else {
-            Path path;
-            ok = pathInit(&path) &&
-                 pathMoveTo(&path, sdlPoints[0].x, sdlPoints[0].y);
-            for (int i = 1; ok && i < npoints; i++)
-                ok = pathLineTo(&path, sdlPoints[i].x, sdlPoints[i].y);
-            if (ok)
-                ok = rasterStrokePathOnRenderer(renderer, d, gc, &path);
-            pathFree(&path);
-        }
-        shapeGuardEnd(&sg);
-        free(heapPoints);
-        if (!ok) {
-            handleError(0, display, d, 0, BadAlloc, 0);
-            return 0;
-        }
-        repaintMappedChildrenInRect(display, d, &lineDamage);
-        return 1;
-    }
-    if (gContext->lineWidth > 0 || gContext->lineStyle != LineSolid ||
-        gContext->fillStyle != FillSolid) {
-        Path path;
-        if (pathInit(&path)) {
-            Bool ok = pathMoveTo(&path, sdlPoints[0].x, sdlPoints[0].y);
-            for (int i = 1; ok && i < npoints; i++)
-                ok = pathLineTo(&path, sdlPoints[i].x, sdlPoints[i].y);
-            if (ok)
-                ok = rasterStrokePathOnRenderer(renderer, d, gc, &path);
-            pathFree(&path);
-            if (ok) {
-                shapeGuardEnd(&sg);
-                repaintMappedChildrenInRect(display, d, &lineDamage);
-                free(heapPoints);
-                return 1;
-            }
-        }
-    }
-    if (!gcIsPlainCopy(gContext, d)) {
-        RasterOp op = rasterOpFor(gContext, d);
-        int clipCount = getGcClipIterationCount(gc, d);
-        for (int clip = 0; clip < clipCount; clip++) {
-            if (!setGcClipForIteration(renderer, gc, clip, d))
-                continue;
-            for (int i = 0; i + 1 < npoints; i++) {
-                rasterOpRendererLine(renderer, sdlPoints[i].x, sdlPoints[i].y,
-                                     sdlPoints[i + 1].x, sdlPoints[i + 1].y,
-                                     &op, i == 0);
-            }
-        }
-        clearRendererClip(renderer);
-        shapeGuardEnd(&sg);
-        repaintMappedChildrenInRect(display, d, &lineDamage);
-        free(heapPoints);
-        return 1;
-    }
-    applySdlDrawState(renderer, gc, gContext->foreground);
-    int clipCount = getGcClipIterationCount(gc, d);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, d))
-            continue;
-        if (SDL_RenderDrawLines(renderer, &sdlPoints[0], npoints)) {
-            LOG("SDL_RenderDrawLines failed in %s: %s\n", __func__,
-                SDL_GetError());
-        }
-    }
-    clearRendererClip(renderer);
+    Bool ok = strokePolyline(renderer, d, gc, sdlPoints, npoints, True);
     shapeGuardEnd(&sg);
-    repaintMappedChildrenInRect(display, d, &lineDamage);
     free(heapPoints);
+    presentDrawableRectIfVisible(d, &lineDamage);
+    if (!ok) {
+        handleError(0, display, d, 0, BadAlloc, 0);
+        return 0;
+    }
     return 1;
 }
 
@@ -6004,361 +5688,6 @@ int XClearArea(register Display *dpy,
 {
     return compatClearWindowAreaExceptChild(dpy, w, x, y, width, height,
                                             exposures, None);
-}
-
-/* Shared body of XClearArea, plus exceptChild for the moved-child cleanup path
- * (see renderFillRectClipByChildren). exceptChild is None for a plain
- * XClearArea, so the ordinary clip-by-children behavior is unchanged. The
- * X_ClearArea request context is set here rather than in the XClearArea wrapper
- * so the internal move-cleanup caller (postParentExposureForOldArea) also
- * attributes any error it raises to a clear-area request, not a stale opcode.
- */
-int compatClearWindowAreaExceptChild(Display *dpy,
-                                     Window w,
-                                     int x,
-                                     int y,
-                                     unsigned int width,
-                                     unsigned int height,
-                                     Bool exposures,
-                                     Window exceptChild)
-{
-    // https://tronche.com/gui/x/xlib/graphics/XClearArea.html
-    SET_X_SERVER_REQUEST(dpy, X_ClearArea);
-    TYPE_CHECK(w, WINDOW, dpy, 0);
-    if (IS_INPUT_ONLY(w)) {
-        handleError(0, dpy, w, 0, BadMatch, 0);
-        return 0;
-    }
-
-    int winWidth, winHeight;
-    GET_WINDOW_DIMS(w, winWidth, winHeight);
-    int clearX = x, clearY = y;
-    int clearWidth = width == 0 ? winWidth - x : (int) width;
-    int clearHeight = height == 0 ? winHeight - y : (int) height;
-
-    if (clearX < 0) {
-        clearWidth += clearX;
-        clearX = 0;
-    }
-    if (clearY < 0) {
-        clearHeight += clearY;
-        clearY = 0;
-    }
-    if (clearX >= winWidth || clearY >= winHeight || clearWidth <= 0 ||
-        clearHeight <= 0) {
-        return 1;
-    }
-    if (clearX + clearWidth > winWidth)
-        clearWidth = winWidth - clearX;
-    if (clearY + clearHeight > winHeight)
-        clearHeight = winHeight - clearY;
-    SDL_Renderer *renderer = NULL;
-    GET_RENDERER(w, renderer);
-    if (!renderer) {
-        handleError(0, dpy, w, 0, BadDrawable, 0);
-        return 0;
-    }
-
-    SDL_Rect clearRect = {
-        .x = clearX,
-        .y = clearY,
-        .w = clearWidth,
-        .h = clearHeight,
-    };
-
-    /* The fill below overwrites these pixels, so any text stamp covering the
-     * cleared cell is now stale. XClearArea fills the backing without routing
-     * through the present choke point, so invalidate explicitly here.
-     */
-    invalidateTextStampsForDrawableRect(w, &clearRect);
-    Pixmap backgroundPixmap = None;
-    unsigned long backgroundColor = 0;
-    resolveWindowBackground(w, &backgroundPixmap, &backgroundColor);
-    ShapeGuard sg;
-    shapeGuardBegin(&sg, w, renderer, &clearRect);
-    if (backgroundPixmap != None &&
-        backgroundPixmap != (Pixmap) ParentRelative &&
-        IS_TYPE(backgroundPixmap, PIXMAP)) {
-        SDL_Texture *background = GET_PIXMAP_TEXTURE(backgroundPixmap);
-        int textureWidth = 0;
-        int textureHeight = 0;
-        if (background &&
-            SDL_QueryTexture(background, NULL, NULL, &textureWidth,
-                             &textureHeight) == 0 &&
-            textureWidth > 0 && textureHeight > 0) {
-            for (int tileY = clearRect.y; tileY < clearRect.y + clearRect.h;
-                 tileY += textureHeight) {
-                for (int tileX = clearRect.x; tileX < clearRect.x + clearRect.w;
-                     tileX += textureWidth) {
-                    SDL_Rect dest = {
-                        .x = tileX,
-                        .y = tileY,
-                        .w = textureWidth,
-                        .h = textureHeight,
-                    };
-                    SDL_IntersectRect(&dest, &clearRect, &dest);
-                    SDL_Rect src = {
-                        .x = 0,
-                        .y = 0,
-                        .w = dest.w,
-                        .h = dest.h,
-                    };
-                    SDL_RenderCopy(renderer, background, &src, &dest);
-                }
-            }
-        }
-    } else {
-        applySdlDrawState(renderer, NULL, backgroundColor);
-        if (!renderFillRectClipByChildren(renderer, w, &clearRect,
-                                          exceptChild)) {
-            clearRendererClip(renderer);
-            shapeGuardEnd(&sg);
-            LOG("SDL_RenderFillRect failed in %s: %s\n", __func__,
-                SDL_GetError());
-            handleError(0, dpy, w, 0, BadDrawable, 0);
-            return 0;
-        }
-    }
-    shapeGuardEnd(&sg);
-    repaintMappedChildrenInRect(dpy, w, &clearRect);
-
-    if (exposures) {
-        SDL_Rect exposeRect = {
-            .x = clearX,
-            .y = clearY,
-            .w = clearWidth,
-            .h = clearHeight,
-        };
-        postExposeEvent(dpy, w, &exposeRect, 1);
-    }
-
-    return 1;
-}
-
-/* Read-modify-write XCopyArea for non-GXcopy/masked GCs.
- *
- * Returns:
- *   0 - GC is GXcopy with full plane mask; fall through to the fast
- *       plain-blit path.
- *   1 - request handled successfully (read, applied function per
- *       pixel, wrote back).
- * -1 - request failed (intermediate alloc/readback returned an
- *       error). XCopyArea should report failure to the caller.
- */
-static int xCopyAreaRasterOp(Display *display,
-                             Drawable src,
-                             Drawable dest,
-                             GC gc,
-                             int src_x,
-                             int src_y,
-                             unsigned int width,
-                             unsigned int height,
-                             int dest_x,
-                             int dest_y,
-                             const SDL_Rect *exposureSrcRect,
-                             const SDL_Rect *exposureDestRect)
-{
-    if (!gc)
-        return 0;
-    GraphicContext *gContext = GET_GC(gc);
-    if (!gContext)
-        return 0;
-    if (gcIsPlainCopy(gContext, dest))
-        return 0;
-    if (width == 0 || height == 0)
-        return 1;
-    if (width > (unsigned int) (INT_MAX / (int) sizeof(Uint32))) {
-        handleError(0, display, src, 0, BadValue, 0);
-        return -1;
-    }
-
-    /* Resolve the source renderer FIRST and read its pixels before the
-     * destination renderer is touched. GET_RENDERER can lazily attach an
-     * SDL_Texture render target to the drawable, which switches the active
-     * target. Resolving dest first and then reading from src would, for a
-     * same-renderer src/dest pair, read destination pixels into srcPixels and
-     * silently corrupt the GXxor/GXand result.
-     */
-    SDL_Renderer *srcRenderer = NULL;
-    GET_RENDERER_READONLY(src, srcRenderer);
-    if (!srcRenderer) {
-        handleError(0, display, src, 0, BadDrawable, 0);
-        return -1;
-    }
-    int destWidth = 0;
-    int destHeight = 0;
-    if (!getDrawableSize(dest, &destWidth, &destHeight)) {
-        handleError(0, display, dest, 0, BadDrawable, 0);
-        return -1;
-    }
-    SDL_Rect requestedDestRect = {dest_x, dest_y, (int) width, (int) height};
-    SDL_Rect destBounds = {0, 0, destWidth, destHeight};
-    SDL_Rect destRect;
-    if (!SDL_IntersectRect(&requestedDestRect, &destBounds, &destRect)) {
-        if (gcWantsGraphicsExposures(gc))
-            postEvent(display, dest, NoExpose, X_CopyArea, 0);
-        return 1;
-    }
-    int64_t srcReadX = (int64_t) src_x + ((int64_t) destRect.x - dest_x);
-    int64_t srcReadY = (int64_t) src_y + ((int64_t) destRect.y - dest_y);
-    if (srcReadX < INT_MIN || srcReadX > INT_MAX || srcReadY < INT_MIN ||
-        srcReadY > INT_MAX) {
-        handleError(0, display, src, 0, BadValue, 0);
-        return -1;
-    }
-    SDL_Rect srcRect = {(int) srcReadX, (int) srcReadY, destRect.w, destRect.h};
-
-    size_t pixelCount = (size_t) destRect.w * (size_t) destRect.h;
-    if (pixelCount > SIZE_MAX / sizeof(Uint32))
-        return -1;
-
-    /* calloc instead of malloc: some SDL_RenderReadPixels backends silently
-     * partial-fill when the requested rect intersects out-of-bounds; the rest
-     * stays zero rather than feeding uninitialized heap into
-     * applyRasterOp.
-     */
-    Uint32 *srcPixels = calloc(pixelCount, sizeof(Uint32));
-    Uint32 *destPixels = calloc(pixelCount, sizeof(Uint32));
-    if (!srcPixels || !destPixels) {
-        free(srcPixels);
-        free(destPixels);
-        handleOutOfMemory(0, display, 0, 0);
-        return -1;
-    }
-
-    /* Free path is unified: all error exits jump to cleanup_pixels, which frees
-     * both pixel buffers. srcPixels is no longer touched after the pixel-math
-     * loop, but holding onto it until the single cleanup site is far simpler
-     * than threading separate free sites.
-     */
-    size_t pitchSize = (size_t) destRect.w * sizeof(Uint32);
-    int pitch = (int) pitchSize;
-    SDL_Texture *texture = NULL;
-    SDL_Renderer *destRenderer = NULL;
-
-    /* SDL_RenderReadPixels reads absolute render-target coordinates and ignores
-     * the active viewport, while the caller passes srcRect / destRect in
-     * drawable-local (viewport-relative) coordinates. For a child window whose
-     * renderer is offset, raw read would pull from the wrong pixels. Translate
-     * by each renderer's viewport origin the same way getRenderSurfaceRect does
-     * for its readback.
-     */
-    SDL_Rect srcViewport;
-    SDL_RenderGetViewport(srcRenderer, &srcViewport);
-    SDL_Rect srcReadRect = {srcRect.x + srcViewport.x,
-                            srcRect.y + srcViewport.y, srcRect.w, srcRect.h};
-    if (SDL_RenderReadPixels(srcRenderer, &srcReadRect,
-                             SDL_PIXELFORMAT_ARGB8888, srcPixels, pitch) != 0) {
-        LOG("SDL_RenderReadPixels src failed in %s: %s\n", __func__,
-            SDL_GetError());
-        goto cleanup_pixels;
-    }
-    GET_RENDERER(dest, destRenderer);
-    if (!destRenderer) {
-        handleError(0, display, dest, 0, BadDrawable, 0);
-        goto cleanup_pixels;
-    }
-    SDL_Rect destViewport;
-    SDL_RenderGetViewport(destRenderer, &destViewport);
-    SDL_Rect destReadRect = {destRect.x + destViewport.x,
-                             destRect.y + destViewport.y, destRect.w,
-                             destRect.h};
-    if (SDL_RenderReadPixels(destRenderer, &destReadRect,
-                             SDL_PIXELFORMAT_ARGB8888, destPixels,
-                             pitch) != 0) {
-        LOG("SDL_RenderReadPixels dest failed in %s: %s\n", __func__,
-            SDL_GetError());
-        goto cleanup_pixels;
-    }
-
-    RasterOp op = rasterOpFor(gContext, dest);
-    for (size_t i = 0; i < pixelCount; i++) {
-        destPixels[i] = applyRasterOp(&op, srcPixels[i], destPixels[i]);
-    }
-
-    SDL_Surface *surface =
-        SDL_CreateRGBSurfaceWithFormatFrom(destPixels, destRect.w, destRect.h,
-                                           32, pitch, SDL_PIXELFORMAT_ARGB8888);
-    if (!surface)
-        goto cleanup_pixels;
-    texture = SDL_CreateTextureFromSurface(destRenderer, surface);
-    SDL_FreeSurface(surface);
-    if (!texture)
-        goto cleanup_pixels;
-    SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
-
-    ShapeGuard sg;
-    shapeGuardBegin(&sg, dest, destRenderer, &destRect);
-    SDL_Rect whole = {0, 0, destRect.w, destRect.h};
-    Bool clipKids = gContext->subWindowMode == ClipByChildren;
-    int clipCount = getGcClipIterationCount(gc, dest);
-    Bool copied = True;
-    for (int clip = 0; copied && clip < clipCount; clip++) {
-        if (!setGcClipForIteration(destRenderer, gc, clip, dest))
-            continue;
-        copied =
-            clipKids
-                ? renderCopyClipByChildren(destRenderer, dest, texture, &whole,
-                                           &destRect) == 0
-                : SDL_RenderCopy(destRenderer, texture, &whole, &destRect) == 0;
-    }
-    clearRendererClip(destRenderer);
-    Bool shapeOk = shapeGuardEnd(&sg);
-    SDL_DestroyTexture(texture);
-    free(srcPixels);
-    free(destPixels);
-    if (!copied) {
-        handleError(0, display, src, 0, BadMatch, 0);
-        return -1;
-    }
-    postCopyAreaExposure(display, src, dest, gc, exposureSrcRect,
-                         exposureDestRect, &destRect);
-    if (shapeOk)
-        presentDrawableRectIfVisible(dest, &destRect);
-    return 1;
-
-cleanup_pixels:
-    free(srcPixels);
-    free(destPixels);
-    return -1;
-}
-
-/* Clamp a 1:1 XCopyArea source rect to a source texture's pixel bounds,
- * shrinking the destination rect by the same trailing amount so the copy stays
- * pixel-exact. A pixmap whose backing texture is smaller than the requested
- * source region (e.g. an editor back-buffer snapped to a whole-cell grid while
- * the Expose event carries the full sub-cell window size) would otherwise have
- * its trailing row/column stretched or dropped by SDL_RenderCopy. Leading
- * offsets (src_x/src_y past the texture) collapse the rect to empty, matching
- * X11's "source region outside the drawable copies nothing" contract. No-op
- * when the texture query fails or the rect already fits.
- */
-static void clampCopyAreaSrcRect(SDL_Texture *srcTexture,
-                                 SDL_Rect *srcRect,
-                                 SDL_Rect *destRect)
-{
-    if (!srcTexture || !srcRect || !destRect)
-        return;
-    int texW = 0, texH = 0;
-    if (SDL_QueryTexture(srcTexture, NULL, NULL, &texW, &texH) != 0)
-        return;
-    if (srcRect->x >= texW || srcRect->y >= texH) {
-        srcRect->w = 0;
-        srcRect->h = 0;
-        destRect->w = 0;
-        destRect->h = 0;
-        return;
-    }
-    if (srcRect->x + srcRect->w > texW) {
-        int trim = srcRect->x + srcRect->w - texW;
-        srcRect->w -= trim;
-        destRect->w -= trim;
-    }
-    if (srcRect->y + srcRect->h > texH) {
-        int trim = srcRect->y + srcRect->h - texH;
-        srcRect->h -= trim;
-        destRect->h -= trim;
-    }
 }
 
 int XCopyArea(Display *display,
@@ -6384,29 +5713,10 @@ int XCopyArea(Display *display,
         return 0;
     }
 
-    /* Reject anything whose extents would overflow signed int. Downstream
-     * SDL_Rect math uses int x/y/w/h and would wrap; capping width/height alone
-     * is not enough because src_x + width or dest_x + width can still overflow
-     * with a negative-leaning coordinate.
-     */
-    if (width > (unsigned int) INT_MAX || height > (unsigned int) INT_MAX ||
-        (int64_t) src_x + (int64_t) width > INT_MAX ||
-        (int64_t) src_y + (int64_t) height > INT_MAX ||
-        (int64_t) dest_x + (int64_t) width > INT_MAX ||
-        (int64_t) dest_y + (int64_t) height > INT_MAX) {
-        handleError(0, display, src, 0, BadValue, 0);
+    if (IS_TYPE(src, WINDOW) && IS_INPUT_ONLY(src)) {
+        LOG("BadMatch: Got input only window as the source in %s!\n", __func__);
+        handleError(0, display, src, 0, BadMatch, 0);
         return 0;
-    }
-    if (IS_TYPE(src, WINDOW)) {
-        if (IS_INPUT_ONLY(src)) {
-            LOG("BadMatch: Got input only window as the source in %s!\n",
-                __func__);
-            handleError(0, display, src, 0, BadMatch, 0);
-            return 0;
-        } else if (GET_WINDOW_STRUCT(src)->mapState == UnMapped &&
-                   !GET_WINDOW_STRUCT(src)->sdlTexture) {
-            return 0;
-        }
     }
     if (IS_TYPE(dest, WINDOW) && IS_INPUT_ONLY(dest)) {
         LOG("BadMatch: Got input only window as the destination in %s!\n",
@@ -6415,297 +5725,8 @@ int XCopyArea(Display *display,
         return 0;
     }
 
-    SDL_Rect requestedSrcRect = {src_x, src_y, (int) width, (int) height};
-    SDL_Rect requestedDestRect = {dest_x, dest_y, (int) width, (int) height};
-    SDL_Rect srcRect;
-    SDL_Rect destRect;
-    if (!clipCopyAreaRects(src, dest, src_x, src_y, width, height, dest_x,
-                           dest_y, &srcRect, &destRect)) {
-        int destWidth = 0, destHeight = 0;
-        SDL_Rect destBounds;
-        if (getDrawableSize(dest, &destWidth, &destHeight)) {
-            destBounds = (SDL_Rect) {0, 0, destWidth, destHeight};
-            if (SDL_IntersectRect(&requestedDestRect, &destBounds, &destRect)) {
-                postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                                     &requestedDestRect, NULL);
-                return 1;
-            }
-        }
-        if (gcWantsGraphicsExposures(gc))
-            postEvent(display, dest, NoExpose, X_CopyArea, 0);
-        return 1;
-    }
-    src_x = srcRect.x;
-    src_y = srcRect.y;
-    dest_x = destRect.x;
-    dest_y = destRect.y;
-    width = (unsigned int) destRect.w;
-    height = (unsigned int) destRect.h;
-
-    /* Non-GXcopy or masked plane masks need per-pixel arithmetic that
-     * SDL_RenderCopy cannot express. xCopyAreaRasterOp does the slow
-     * read-modify-write through SDL_RenderReadPixels and returns 1 if it
-     * handled the request, 0 to fall through to the fast plain-blit path.
-     */
-    {
-        int rasterRc = xCopyAreaRasterOp(display, src, dest, gc, src_x, src_y,
-                                         width, height, dest_x, dest_y,
-                                         &requestedSrcRect, &requestedDestRect);
-        if (rasterRc != 0)
-            return rasterRc > 0 ? 1 : 0;
-    }
-    if (IS_TYPE(dest, WINDOW)) {
-        SDL_Renderer *destRenderer = getWindowRenderer(dest);
-        if (!destRenderer) {
-            handleError(0, display, dest, 0, BadDrawable, 0);
-            return 0;
-        }
-
-        /* Fast path: source is a Pixmap (already an SDL_Texture) and the
-         * destination is drawing on the same renderer that owns the pixmap
-         * texture. Skip the readback-and-upload dance and let SDL_RenderCopy
-         * stay in renderer space.
-         */
-        if (IS_TYPE(src, PIXMAP)) {
-            SDL_Texture *pixmapTexture = GET_PIXMAP_TEXTURE(src);
-            SDL_Renderer *pixmapRenderer =
-                GET_WINDOW_STRUCT(SCREEN_WINDOW)->sdlRenderer;
-            if (pixmapTexture && destRenderer == pixmapRenderer) {
-                SDL_Rect fastSrc = srcRect;
-                SDL_Rect fastDest = destRect;
-
-                /* XCopyArea is a 1:1 blit: a source rect that runs past the
-                 * source pixmap must copy only the in-bounds portion (X11
-                 * leaves the rest untouched), not stretch the smaller region
-                 * over the whole dest. SDL_RenderCopy would otherwise scale or
-                 * clip per backend, dropping the trailing row/column. Clamp the
-                 * copy rect to the texture and shrink the dest by the same
-                 * amount so the copy stays pixel-exact; the exposure check
-                 * below still uses the original requested rectangle.
-                 */
-                clampCopyAreaSrcRect(pixmapTexture, &fastSrc, &fastDest);
-                if (fastSrc.w <= 0 || fastSrc.h <= 0) {
-                    postCopyAreaExposure(display, src, dest, gc,
-                                         &requestedSrcRect, &requestedDestRect,
-                                         NULL);
-                    return 1;
-                }
-                SDL_SetTextureBlendMode(pixmapTexture, SDL_BLENDMODE_NONE);
-                ShapeGuard fastSg;
-                shapeGuardBegin(&fastSg, dest, destRenderer, &fastDest);
-                Bool fastClipKids = GET_GC(gc)->subWindowMode == ClipByChildren;
-                int fastClipCount = getGcClipIterationCount(gc, dest);
-                int fastRcCopy = 0;
-                for (int clip = 0; clip < fastClipCount; clip++) {
-                    if (!setGcClipForIteration(destRenderer, gc, clip, dest))
-                        continue;
-                    int copyRc =
-                        fastClipKids
-                            ? renderCopyClipByChildren(destRenderer, dest,
-                                                       pixmapTexture, &fastSrc,
-                                                       &fastDest)
-                            : SDL_RenderCopy(destRenderer, pixmapTexture,
-                                             &fastSrc, &fastDest);
-                    if (copyRc != 0) {
-                        LOG("SDL_RenderCopy failed in %s fast path: %s\n",
-                            __func__, SDL_GetError());
-                        fastRcCopy = -1;
-                        break;
-                    }
-                }
-                clearRendererClip(destRenderer);
-                Bool fastShapeOk = shapeGuardEnd(&fastSg);
-                if (fastRcCopy != 0) {
-                    handleError(0, display, src, 0, BadMatch, 0);
-                    return 0;
-                }
-                postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                                     &requestedDestRect, &fastDest);
-                if (fastShapeOk)
-                    presentDrawableRectIfVisible(dest, &fastDest);
-                return 1;
-            }
-        }
-        SDL_Renderer *srcRenderer;
-        GET_RENDERER_READONLY(src, srcRenderer);
-        if (!srcRenderer) {
-            handleError(0, display, src, 0, BadDrawable, 0);
-            return 0;
-        }
-
-        /* Same 1:1 clamp as the fast path: for a Pixmap source, restrict the
-         * copy to the pixmap texture so a src rect that runs off the pixmap
-         * leaves the trailing dest row/column untouched instead of painting the
-         * zero-padded (black) readback getRenderSurfaceRect would return. The
-         * exposure check below still uses the original requested rectangle.
-         */
-        if (IS_TYPE(src, PIXMAP)) {
-            clampCopyAreaSrcRect(GET_PIXMAP_TEXTURE(src), &srcRect, &destRect);
-            if (srcRect.w <= 0 || srcRect.h <= 0) {
-                postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                                     &requestedDestRect, NULL);
-                return 1;
-            }
-        }
-        SDL_Surface *srcSurface = getRenderSurfaceRect(srcRenderer, &srcRect);
-        if (!srcSurface) {
-            handleError(0, display, src, 0, BadMatch, 0);
-            return 0;
-        }
-        SDL_Texture *srcTexture =
-            SDL_CreateTextureFromSurface(destRenderer, srcSurface);
-        SDL_FreeSurface(srcSurface);
-        if (!srcTexture) {
-            LOG("SDL_CreateTextureFromSurface failed in %s: %s\n", __func__,
-                SDL_GetError());
-            handleError(0, display, src, 0, BadMatch, 0);
-            return 0;
-        }
-        destRenderer = getWindowRenderer(dest);
-        if (!destRenderer) {
-            SDL_DestroyTexture(srcTexture);
-            handleError(0, display, dest, 0, BadDrawable, 0);
-            return 0;
-        }
-
-        /* XCopyArea is GXcopy: destination pixels are replaced, not blended.
-         * SDL_RenderCopy ignores renderer draw color/blend state, so only the
-         * texture blend mode matters here.
-         */
-        SDL_SetTextureBlendMode(srcTexture, SDL_BLENDMODE_NONE);
-        srcRect.x = 0;
-        srcRect.y = 0;
-        ShapeGuard sg;
-        shapeGuardBegin(&sg, dest, destRenderer, &destRect);
-        Bool clipKids = GET_GC(gc)->subWindowMode == ClipByChildren;
-        int clipCount = getGcClipIterationCount(gc, dest);
-        int rcCopy = 0;
-        for (int clip = 0; clip < clipCount; clip++) {
-            if (!setGcClipForIteration(destRenderer, gc, clip, dest))
-                continue;
-            int copyRc = clipKids ? renderCopyClipByChildren(
-                                        destRenderer, dest, srcTexture,
-                                        &srcRect, &destRect)
-                                  : SDL_RenderCopy(destRenderer, srcTexture,
-                                                   &srcRect, &destRect);
-            if (copyRc != 0) {
-                LOG("SDL_RenderCopy failed in %s: %s\n", __func__,
-                    SDL_GetError());
-                rcCopy = -1;
-                break;
-            }
-        }
-        clearRendererClip(destRenderer);
-        Bool slowShapeOk = shapeGuardEnd(&sg);
-        if (rcCopy != 0) {
-            handleError(0, display, src, 0, BadMatch, 0);
-            SDL_DestroyTexture(srcTexture);
-            return 0;
-        }
-        SDL_DestroyTexture(srcTexture);
-        postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                             &requestedDestRect, &destRect);
-        if (slowShapeOk)
-            presentDrawableRectIfVisible(dest, &destRect);
-        return 1;
-    }
-
-    if (IS_TYPE(src, PIXMAP) && IS_TYPE(dest, PIXMAP) && src != dest) {
-        SDL_Texture *pixmapTexture = GET_PIXMAP_TEXTURE(src);
-        SDL_Renderer *sharedRenderer =
-            GET_WINDOW_STRUCT(SCREEN_WINDOW)->sdlRenderer;
-        SDL_Renderer *destRenderer = NULL;
-        GET_RENDERER(dest, destRenderer);
-        if (!destRenderer) {
-            handleError(0, display, dest, 0, BadDrawable, 0);
-            return 0;
-        }
-        if (pixmapTexture && destRenderer == sharedRenderer) {
-            SDL_SetTextureBlendMode(pixmapTexture, SDL_BLENDMODE_NONE);
-            int clipCount = getGcClipIterationCount(gc, dest);
-            int rcCopy = 0;
-            for (int clip = 0; clip < clipCount; clip++) {
-                if (!setGcClipForIteration(destRenderer, gc, clip, dest))
-                    continue;
-                if (SDL_RenderCopy(destRenderer, pixmapTexture, &srcRect,
-                                   &destRect) != 0) {
-                    LOG("SDL_RenderCopy failed in %s pixmap fast path: %s\n",
-                        __func__, SDL_GetError());
-                    rcCopy = -1;
-                    break;
-                }
-            }
-            clearRendererClip(destRenderer);
-            if (rcCopy != 0) {
-                handleError(0, display, src, 0, BadMatch, 0);
-                return 0;
-            }
-            postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                                 &requestedDestRect, &destRect);
-            return 1;
-        }
-    }
-
-    SDL_Renderer *srcRenderer;
-    GET_RENDERER_READONLY(src, srcRenderer);
-    if (!srcRenderer) {
-        handleError(0, display, src, 0, BadDrawable, 0);
-        return 0;
-    }
-    SDL_Surface *srcSurface = getRenderSurfaceRect(srcRenderer, &srcRect);
-    if (!srcSurface) {
-        handleError(0, display, src, 0, BadMatch, 0);
-        return 0;
-    }
-
-    SDL_Renderer *destRenderer;
-    GET_RENDERER(dest, destRenderer);
-    if (!destRenderer) {
-        SDL_FreeSurface(srcSurface);
-        handleError(0, display, dest, 0, BadDrawable, 0);
-        return 0;
-    }
-    SDL_Texture *srcTexture =
-        SDL_CreateTextureFromSurface(destRenderer, srcSurface);
-    SDL_FreeSurface(srcSurface);
-    if (!srcTexture) {
-        LOG("SDL_CreateTextureFromSurface failed in %s pixmap path: %s\n",
-            __func__, SDL_GetError());
-        handleError(0, display, src, 0, BadMatch, 0);
-        return 0;
-    }
-
-    SDL_Rect copySrc = {
-        .x = 0,
-        .y = 0,
-        .w = (int) width,
-        .h = (int) height,
-    };
-    SDL_SetTextureBlendMode(srcTexture, SDL_BLENDMODE_NONE);
-    int clipCount = getGcClipIterationCount(gc, dest);
-    int rcCopy = 0;
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(destRenderer, gc, clip, dest))
-            continue;
-        if (SDL_RenderCopy(destRenderer, srcTexture, &copySrc, &destRect) !=
-            0) {
-            LOG("SDL_RenderCopy failed in %s pixmap path: %s\n", __func__,
-                SDL_GetError());
-            rcCopy = -1;
-            break;
-        }
-    }
-    clearRendererClip(destRenderer);
-    SDL_DestroyTexture(srcTexture);
-    if (rcCopy != 0) {
-        handleError(0, display, src, 0, BadMatch, 0);
-        return 0;
-    }
-
-    postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                         &requestedDestRect, &destRect);
-    presentDrawableRectIfVisible(dest, &destRect);
-    return 1;
+    return copyDrawable(display, src, dest, gc, src_x, src_y, width, height,
+                        dest_x, dest_y, 0);
 }
 
 /* Xorg's miPolyRectangle decomposes solid mitered outlines into independent
@@ -6771,93 +5792,30 @@ int XDrawRectangle(Display *display,
     if (!tileFillUsable(display, d, gc))
         return 0;
 
-    /* SDL_RenderDrawRect outlines a w-by-h pixel rect; the X11 spec is (w+1) by
-     * (h+1). Clamp in int64 so an unsigned width near UINT_MAX can't wrap into
-     * a negative SDL_Rect.w or wrap the path corners.
+    /* Exact for a thin outline, so that it keeps the stamp of text beside it.
      */
-    SDL_Rect rectDamage = {
-        .x = x,
-        .y = y,
-        .w = clampToInt((int64_t) width + 1),
-        .h = clampToInt((int64_t) height + 1),
-    };
-    int rightX = clampToInt((int64_t) x + width);
-    int bottomY = clampToInt((int64_t) y + height);
-    Bool tiledOutline = gContext->fillStyle == FillTiled;
-    Bool solidWide = gContext->fillStyle == FillSolid &&
-                     gContext->lineStyle == LineSolid &&
-                     gContext->lineWidth > 1;
-    if ((tiledOutline || gContext->fillStyle == FillSolid) &&
-        gContext->lineStyle == LineSolid && gContext->joinStyle == JoinMiter &&
-        gContext->lineWidth > 0 && (width != 0 || height != 0)) {
-        SDL_Rect strokeDamage =
-            arcDamageRect(x, y, width, height, arcStrokePad(gc));
-        ShapeGuard sg;
-        shapeGuardBegin(&sg, d, renderer, &strokeDamage);
-        Bool ok = drawMiteredRectangle(renderer, d, gc, x, y, width, height);
-        shapeGuardEnd(&sg);
-        if (!ok) {
-            handleError(0, display, d, 0, BadAlloc, 0);
-            return 0;
-        }
-        repaintMappedChildrenInRect(display, d, &strokeDamage);
-        return 1;
-    }
-    if (tiledOutline || solidWide || gContext->lineWidth > 1 ||
-        gContext->lineStyle != LineSolid) {
-        Path path;
-        if (pathInit(&path)) {
-            /* Wide / non-solid strokes paint outside the geometric rect, so
-             * inflate the damage by the stroke pad before snapshotting the
-             * shape baseline and marking the present. arcDamageRect does the
-             * same +1 width / +1 height correction this path needs.
-             */
-            SDL_Rect strokeDamage =
-                arcDamageRect(x, y, width, height, arcStrokePad(gc));
-            ShapeGuard sg;
-            shapeGuardBegin(&sg, d, renderer, &strokeDamage);
-            Bool ok = pathMoveTo(&path, x, y) && pathLineTo(&path, rightX, y) &&
-                      pathLineTo(&path, rightX, bottomY) &&
-                      pathLineTo(&path, x, bottomY) && pathLineTo(&path, x, y);
-            if (ok)
-                ok = rasterStrokePathOnRenderer(renderer, d, gc, &path);
-            pathFree(&path);
-            shapeGuardEnd(&sg);
-            if (ok) {
-                repaintMappedChildrenInRect(display, d, &strokeDamage);
-                return 1;
-            }
-        }
-        if (tiledOutline || solidWide) {
-            handleError(0, display, d, 0, BadAlloc, 0);
-            return 0;
-        }
-    }
+    SDL_Rect damage = arcDamageRect(
+        x, y, width, height, gContext->lineWidth == 0 ? 0 : arcStrokePad(gc));
     ShapeGuard sg;
-    shapeGuardBegin(&sg, d, renderer, &rectDamage);
-    if (!gcIsPlainCopy(gContext, d)) {
-        RasterOp op = rasterOpFor(gContext, d);
-        int clipCount = getGcClipIterationCount(gc, d);
-        for (int clip = 0; clip < clipCount; clip++) {
-            if (!setGcClipForIteration(renderer, gc, clip, d))
-                continue;
-            rasterOpRendererRectOutline(renderer, x, y, width, height, &op);
-        }
+    shapeGuardBegin(&sg, d, renderer, &damage);
+    Bool ok;
+    if (gContext->lineWidth > 0 && gContext->lineStyle == LineSolid &&
+        gContext->joinStyle == JoinMiter && (width != 0 || height != 0)) {
+        ok = drawMiteredRectangle(renderer, d, gc, x, y, width, height);
     } else {
-        applySdlDrawState(renderer, gc, gContext->foreground);
-        int clipCount = getGcClipIterationCount(gc, d);
-        for (int clip = 0; clip < clipCount; clip++) {
-            if (!setGcClipForIteration(renderer, gc, clip, d))
-                continue;
-            if (SDL_RenderDrawRect(renderer, &rectDamage)) {
-                LOG("SDL_RenderDrawRect failed in %s: %s\n", __func__,
-                    SDL_GetError());
-            }
-        }
+        /* Clamped in 64 bits, as a width near UINT_MAX would wrap. */
+        int right = clampToInt((int64_t) x + width);
+        int bottom = clampToInt((int64_t) y + height);
+        SDL_Point corners[] = {
+            {x, y}, {right, y}, {right, bottom}, {x, bottom}, {x, y}};
+        ok = strokePolyline(renderer, d, gc, corners, 5, True);
     }
-    clearRendererClip(renderer);
     shapeGuardEnd(&sg);
-    repaintMappedChildrenInRect(display, d, &rectDamage);
+    presentDrawableRectIfVisible(d, &damage);
+    if (!ok) {
+        handleError(0, display, d, 0, BadAlloc, 0);
+        return 0;
+    }
     return 1;
 }
 
@@ -6901,47 +5859,16 @@ int XFillRectangle(Display *dpy,
     return XFillRectangles(dpy, d, gc, &rect, 1);
 }
 
-/* Fill a batch of rectangles under the active clip. ClipByChildren windows fill
- * one rect at a time so occluding children can be punched out per rect;
- * everything else takes SDL's batched fill.
- */
-static void fillRectsClipAware(SDL_Renderer *renderer,
-                               Drawable d,
-                               const SDL_Rect *rects,
-                               int count,
-                               Bool clipByChildren)
+static Bool paintSolidRects(SDL_Renderer *renderer,
+                            const SDL_Rect *rects,
+                            int count,
+                            const void *context)
 {
-    if (clipByChildren) {
-        for (int r = 0; r < count; r++) {
-            if (!renderFillRectClipByChildren(renderer, d, &rects[r], None))
-                LOG("SDL_RenderFillRect failed in %s: %s\n", __func__,
-                    SDL_GetError());
-        }
-    } else if (SDL_RenderFillRects(renderer, rects, count)) {
-        LOG("SDL_RenderFillRects failed in %s: %s\n", __func__, SDL_GetError());
-    }
-}
-
-/* Solid-fill every rect in the given color, honoring the GC clip iterations and
- * ClipByChildren. Shared by the plain FillSolid GXcopy path and the opaque
- * stipple fallback, which fill identically apart from the color.
- */
-static void fillSolidRectsClipAware(SDL_Renderer *renderer,
-                                    GC gc,
-                                    Drawable d,
-                                    const SDL_Rect *rects,
-                                    int count,
-                                    unsigned long color,
-                                    Bool clipByChildren)
-{
-    applySdlDrawState(renderer, gc, color);
-    int clipCount = getGcClipIterationCount(gc, d);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, d))
-            continue;
-        fillRectsClipAware(renderer, d, rects, count, clipByChildren);
-    }
-    clearRendererClip(renderer);
+    (void) context;
+    if (SDL_RenderFillRects(renderer, rects, count) == 0)
+        return True;
+    LOG("SDL_RenderFillRects failed in %s: %s\n", __func__, SDL_GetError());
+    return False;
 }
 
 /* Turn the GC stipple pixmap into a colored, alpha-keyed tile texture that
@@ -6956,9 +5883,8 @@ static void fillSolidRectsClipAware(SDL_Renderer *renderer,
  */
 static SDL_Texture *stippleStamp(SDL_Renderer *renderer,
                                  PixmapStruct *sp,
-                                 Pixmap stipplePixmap,
-                                 unsigned long fgc,
-                                 unsigned long bgc,
+                                 Uint32 fgc,
+                                 Uint32 bgc,
                                  Bool opaque)
 {
     if (sp->stippleStamp && sp->stampRenderer == renderer &&
@@ -6966,7 +5892,7 @@ static SDL_Texture *stippleStamp(SDL_Renderer *renderer,
         return sp->stippleStamp;
     int sw = (int) sp->width, sh = (int) sp->height;
     SDL_Rect full = {0, 0, sw, sh};
-    SDL_Surface *stip = getPixmapSurfaceRect(stipplePixmap, &full);
+    SDL_Surface *stip = pixmapSurfaceRect(sp, &full);
     if (!stip)
         return NULL;
 
@@ -6986,13 +5912,7 @@ static SDL_Texture *stippleStamp(SDL_Renderer *renderer,
         SDL_FreeSurface(stip);
         return NULL;
     }
-    Uint32 fg = ((Uint32) GET_RED_FROM_COLOR(fgc) << 24) |
-                ((Uint32) GET_GREEN_FROM_COLOR(fgc) << 16) |
-                ((Uint32) GET_BLUE_FROM_COLOR(fgc) << 8) | 0xffu;
-    Uint32 bg = opaque ? (((Uint32) GET_RED_FROM_COLOR(bgc) << 24) |
-                          ((Uint32) GET_GREEN_FROM_COLOR(bgc) << 16) |
-                          ((Uint32) GET_BLUE_FROM_COLOR(bgc) << 8) | 0xffu)
-                       : 0u;
+    Uint32 fg = argbToRgba(fgc), bg = opaque ? argbToRgba(bgc) : 0u;
     if (SDL_LockSurface(stip) != 0) {
         SDL_FreeSurface(stip);
         SDL_FreeSurface(stamp);
@@ -7035,135 +5955,9 @@ static SDL_Texture *stippleStamp(SDL_Renderer *renderer,
     sp->stampFg = fgc;
     sp->stampBg = bgc;
     sp->stampOpaque = opaque;
-    liveStippleStampCount++;
+    sp->nextStamped = stampedPixmaps;
+    stampedPixmaps = sp;
     return tex;
-}
-
-static Bool renderStippleRasterOp(SDL_Renderer *renderer,
-                                  GC gc,
-                                  Drawable d,
-                                  GraphicContext *ctx,
-                                  PixmapStruct *sp,
-                                  const SDL_Rect *rects,
-                                  int count,
-                                  Bool opaque,
-                                  Bool clipByChildren);
-
-/* Fill rectangles with the GC stipple pattern. Magic paints most layers this
- * way (metal, wells, contacts, the darker diffusions): a 1-bpp pattern pixmap
- * selects which pixels take the foreground. Tile a cached stamp texture across
- * each rectangle, phased by the tile/stipple origin and honoring the GC clip
- * and ClipByChildren the same way the solid path does. Without this the
- * stippled layers rendered as nothing (FillStippled) or a flat background block
- * (FillOpaqueStippled), so half of a scmos layout was invisible.
- */
-static Bool renderStippleRects(SDL_Renderer *renderer,
-                               GC gc,
-                               Drawable d,
-                               GraphicContext *gContext,
-                               const SDL_Rect *rects,
-                               int count,
-                               Bool opaque,
-                               Bool clipByChildren)
-{
-    if (gContext->stipple == None || !IS_TYPE(gContext->stipple, PIXMAP))
-        return False;
-
-    PixmapStruct *sp = GET_PIXMAP_STRUCT(gContext->stipple);
-
-    /* Real stipples are tiny (8x8 up to 32x32). Cap well above that: a larger
-     * stipple would make stippleStamp request a multi-period surface whose
-     * width*height*4 could overflow SDL's size math, and would spin an
-     * O(width*height) bake loop. Fall back to a solid fill instead.
-     */
-    if (!sp || sp->width == 0 || sp->height == 0 || sp->width > 4096 ||
-        sp->height > 4096)
-        return False;
-    if (!gcIsPlainCopy(gContext, d))
-        return renderStippleRasterOp(renderer, gc, d, gContext, sp, rects,
-                                     count, opaque, clipByChildren);
-    int sw = (int) sp->width, sh = (int) sp->height;
-    unsigned long fgc = colorWithOpaqueDefault(gContext->foreground);
-    unsigned long bgc = colorWithOpaqueDefault(gContext->background);
-    SDL_Texture *tex =
-        stippleStamp(renderer, sp, gContext->stipple, fgc, bgc, opaque);
-    if (!tex)
-        return False;
-
-    /* The stamp bakes in a whole number of pattern periods (see stippleStamp),
-     * so step tiles by its actual size, not the base period. Alignment below
-     * still uses sw/sh, which is safe because the stamp size is a multiple of
-     * them. Fall back to the base period if the query fails.
-     */
-    int stampW = sw, stampH = sh;
-    SDL_QueryTexture(tex, NULL, NULL, &stampW, &stampH);
-    if (stampW < sw)
-        stampW = sw;
-    if (stampH < sh)
-        stampH = sh;
-    int ox = gContext->tileStipOriginX, oy = gContext->tileStipOriginY;
-    Bool ok = True;
-    int clipCount = getGcClipIterationCount(gc, d);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, d))
-            continue;
-        SDL_Rect gcClip;
-        Bool hasGcClip = SDL_RenderIsClipEnabled(renderer) == SDL_TRUE;
-        if (hasGcClip)
-            SDL_RenderGetClipRect(renderer, &gcClip);
-        for (int i = 0; i < count; i++) {
-            if (rects[i].w <= 0 || rects[i].h <= 0)
-                continue;
-            pixman_region32_t region;
-            if (clipByChildren && IS_TYPE(d, WINDOW))
-                childExcludedRegion(d, &rects[i], &region);
-            else
-                pixman_region32_init_rect(&region, rects[i].x, rects[i].y,
-                                          (unsigned int) rects[i].w,
-                                          (unsigned int) rects[i].h);
-            int nsub = 0;
-            pixman_box32_t *subs = pixman_region32_rectangles(&region, &nsub);
-            for (int s = 0; s < nsub; s++) {
-                SDL_Rect clipR = {
-                    subs[s].x1,
-                    subs[s].y1,
-                    subs[s].x2 - subs[s].x1,
-                    subs[s].y2 - subs[s].y1,
-                };
-                if (hasGcClip && !SDL_IntersectRect(&clipR, &gcClip, &clipR))
-                    continue;
-                if (clipR.w <= 0 || clipR.h <= 0)
-                    continue;
-                SDL_RenderSetClipRect(renderer, &clipR);
-
-                /* Phase-align the first tile to the stipple origin; tiles that
-                 * start before the clip get trimmed by the clip rect. ox/oy
-                 * come from XSetTSOrigin (client-controlled), so do the
-                 * subtraction in 64-bit to keep an extreme origin from
-                 * overflowing the int; sw/sh are capped at 4096, so the
-                 * resulting phase fits back in an int.
-                 */
-                int startX =
-                    clipR.x - (int) ((((int64_t) clipR.x - ox) % sw + sw) % sw);
-                int startY =
-                    clipR.y - (int) ((((int64_t) clipR.y - oy) % sh + sh) % sh);
-                for (int ty = startY; ty < clipR.y + clipR.h; ty += stampH)
-                    for (int tx = startX; tx < clipR.x + clipR.w;
-                         tx += stampW) {
-                        SDL_Rect dst = {tx, ty, stampW, stampH};
-                        if (SDL_RenderCopy(renderer, tex, NULL, &dst) != 0)
-                            ok = False;
-                    }
-            }
-            pixman_region32_fini(&region);
-        }
-    }
-    clearRendererClip(renderer);
-
-    /* False if any tile blit failed, so the caller (FillOpaqueStippled) can
-     * fall back to a solid fill rather than trust a partial stipple.
-     */
-    return ok;
 }
 
 /* ---- FillTiled ----------------------------------------------------------
@@ -7181,17 +5975,7 @@ static Bool renderStippleRects(SDL_Renderer *renderer,
 static Bool tileDepthMatches(Drawable d, const GraphicContext *gContext)
 {
     PixmapStruct *tp = gContext->tilePixmap;
-    if (!tp)
-        return True;
-    unsigned int depth = 0;
-    if (IS_TYPE(d, PIXMAP)) {
-        PixmapStruct *dp = GET_PIXMAP_STRUCT(d);
-        depth = dp ? dp->depth : 0;
-    } else if (IS_TYPE(d, WINDOW)) {
-        int wd = GET_WINDOW_STRUCT(d)->depth;
-        depth = wd > 0 ? (unsigned int) wd : 0;
-    }
-    return depth == 0 || tp->depth == depth;
+    return !tp || (int) tp->depth == drawableDepth(d);
 }
 
 static Bool tileFillUsable(Display *display, Drawable d, GC gc)
@@ -7207,141 +5991,317 @@ static Bool tileFillUsable(Display *display, Drawable d, GC gc)
     return True;
 }
 
-/* Walk each clip iteration, rectangle and ClipByChildren fragment. Install
- * the fragment's renderer clip and record any paint failure.
- */
-typedef Bool (*FillSubrectFn)(SDL_Renderer *renderer,
-                              const SDL_Rect *clipR,
-                              void *ctx);
-
-static Bool forEachFillSubrect(SDL_Renderer *renderer,
-                               GC gc,
-                               Drawable d,
-                               const SDL_Rect *rects,
-                               int count,
-                               Bool clipByChildren,
-                               FillSubrectFn fn,
-                               void *ctx)
-{
-    SDL_Rect bounds = {0};
-    if (!getDrawableSize(d, &bounds.w, &bounds.h))
-        return False;
-    Bool ok = True;
-    int clipCount = getGcClipIterationCount(gc, d);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, d))
-            continue;
-        SDL_Rect gcClip;
-        Bool hasGcClip = SDL_RenderIsClipEnabled(renderer) == SDL_TRUE;
-        if (hasGcClip)
-            SDL_RenderGetClipRect(renderer, &gcClip);
-        for (int i = 0; i < count; i++) {
-            SDL_Rect visible;
-            if (!SDL_IntersectRect(&rects[i], &bounds, &visible))
-                continue;
-            pixman_region32_t region;
-            if (clipByChildren && IS_TYPE(d, WINDOW))
-                childExcludedRegion(d, &visible, &region);
-            else
-                pixman_region32_init_rect(&region, visible.x, visible.y,
-                                          (unsigned int) visible.w,
-                                          (unsigned int) visible.h);
-            int nsub = 0;
-            pixman_box32_t *subs = pixman_region32_rectangles(&region, &nsub);
-            for (int s = 0; s < nsub; s++) {
-                SDL_Rect clipR = {subs[s].x1, subs[s].y1,
-                                  subs[s].x2 - subs[s].x1,
-                                  subs[s].y2 - subs[s].y1};
-                if (hasGcClip && !SDL_IntersectRect(&clipR, &gcClip, &clipR))
-                    continue;
-                if (clipR.w <= 0 || clipR.h <= 0)
-                    continue;
-                SDL_RenderSetClipRect(renderer, &clipR);
-                if (!fn(renderer, &clipR, ctx))
-                    ok = False;
-            }
-            pixman_region32_fini(&region);
-        }
-    }
-    clearRendererClip(renderer);
-    return ok;
-}
-
 typedef struct {
     SDL_Texture *stamp; /* NULL selects the software raster-op path */
-    int stampW, stampH;
+    int stampW, stampH; /* whole periods of the tile */
     TileSource tile;
     RasterOp op;
 } TileFillCtx;
 
-static Bool tileFillSubrect(SDL_Renderer *renderer,
-                            const SDL_Rect *clipR,
-                            void *vctx)
+/* Cover one rectangle with stamps. */
+static Bool tileStampRect(SDL_Renderer *renderer,
+                          const SDL_Rect *visible,
+                          const TileFillCtx *ctx)
 {
-    TileFillCtx *ctx = vctx;
-    if (!ctx->stamp) {
-        return rasterOpRectImpl(renderer, clipR, &ctx->op, &ctx->tile);
-    }
     /* Phase the first stamp to the tile origin (client controlled, so use
-     * 64-bit math); stamps that start before the clip are trimmed by it. The
-     * stamp is a whole number of tile periods, so stepping by its size keeps
-     * the phase.
+     * 64-bit math), and trim the stamps at its edges. The stamp is a whole
+     * number of tile periods, so stepping by its size keeps the phase.
      */
-    int64_t phaseX = tilePhase(clipR->x, ctx->tile.originX, ctx->tile.w);
-    int64_t phaseY = tilePhase(clipR->y, ctx->tile.originY, ctx->tile.h);
+    int64_t right = (int64_t) visible->x + visible->w;
+    int64_t bottom = (int64_t) visible->y + visible->h;
+    int phaseX = tilePhase(visible->x, ctx->tile.originX, ctx->tile.w);
+    int phaseY = tilePhase(visible->y, ctx->tile.originY, ctx->tile.h);
     Bool ok = True;
-    for (int64_t ty = clipR->y - phaseY; ty < (int64_t) clipR->y + clipR->h;
-         ty += ctx->stampH)
-        for (int64_t tx = clipR->x - phaseX; tx < (int64_t) clipR->x + clipR->w;
-             tx += ctx->stampW) {
-            SDL_Rect dst = {(int) tx, (int) ty, ctx->stampW, ctx->stampH};
-            if (SDL_RenderCopy(renderer, ctx->stamp, NULL, &dst) != 0)
+    for (int64_t y = (int64_t) visible->y - phaseY; y < bottom;
+         y += ctx->stampH)
+        for (int64_t x = (int64_t) visible->x - phaseX; x < right;
+             x += ctx->stampW) {
+            int64_t x1 = MAX(x, visible->x), y1 = MAX(y, visible->y);
+            int w = (int) (MIN(x + ctx->stampW, right) - x1);
+            int h = (int) (MIN(y + ctx->stampH, bottom) - y1);
+            SDL_Rect src = {(int) (x1 - x), (int) (y1 - y), w, h};
+            SDL_Rect dst = {(int) x1, (int) y1, w, h};
+            if (SDL_RenderCopy(renderer, ctx->stamp, &src, &dst) != 0)
                 ok = False;
         }
     return ok;
 }
 
-static Bool solidRasterOpSubrect(SDL_Renderer *renderer,
-                                 const SDL_Rect *clipR,
-                                 void *vctx)
+static Bool paintTileRects(SDL_Renderer *renderer,
+                           const SDL_Rect *rects,
+                           int count,
+                           const void *context)
 {
-    return rasterOpRendererRect(renderer, clipR, vctx);
+    const TileFillCtx *ctx = context;
+    if (!ctx->stamp)
+        return rasterOpRects(renderer, rects, count, &ctx->op,
+                             ctx->tile.pixels ? &ctx->tile : NULL);
+    Bool ok = True;
+    for (int i = 0; i < count; i++)
+        ok = tileStampRect(renderer, &rects[i], ctx) && ok;
+    return ok;
 }
 
-static Bool renderStippleRasterOp(SDL_Renderer *renderer,
-                                  GC gc,
-                                  Drawable d,
-                                  GraphicContext *ctx,
-                                  PixmapStruct *sp,
-                                  const SDL_Rect *rects,
-                                  int count,
-                                  Bool opaque,
-                                  Bool clipByChildren)
+/* Fill rects from ctx under the GC's clip. */
+static Bool tileFill(SDL_Renderer *renderer,
+                     GC gc,
+                     Drawable d,
+                     const SDL_Rect *rects,
+                     int count,
+                     const TileFillCtx *ctx)
 {
-    SDL_Rect full = {0, 0, (int) sp->width, (int) sp->height};
-    SDL_Surface *bits = getPixmapSurfaceRect(ctx->stipple, &full);
-    if (!bits)
-        return False;
-    unsigned long keep = drawableDepth(d) == 1 ? 1 : ~0ul;
-    Uint32 fg = colorToArgb8888(colorWithOpaqueDefault(ctx->foreground & keep));
-    Uint32 bg =
-        opaque ? colorToArgb8888(colorWithOpaqueDefault(ctx->background & keep))
-               : 0;
-    Uint32 *pixels = bits->pixels;
-    int pitch = bits->pitch / (int) sizeof(Uint32);
-    for (int y = 0; y < full.h; y++)
-        for (int x = 0; x < full.w; x++) {
-            Uint32 *pixel = pixels + (size_t) y * pitch + x;
-            *pixel = (*pixel & 0xffffff00u) ? fg : bg;
-        }
-    TileFillCtx fill = {
-        .tile = {pixels, full.w, full.h, pitch, ctx->tileStipOriginX,
-                 ctx->tileStipOriginY, !opaque},
-        .op = rasterOpFor(ctx, d),
+    return paintClipped(renderer, gc, d, rects, count, paintTileRects, ctx);
+}
+
+/* Fill rects with the paint context's foreground, function and plane mask, but
+ * not its fill style, which points ignore.
+ */
+static Bool fillRectsWithPixel(SDL_Renderer *renderer,
+                               GC gc,
+                               Drawable d,
+                               const SDL_Rect *rects,
+                               int count,
+                               const GraphicContext *paint)
+{
+    if (gcIsPlainCopy(paint, d)) {
+        applySdlDrawState(renderer, d, gc, paint->foreground);
+        return paintClipped(renderer, gc, d, rects, count, paintSolidRects,
+                            NULL);
+    }
+    TileFillCtx ctx = {.op = rasterOpFor(paint, d)};
+    return tileFill(renderer, gc, d, rects, count, &ctx);
+}
+
+/* Paint a region of a window with its background. The renderer must be bound to
+ * the window.
+ */
+static Bool paintWindowBackground(SDL_Renderer *renderer,
+                                  Window w,
+                                  pixman_region32_t *region)
+{
+    SDL_Point origin;
+    const WindowStruct *source = windowBackgroundSource(w, &origin);
+    PixmapStruct *tile = source->backgroundTile;
+    if (!pixman_region32_not_empty(region))
+        return True;
+    SDL_Rect bounds = boxRect(pixman_region32_extents(region));
+
+    /* The fill does not route through the present choke point that drops text
+     * stamps, so invalidate them here.
+     */
+    invalidateTextStampsForDrawableRect(w, &bounds);
+    TileFillCtx fill = {0};
+    if (tile) {
+        fill = (TileFillCtx) {.stamp = tile->texture,
+                              .stampW = (int) tile->width,
+                              .stampH = (int) tile->height,
+                              .tile = {.w = (int) tile->width,
+                                       .h = (int) tile->height,
+                                       .originX = origin.x,
+                                       .originY = origin.y}};
+        SDL_SetTextureBlendMode(tile->texture, SDL_BLENDMODE_NONE);
+    } else {
+        applySdlDrawState(renderer, w, NULL, source->backgroundColor);
+    }
+    ShapeGuard sg;
+    shapeGuardBegin(&sg, w, renderer, &bounds);
+    int boxCount = 0;
+    const pixman_box32_t *boxes = pixman_region32_rectangles(region, &boxCount);
+    Bool ok = True;
+    for (int i = 0; i < boxCount; i++) {
+        SDL_Rect area = boxRect(&boxes[i]);
+        ok = (tile ? tileStampRect(renderer, &area, &fill)
+                   : SDL_RenderFillRect(renderer, &area) == 0) &&
+             ok;
+    }
+    if (shapeGuardEnd(&sg) && ok)
+        presentDrawableRectIfVisible(w, &bounds);
+    return ok;
+}
+
+/* Shared body of XClearArea, plus exceptChild for the moved-child cleanup path
+ * (see the region comment in the body). exceptChild is None for a plain
+ * XClearArea, so the ordinary clip-by-children behavior is unchanged. The
+ * X_ClearArea request context is set here rather than in the XClearArea wrapper
+ * so the internal move-cleanup caller (postParentExposureForOldArea) also
+ * attributes any error it raises to a clear-area request, not a stale opcode.
+ */
+int compatClearWindowAreaExceptChild(Display *dpy,
+                                     Window w,
+                                     int x,
+                                     int y,
+                                     unsigned int width,
+                                     unsigned int height,
+                                     Bool exposures,
+                                     Window exceptChild)
+{
+    // https://tronche.com/gui/x/xlib/graphics/XClearArea.html
+    SET_X_SERVER_REQUEST(dpy, X_ClearArea);
+    TYPE_CHECK(w, WINDOW, dpy, 0);
+    if (IS_INPUT_ONLY(w)) {
+        handleError(0, dpy, w, 0, BadMatch, 0);
+        return 0;
+    }
+
+    int winWidth, winHeight;
+    GET_WINDOW_DIMS(w, winWidth, winHeight);
+    int clearX = x, clearY = y;
+    int clearWidth = width == 0 ? winWidth - x : (int) width;
+    int clearHeight = height == 0 ? winHeight - y : (int) height;
+
+    if (clearX < 0) {
+        clearWidth += clearX;
+        clearX = 0;
+    }
+    if (clearY < 0) {
+        clearHeight += clearY;
+        clearY = 0;
+    }
+    if (clearX >= winWidth || clearY >= winHeight || clearWidth <= 0 ||
+        clearHeight <= 0) {
+        return 1;
+    }
+    if (clearX + clearWidth > winWidth)
+        clearWidth = winWidth - clearX;
+    if (clearY + clearHeight > winHeight)
+        clearHeight = winHeight - clearY;
+    SDL_Renderer *renderer = NULL;
+    GET_RENDERER(w, renderer);
+    if (!renderer) {
+        handleError(0, dpy, w, 0, BadDrawable, 0);
+        return 0;
+    }
+
+    SDL_Rect clearRect = {
+        .x = clearX,
+        .y = clearY,
+        .w = clearWidth,
+        .h = clearHeight,
     };
-    Bool ok = forEachFillSubrect(renderer, gc, d, rects, count, clipByChildren,
-                                 tileFillSubrect, &fill);
+
+    /* Keep off higher siblings and mapped children. A child that just moved is
+     * excepted: protecting it at its new position would leave its old pixels
+     * behind where the two footprints overlap, and the mover repaints the new
+     * one right after.
+     */
+    pixman_region32_t region;
+    if (w == SCREEN_WINDOW) {
+        /* The root keeps no region; the host stacks what is above it. */
+        pixman_region32_init_rect(&region, clearX, clearY,
+                                  (unsigned int) clearWidth,
+                                  (unsigned int) clearHeight);
+    } else if (exceptChild != None) {
+        computeUnobscuredRegion(w, exceptChild, &clearRect, &region);
+    } else {
+        pixman_region32_init(&region);
+        pixman_region32_intersect_rect(
+            &region, (pixman_region32_t *) ensureUnobscuredRegion(w), clearX,
+            clearY, (unsigned int) clearWidth, (unsigned int) clearHeight);
+    }
+    if (!paintWindowBackground(renderer, w, &region)) {
+        pixman_region32_fini(&region);
+        LOG("Clearing failed in %s: %s\n", __func__, SDL_GetError());
+        handleError(0, dpy, w, 0, BadDrawable, 0);
+        return 0;
+    }
+
+    if (exposures) {
+        int boxCount = 0;
+        const pixman_box32_t *boxes =
+            pixman_region32_rectangles(&region, &boxCount);
+        for (int i = 0; i < boxCount; i++) {
+            SDL_Rect area = boxRect(&boxes[i]);
+            postEvent(dpy, w, Expose, &area, (size_t) (boxCount - 1 - i));
+        }
+    }
+    pixman_region32_fini(&region);
+    return 1;
+}
+
+static Bool drawPixelsRasterOp(SDL_Renderer *renderer,
+                               GC gc,
+                               Drawable d,
+                               const Uint32 *pixels,
+                               const SDL_Rect *dest)
+{
+    TileSource source = {.pixels = pixels,
+                         .w = dest->w,
+                         .h = dest->h,
+                         .pitchPixels = dest->w,
+                         .originX = dest->x,
+                         .originY = dest->y};
+    RasterOp op = rasterOpFor(GET_GC(gc), d);
+    TileFillCtx ctx = {.op = op, .tile = source};
+    return tileFill(renderer, gc, d, dest, 1, &ctx);
+}
+
+/* Largest stipple side worth baking into a stamp texture. Real stipples are
+ * tiny; a bigger one is sampled in software instead.
+ */
+#define STIPPLE_STAMP_MAX_SIDE 1024
+
+/* Fill rectangles with the GC stipple pattern: set bits take the foreground,
+ * clear bits the background (opaque) or nothing. A plain copy tiles a cached
+ * stamp texture; raster operations, translucent depth-32 pixels and oversize
+ * stipples go through the software path.
+ *
+ * Returns False with nothing drawn when the stipple cannot be read.
+ */
+static Bool renderStippleRects(SDL_Renderer *renderer,
+                               GC gc,
+                               Drawable d,
+                               GraphicContext *gContext,
+                               const SDL_Rect *rects,
+                               int count,
+                               Bool opaque)
+{
+    PixmapStruct *sp = gContext->stipplePixmap;
+    if (!sp || sp->width == 0 || sp->height == 0)
+        return False;
+    TileFillCtx fill = {
+        .tile = {.w = (int) sp->width,
+                 .h = (int) sp->height,
+                 .originX = gContext->tileStipOriginX,
+                 .originY = gContext->tileStipOriginY,
+                 .stipple = True,
+                 .opaque = opaque,
+                 .fg = drawablePixel(d, gContext->foreground),
+                 .bg = drawablePixel(d, gContext->background)},
+        .op = rasterOpFor(gContext, d),
+    };
+    Bool solidAlpha =
+        fill.tile.fg >> 24 == 0xff && (!opaque || fill.tile.bg >> 24 == 0xff);
+    if (gcIsPlainCopy(gContext, d) && solidAlpha &&
+        sp->width <= STIPPLE_STAMP_MAX_SIDE &&
+        sp->height <= STIPPLE_STAMP_MAX_SIDE) {
+        fill.stamp =
+            stippleStamp(renderer, sp, fill.tile.fg, fill.tile.bg, opaque);
+        if (fill.stamp && SDL_QueryTexture(fill.stamp, NULL, NULL, &fill.stampW,
+                                           &fill.stampH) != 0)
+            fill.stamp = NULL;
+    }
+    SDL_Surface *bits = NULL;
+    if (!fill.stamp) {
+        SDL_Rect full = {0, 0, fill.tile.w, fill.tile.h};
+        bits = pixmapSurfaceRect(sp, &full);
+        if (!bits)
+            return False;
+
+        /* Only zero versus nonzero color matters, so move the RGBA8888 color
+         * bits to where the sampler looks for them.
+         */
+        Uint32 *pixels = bits->pixels;
+        fill.tile.pitchPixels = bits->pitch / (int) sizeof(Uint32);
+        size_t total = (size_t) fill.tile.pitchPixels * (size_t) bits->h;
+        for (size_t i = 0; i < total; i++)
+            pixels[i] >>= 8;
+        fill.tile.pixels = pixels;
+    }
+    Bool ok = tileFill(renderer, gc, d, rects, count, &fill);
     SDL_FreeSurface(bits);
+    /* Reading a stipple that is also the destination cleared its dirty flag. */
+    if (sp == GET_PIXMAP_STRUCT(d))
+        sp->readbackDirty = True;
     return ok;
 }
 
@@ -7360,8 +6320,7 @@ static TileResult renderTiledRectsImpl(SDL_Renderer *renderer,
                                        Drawable d,
                                        GraphicContext *gContext,
                                        const SDL_Rect *rects,
-                                       int count,
-                                       Bool clipByChildren)
+                                       int count)
 {
     PixmapStruct *tp = gContext->tilePixmap;
     if (!tp || tp->width == 0 || tp->height == 0)
@@ -7405,8 +6364,12 @@ static TileResult renderTiledRectsImpl(SDL_Renderer *renderer,
 
     TileFillCtx ctx = {
         .op = rasterOpFor(gContext, d),
-        .tile = {tpx, tw, th, pitchPixels, gContext->tileStipOriginX,
-                 gContext->tileStipOriginY, False},
+        .tile = {.pixels = tpx,
+                 .w = tw,
+                 .h = th,
+                 .pitchPixels = pitchPixels,
+                 .originX = gContext->tileStipOriginX,
+                 .originY = gContext->tileStipOriginY},
     };
 
     /* Plain copies under a full plane mask go through a stamp texture of whole
@@ -7447,8 +6410,7 @@ static TileResult renderTiledRectsImpl(SDL_Renderer *renderer,
     }
     ctx.stamp = stamp;
 
-    Bool ok = forEachFillSubrect(renderer, gc, d, rects, count, clipByChildren,
-                                 tileFillSubrect, &ctx);
+    Bool ok = tileFill(renderer, gc, d, rects, count, &ctx);
     if (stamp)
         SDL_DestroyTexture(stamp);
     SDL_FreeSurface(tileSurf);
@@ -7465,16 +6427,14 @@ static TileResult renderTiledRects(SDL_Renderer *renderer,
                                    Drawable d,
                                    GraphicContext *gContext,
                                    const SDL_Rect *rects,
-                                   int count,
-                                   Bool clipByChildren)
+                                   int count)
 {
     PixmapStruct *tp = gContext->tilePixmap;
     if (!tp)
         return TILE_ABSENT;
     TileResult result = TILE_FAILED;
     if (tileDepthMatches(d, gContext))
-        result = renderTiledRectsImpl(renderer, gc, d, gContext, rects, count,
-                                      clipByChildren);
+        result = renderTiledRectsImpl(renderer, gc, d, gContext, rects, count);
     if (tp == GET_PIXMAP_STRUCT(d))
         tp->readbackDirty = True;
     return result;
@@ -7483,15 +6443,15 @@ static TileResult renderTiledRects(SDL_Renderer *renderer,
 /* Paint rects (already scan-converted from a polygon or arc) in the GC fill
  * style. Mirrors the per-style handling in XFillRectangles.
  */
-static Bool fillRectsWithContext(SDL_Renderer *renderer,
-                                 GC gc,
-                                 Drawable d,
-                                 const SDL_Rect *rects,
-                                 int count,
-                                 GraphicContext *gContext)
+Bool fillRectsWithContext(SDL_Renderer *renderer,
+                          GC gc,
+                          Drawable d,
+                          const SDL_Rect *rects,
+                          int count,
+                          GraphicContext *gContext)
 {
-    Bool clipByChildren =
-        IS_TYPE(d, WINDOW) && gContext->subWindowMode == ClipByChildren;
+    if (count <= 0)
+        return True;
     int fillStyle = gContext->fillStyle;
     /* X's default stipple is all ones: with none set, a stippled fill is solid
      * foreground.
@@ -7499,35 +6459,16 @@ static Bool fillRectsWithContext(SDL_Renderer *renderer,
     if (gContext->stipple == None &&
         (fillStyle == FillStippled || fillStyle == FillOpaqueStippled))
         fillStyle = FillSolid;
-    switch (fillStyle) {
-    case FillTiled: {
-        TileResult tr = renderTiledRects(renderer, gc, d, gContext, rects,
-                                         count, clipByChildren);
+    if (fillStyle == FillTiled) {
+        TileResult tr =
+            renderTiledRects(renderer, gc, d, gContext, rects, count);
         if (tr != TILE_ABSENT)
             return tr == TILE_PAINTED;
-        break;
-    }
-    case FillOpaqueStippled:
-        if (renderStippleRects(renderer, gc, d, gContext, rects, count, True,
-                               clipByChildren))
-            return True;
-        fillSolidRectsClipAware(renderer, gc, d, rects, count,
-                                gContext->background, clipByChildren);
-        return True;
-    case FillStippled:
+    } else if (fillStyle == FillStippled || fillStyle == FillOpaqueStippled) {
         return renderStippleRects(renderer, gc, d, gContext, rects, count,
-                                  False, clipByChildren);
-    default:
-        break;
+                                  fillStyle == FillOpaqueStippled);
     }
-    if (!gcIsPlainCopy(gContext, d)) {
-        RasterOp op = rasterOpFor(gContext, d);
-        return forEachFillSubrect(renderer, gc, d, rects, count, clipByChildren,
-                                  solidRasterOpSubrect, &op);
-    }
-    fillSolidRectsClipAware(renderer, gc, d, rects, count, gContext->foreground,
-                            clipByChildren);
-    return True;
+    return fillRectsWithPixel(renderer, gc, d, rects, count, gContext);
 }
 
 Bool fillRectsWithStyle(SDL_Renderer *renderer,
@@ -7551,6 +6492,44 @@ Bool fillRectsWithForeground(SDL_Renderer *renderer,
     return fillRectsWithContext(renderer, gc, d, rects, count, &paint);
 }
 
+/* The whole of a fill request: paint in the GC fill style, honor the window
+ * shape, present, and raise the X error of a failure. count is at least 1.
+ */
+Bool fillDrawableRects(Display *display,
+                       Drawable d,
+                       GC gc,
+                       const SDL_Rect *rects,
+                       int count)
+{
+    SDL_Renderer *renderer = NULL;
+    GET_RENDERER(d, renderer);
+    if (!renderer) {
+        LOG("Failed to create renderer in %s: %s\n", __func__, SDL_GetError());
+        handleError(0, display, d, 0, BadDrawable, 0);
+        return False;
+    }
+
+    /* Snapshot the union of all rectangles before drawing so shape-mask
+     * post-processing can restore mask-excluded pixels in one pass.
+     */
+    SDL_Rect shapeUnion = rects[0];
+    for (int i = 1; i < count; i++)
+        unionRect(&shapeUnion, &rects[i], &shapeUnion);
+    ShapeGuard sg;
+    shapeGuardBegin(&sg, d, renderer, &shapeUnion);
+    Bool painted = fillRectsWithStyle(renderer, gc, d, rects, count);
+    Bool shapeOk = shapeGuardEnd(&sg);
+    if (!painted) {
+        handleError(0, display, d, 0, BadAlloc, 0);
+        return False;
+    }
+    if (shapeOk) {
+        for (int i = 0; i < count; i++)
+            presentDrawableRectIfVisible(d, &rects[i]);
+    }
+    return True;
+}
+
 int XFillRectangles(Display *display,
                     Drawable d,
                     GC gc,
@@ -7568,13 +6547,6 @@ int XFillRectangles(Display *display,
     }
     if (nrectangles == 0)
         return 1;
-    SDL_Renderer *renderer = NULL;
-    GET_RENDERER(d, renderer);
-    if (!renderer) {
-        LOG("Failed to create renderer in %s: %s\n", __func__, SDL_GetError());
-        handleError(0, display, d, 0, BadDrawable, 0);
-        return 0;
-    }
 
     /* nrectangles is caller-supplied; an unbounded VLA is a stack-overflow path
      * on hostile or buggy input. Use a small inline buffer for the common case
@@ -7614,74 +6586,9 @@ int XFillRectangles(Display *display,
     LOG("bgColor: 0x%08lx, fgColor: 0x%08lx\n", gContext->background,
         gContext->foreground);
 
-    /* Snapshot the union of all rectangles before drawing so shape-mask
-     * post-processing can restore mask-excluded pixels in one pass.
-     */
-    SDL_Rect shapeUnion = sdlRectangles[0];
-    for (int r = 1; r < validRectangles; r++)
-        unionRect(&shapeUnion, &sdlRectangles[r], &shapeUnion);
-    SDL_Surface *shapeBase = captureShapeMaskBaseline(d, renderer, &shapeUnion);
-    Bool clipByChildren =
-        IS_TYPE(d, WINDOW) && gContext->subWindowMode == ClipByChildren;
-
-    /* True only once a fill path has punched children out per rect. A path that
-     * draws nothing leaves it False and keeps the child-repaint post-step.
-     */
-    Bool childrenPunched = False;
-    if (gContext->fillStyle == FillSolid || gContext->fillStyle == FillTiled) {
-        LOG("Fill_style is %s\n",
-            gContext->fillStyle == FillSolid ? "FillSolid" : "FillTiled");
-        if (gContext->fillStyle == FillTiled &&
-            !tileFillUsable(display, d, gc)) {
-            SDL_FreeSurface(shapeBase);
-            free(heapRectangles);
-            return 0;
-        }
-        /* Covers both the renderer fill and the software raster path. */
-        if (!fillRectsWithStyle(renderer, gc, d, sdlRectangles,
-                                validRectangles)) {
-            handleError(0, display, d, 0, BadAlloc, 0);
-            SDL_FreeSurface(shapeBase);
-            free(heapRectangles);
-            return 0;
-        }
-        childrenPunched = clipByChildren;
-    } else if (gContext->fillStyle == FillOpaqueStippled) {
-        LOG("Fill_style is %s\n", "FillOpaqueStippled");
-        if (renderStippleRects(renderer, gc, d, gContext, sdlRectangles,
-                               validRectangles, True, clipByChildren)) {
-            childrenPunched = clipByChildren;
-        } else {
-            /* Opaque stipple must fully paint the region. When the stamp is
-             * missing or could not be built renderStippleRects draws nothing
-             * and returns False, so fall back to a solid background fill rather
-             * than leave stale pixels until an expose repaints them.
-             */
-            fillSolidRectsClipAware(renderer, gc, d, sdlRectangles,
-                                    validRectangles, gContext->background,
-                                    clipByChildren);
-            childrenPunched = clipByChildren;
-        }
-    } else if (gContext->fillStyle == FillStippled) {
-        LOG("Fill_style is %s\n", "FillStippled");
-        if (renderStippleRects(renderer, gc, d, gContext, sdlRectangles,
-                               validRectangles, False, clipByChildren))
-            childrenPunched = clipByChildren;
-    }
-    Bool shapeOk = True;
-    if (shapeBase) {
-        shapeOk =
-            applyShapeMaskOverDrawnRect(d, renderer, shapeBase, &shapeUnion);
-        SDL_FreeSurface(shapeBase);
-    }
-    if (shapeOk) {
-        for (int r = 0; r < validRectangles; r++) {
-            if (childrenPunched)
-                presentDrawableRectIfVisible(d, &sdlRectangles[r]);
-            else
-                repaintMappedChildrenInRect(display, d, &sdlRectangles[r]);
-        }
-    }
+    Bool filled =
+        tileFillUsable(display, d, gc) &&
+        fillDrawableRects(display, d, gc, sdlRectangles, validRectangles);
     free(heapRectangles);
-    return 1;
+    return filled;
 }

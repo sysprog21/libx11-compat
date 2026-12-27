@@ -58,6 +58,8 @@ typedef struct PixmapStruct {
     SDL_Renderer *stampRenderer;
     unsigned long stampFg, stampBg;
     Bool stampOpaque;
+    /* Next pixmap that has a stamp, for renderer teardown. */
+    struct PixmapStruct *nextStamped;
 } PixmapStruct;
 
 #define LOCK_SURFACE(surface)  \
@@ -137,11 +139,72 @@ SDL_Surface *getRenderSurfaceRect(SDL_Renderer *renderer,
  */
 SDL_Surface *getPixmapSurfaceRect(Pixmap pixmap, const SDL_Rect *source);
 
+/* How a drawable stores an X pixel value, as ARGB8888. The depth's own bits are
+ * kept in place and higher ones dropped, as a server does. The top byte is a
+ * real plane at depth 32 and opaque otherwise.
+ */
+Uint32 drawablePixel(Drawable d, unsigned long pixel);
+Uint32 pixmapPixel(unsigned int depth, unsigned long pixel);
+
+int drawableDepth(Drawable d);
+Bool getDrawableSize(Drawable drawable, int *width, int *height);
+
+/* Whether a drawable's pixels have room for the result of alpha blending. */
+static inline Bool drawableCanBlend(Drawable d)
+{
+    return drawableDepth(d) >= 24;
+}
+
+/* The planes a depth has, as a pixel mask. */
+static inline Uint32 depthPlanes(int depth)
+{
+    return depth >= 32 ? UINT32_MAX : (1u << depth) - 1;
+}
+
+/* The inverse of drawablePixel: the X pixel of a stored ARGB8888 sample.
+ * Rendering into a bitmap can leave any nonzero color for a set bit.
+ */
+static inline Uint32 pixelFromStorage(int depth, Uint32 argb)
+{
+    return depth == 1 ? (argb & 0x00ffffffu) != 0 : argb & depthPlanes(depth);
+}
+
 /* True when the GC overwrites whole pixels of d: GXcopy under a plane mask that
- * covers its depth, and on a bitmap a foreground the renderer stores as the bit
- * it means. Anything else needs the software raster path.
+ * covers its depth. Anything else needs the software raster path.
  */
 Bool gcIsPlainCopy(const GraphicContext *gContext, Drawable d);
+
+/* Paint rectangles with an explicit context, honoring gc's clip. Lets a request
+ * that overrides part of the GC (image text) reuse the fill paths.
+ */
+Bool fillRectsWithContext(SDL_Renderer *renderer,
+                          GC gc,
+                          Drawable d,
+                          const SDL_Rect *rects,
+                          int count,
+                          GraphicContext *gContext);
+
+/* Write a tightly packed block of stored ARGB8888 pixels through the GC and
+ * present it.
+ *
+ * Returns False if the upload, the readback or the copy failed.
+ */
+Bool drawPixels(SDL_Renderer *renderer,
+                GC gc,
+                Drawable dest,
+                const Uint32 *pixels,
+                const SDL_Rect *destRect);
+
+/* Copy a texture from srcX, srcY, pixel for pixel in its own blend mode, under
+ * the GC's clip.
+ */
+Bool copyTextureClipped(SDL_Renderer *renderer,
+                        GC gc,
+                        Drawable dest,
+                        SDL_Texture *texture,
+                        int srcX,
+                        int srcY,
+                        const SDL_Rect *destRect);
 
 /* Paint rectangles in the GC fill style (tile, stipple or solid). Returns
  * False when a tiled fill could not be drawn (allocation or readback failure).
@@ -151,6 +214,11 @@ Bool fillRectsWithStyle(SDL_Renderer *renderer,
                         Drawable d,
                         const SDL_Rect *rects,
                         int count);
+Bool fillDrawableRects(Display *display,
+                       Drawable d,
+                       GC gc,
+                       const SDL_Rect *rects,
+                       int count);
 Bool fillRectsWithForeground(SDL_Renderer *renderer,
                              GC gc,
                              Drawable d,
@@ -187,37 +255,7 @@ int coalescePresentDirtyRects(SDL_Rect *rects,
                               int nrects,
                               uint64_t callOverhead);
 
-/* Number of clip iterations to perform when drawing into "d" through "gc". Each
- * iteration is one (gc clip rect) x (visible-region rect) pair.
- *
- * Returns 0 when the gc clip excludes all pixels or "d"'s sibling occlusion
- * fully covers it, so callers can short-circuit the draw. "d" may be None or a
- * Pixmap, in which case only gc clipping is considered; sibling occlusion only
- * applies to windows.
- */
-int getGcClipIterationCount(GC gc, Drawable d);
-
 void setRendererDrawableClip(SDL_Renderer *renderer, const SDL_Rect *clip);
-
-/* Pair "iteration" of getGcClipIterationCount: intersect the gc clip rect, the
- * cached parent-chain drawable clip, and "d"'s sibling visible region (when "d"
- * is a window), then push the result through SDL_RenderSetClipRect.
- * Returns False when the intersected region is empty so the caller skips draw
- * work for this iteration.
- */
-Bool setGcClipForIteration(SDL_Renderer *renderer,
-                           GC gc,
-                           int iteration,
-                           Drawable d);
-
-void clearRendererClip(SDL_Renderer *renderer);
-
-/* Flush the per-primitive cache that pairs a Drawable with its resolved visible
- * region and rect count. Called from invalidateVisibleRegionSubtree so the
- * cached pointer cannot outlive the underlying pixman rect storage across a
- * region recomputation.
- */
-void invalidatePrimitiveClipCache(void);
 
 void drawWindowDataToScreen(void);
 
@@ -316,7 +354,10 @@ void freeTextStamps(void);
  * cached state diverges; invalidateGcStateCache is called from XFreeGC so stale
  * GC pointers don't fool a future generation match.
  */
-void applySdlDrawState(SDL_Renderer *renderer, GC gc, unsigned long color);
+void applySdlDrawState(SDL_Renderer *renderer,
+                       Drawable d,
+                       GC gc,
+                       unsigned long pixel);
 void invalidateGcStateCache(GC gc);
 
 /* XClearArea with an extra exceptChild: that mapped child of w is not clipped

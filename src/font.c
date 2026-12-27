@@ -100,13 +100,8 @@ typedef struct {
 static FixedBitmapFont fixedBitmapFont;
 static SDL_SpinLock fixedBitmapFontLock;
 
-static void finishTextDamage(Display *display,
-                             Drawable drawable,
-                             const SDL_Rect *damage)
+static void finishTextDamage(Drawable drawable, const SDL_Rect *damage)
 {
-    if (damage && IS_TYPE(drawable, WINDOW))
-        postExposeEventsForMappedChildren(display, drawable, damage, 1);
-
     /* Use the stamp-preserving present: renderText has just recorded a stamp
      * for this cell, and the generic present path would evict it again.
      */
@@ -3110,9 +3105,9 @@ int XTextWidth(XFontStruct *font_struct, _Xconst char *string, int count)
  * round-tripping through TTF_RenderUTF8_Blended + SDL_CreateTextureFromSurface
  * per call costs milliseconds and shows up as visible jitter in
  * panner/file-manager demos. The cache memoizes the GPU texture per (font,
- * foreground, renderer, string), with LRU eviction so memory stays bounded.
- * Entries are invalidated when their renderer is destroyed (see destroyWindow
- * paths).
+ * foreground, renderer, string, character count), with LRU eviction so memory
+ * stays bounded. Entries are invalidated when their renderer is destroyed (see
+ * destroyWindow paths).
  */
 #define TEXT_CACHE_CAPACITY 128
 #define TEXT_CACHE_MAX_STRLEN 256
@@ -3122,6 +3117,7 @@ typedef struct {
     Uint32 foreground;
     SDL_Renderer *renderer;
     char *string;
+    size_t charCount; /* sets the width in a fixed cell */
     SDL_Texture *texture;
     int width;
     int height;
@@ -3219,14 +3215,15 @@ void freeTextCache(void)
 static TextCacheEntry *textCacheLookup(Font fontXid,
                                        Uint32 foreground,
                                        SDL_Renderer *renderer,
-                                       const char *string)
+                                       const char *string,
+                                       size_t charCount)
 {
     for (int i = 0; i < TEXT_CACHE_CAPACITY; i++) {
         TextCacheEntry *e = &textCache[i];
         if (!e->inUse)
             continue;
         if (e->fontXid != fontXid || e->foreground != foreground ||
-            e->renderer != renderer)
+            e->renderer != renderer || e->charCount != charCount)
             continue;
         if (e->string && !strcmp(e->string, string)) {
             e->lastUsed = ++textCacheClock;
@@ -3268,18 +3265,6 @@ static Bool fixedBitmapCanRenderText(const char *string, size_t length)
     return True;
 }
 
-static Bool flushFixedBitmapRects(SDL_Renderer *renderer,
-                                  SDL_Rect *rects,
-                                  int *count)
-{
-    if (*count == 0)
-        return True;
-    if (SDL_RenderFillRects(renderer, rects, *count) != 0)
-        return False;
-    *count = 0;
-    return True;
-}
-
 static Bool renderFixedBitmapText(Drawable drawable,
                                   SDL_Renderer *renderer,
                                   GC gc,
@@ -3287,14 +3272,11 @@ static Bool renderFixedBitmapText(Drawable drawable,
                                   int y,
                                   const char *string,
                                   size_t length,
+                                  GraphicContext *paint,
                                   SDL_Rect *drawnBounds)
 {
     if (!loadFixedBitmapFont() || !fixedBitmapCanRenderText(string, length))
         return False;
-
-    GraphicContext *gContext = GET_GC(gc);
-    unsigned long foreground = colorWithOpaqueDefault(gContext->foreground);
-    applySdlDrawState(renderer, gc, foreground);
 
     /* When realizeTopLevelWindow promotes a window to physical pixels the core
      * metrics reported for the fixed aliases are HiDPI-scaled, so the embedded
@@ -3322,47 +3304,42 @@ static Bool renderFixedBitmapText(Drawable drawable,
     ShapeGuard sg;
     shapeGuardBegin(&sg, drawable, renderer, &bounds);
 
-    int clipCount = getGcClipIterationCount(gc, drawable);
     Bool ok = True;
-    for (int clip = 0; clip < clipCount && ok; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, drawable))
-            continue;
+    SDL_Rect rects[512];
+    int rectCount = 0;
+    for (size_t i = 0; i < len && ok; i++) {
+        const unsigned char ch = (unsigned char) string[i];
+        int charX = x + (int) i * cellW;
+        for (int row = 0; row < FIXED_BITMAP_HEIGHT && ok; row++) {
+            unsigned char bits = fixedBitmapFont.rows[ch][row];
 
-        SDL_Rect rects[512];
-        int rectCount = 0;
-        for (size_t i = 0; i < len && ok; i++) {
-            const unsigned char ch = (unsigned char) string[i];
-            int charX = x + (int) i * cellW;
-            for (int row = 0; row < FIXED_BITMAP_HEIGHT && ok; row++) {
-                unsigned char bits = fixedBitmapFont.rows[ch][row];
-
-                /* Pack consecutive set bits on this row into a single SDL_Rect
-                 * with w>1. A glyph with full ink on a row used to emit 6
-                 * rects; now it emits 1. Each source pixel spans scale x scale.
-                 */
-                int col = 0;
-                while (col < FIXED_BITMAP_WIDTH && ok) {
-                    if (!(bits & (0x80 >> col))) {
-                        col++;
-                        continue;
-                    }
-                    int runStart = col;
-                    do {
-                        col++;
-                    } while (col < FIXED_BITMAP_WIDTH &&
-                             (bits & (0x80 >> col)));
-                    rects[rectCount++] = (SDL_Rect) {
-                        charX + runStart * scale, bounds.y + row * scale,
-                        (col - runStart) * scale, scale};
-                    if (rectCount == (int) ARRAY_LENGTH(rects))
-                        ok = flushFixedBitmapRects(renderer, rects, &rectCount);
+            /* Pack consecutive set bits on this row into a single rect. Each
+             * source pixel spans scale x scale.
+             */
+            int col = 0;
+            while (col < FIXED_BITMAP_WIDTH && ok) {
+                if (!(bits & (0x80 >> col))) {
+                    col++;
+                    continue;
+                }
+                int runStart = col;
+                do {
+                    col++;
+                } while (col < FIXED_BITMAP_WIDTH && (bits & (0x80 >> col)));
+                rects[rectCount++] = (SDL_Rect) {
+                    charX + runStart * scale, bounds.y + row * scale,
+                    (col - runStart) * scale, scale};
+                if (rectCount == (int) ARRAY_LENGTH(rects)) {
+                    ok = fillRectsWithContext(renderer, gc, drawable, rects,
+                                              rectCount, paint);
+                    rectCount = 0;
                 }
             }
         }
-        if (ok)
-            ok = flushFixedBitmapRects(renderer, rects, &rectCount);
     }
-    clearRendererClip(renderer);
+    if (ok && rectCount)
+        ok = fillRectsWithContext(renderer, gc, drawable, rects, rectCount,
+                                  paint);
     shapeGuardEnd(&sg);
     return ok;
 }
@@ -3374,12 +3351,13 @@ static Bool renderFixedBitmapTextAndInvalidate(Drawable drawable,
                                                int y,
                                                const char *string,
                                                size_t length,
+                                               GraphicContext *paint,
                                                SDL_Rect *drawnBounds)
 {
     SDL_Rect bounds;
     SDL_Rect *boundsOut = drawnBounds ? drawnBounds : &bounds;
     if (!renderFixedBitmapText(drawable, renderer, gc, x, y, string, length,
-                               boundsOut))
+                               paint, boundsOut))
         return False;
     invalidateTextStampsForDrawableRect(drawable, boundsOut);
     return True;
@@ -3393,6 +3371,7 @@ static Bool textCacheInsert(Font fontXid,
                             Uint32 foreground,
                             SDL_Renderer *renderer,
                             const char *string,
+                            size_t charCount,
                             SDL_Texture *texture,
                             int width,
                             int height,
@@ -3411,6 +3390,7 @@ static Bool textCacheInsert(Font fontXid,
         e->inUse = False;
         return False;
     }
+    e->charCount = charCount;
     e->texture = texture;
     e->width = width;
     e->height = height;
@@ -3466,6 +3446,142 @@ static void normalizeGlyphAlpha(SDL_Surface *surface)
         SDL_UnlockSurface(surface);
 }
 
+/* Glyph coverage from which a pixel counts as ink when text cannot be blended.
+ * Below one half so a one-pixel stem split over two columns survives.
+ */
+#define TEXT_INK_THRESHOLD 96
+
+Bool drawTextMask(SDL_Renderer *renderer,
+                  GC gc,
+                  Drawable drawable,
+                  SDL_Surface *glyphs,
+                  const SDL_Rect *dest,
+                  GraphicContext *paint)
+{
+    if (dest->w <= 0 || dest->h <= 0 || XC_SURFACE_BYTESPERPIXEL(glyphs) != 4)
+        return True;
+    normalizeGlyphAlpha(glyphs);
+    int columns = dest->w, rows = dest->h;
+    size_t capacity = 256, count = 0;
+    SDL_Rect *runs = malloc(capacity * sizeof(*runs));
+    Bool ok = runs != NULL;
+    for (int row = 0; ok && row < rows; row++) {
+        int y1 = (int) ((int64_t) row * glyphs->h / rows);
+        int y2 = (int) (((int64_t) row + 1) * glyphs->h / rows);
+        if (y2 <= y1)
+            y2 = y1 + 1;
+        Bool open = False;
+        for (int column = 0; ok && column < columns; column++) {
+            int x1 = (int) ((int64_t) column * glyphs->w / columns);
+            int x2 = (int) (((int64_t) column + 1) * glyphs->w / columns);
+            if (x2 <= x1)
+                x2 = x1 + 1;
+            uint64_t sum = 0;
+            for (int y = y1; y < y2; y++)
+                for (int x = x1; x < x2; x++) {
+                    Uint8 r, g, b, a;
+                    SDL_GetRGBA(getPixel(glyphs, (unsigned) x, (unsigned) y),
+                                XC_SURFACE_FORMAT(glyphs), &r, &g, &b, &a);
+                    sum += a;
+                }
+            Bool ink =
+                sum >= (uint64_t) TEXT_INK_THRESHOLD * (y2 - y1) * (x2 - x1);
+            if (ink && open) {
+                runs[count - 1].w++;
+            } else if (ink) {
+                if (count == capacity) {
+                    SDL_Rect *grown =
+                        realloc(runs, 2 * capacity * sizeof(*runs));
+                    if (!grown) {
+                        ok = False;
+                        break;
+                    }
+                    runs = grown;
+                    capacity *= 2;
+                }
+                runs[count++] =
+                    (SDL_Rect) {dest->x + column, dest->y + row, 1, 1};
+            }
+            open = ink;
+        }
+    }
+    if (ok && count)
+        ok = count <= INT_MAX && fillRectsWithContext(renderer, gc, drawable,
+                                                      runs, (int) count, paint);
+    free(runs);
+    return ok;
+}
+
+/* Smooth text is blended, which only means something for an opaque plain copy
+ * onto true-color storage. Anything else draws the glyph bitmap.
+ */
+static Bool textCanBlend(const GraphicContext *paint, Drawable drawable)
+{
+    return paint->fillStyle == FillSolid && gcIsPlainCopy(paint, drawable) &&
+           drawableCanBlend(drawable) &&
+           drawablePixel(drawable, paint->foreground) >> 24 == 0xff;
+}
+
+/* Where rendered text lands: the X11-visible character cells for a font with
+ * core metrics, the rendered size otherwise.
+ */
+static SDL_Rect textDestRect(const CompatFont *font,
+                             int x,
+                             int y,
+                             size_t charCount,
+                             int width,
+                             int height,
+                             int ascent)
+{
+    if (!font || !font->hasCoreMetrics || font->coreWidth <= 0)
+        return (SDL_Rect) {x, y - ascent, width, height};
+    if (charCount > (size_t) (INT_MAX / font->coreWidth))
+        charCount = (size_t) (INT_MAX / font->coreWidth);
+    return (SDL_Rect) {x, y - font->coreAscent,
+                       (int) charCount * font->coreWidth,
+                       font->coreAscent + font->coreDescent};
+}
+
+/* Fit glyphs to their cell. Here rather than as SDL draws them, because a
+ * scaled copy samples differently in each part a clip cuts it into. Replaces
+ * the surface; returns NULL when out of memory.
+ */
+static SDL_Surface *scaleGlyphs(SDL_Surface *glyphs,
+                                int width,
+                                int height,
+                                Bool nearest)
+{
+    if (glyphs->w == width && glyphs->h == height)
+        return glyphs;
+    SDL_Surface *scaled = SDL_CreateRGBSurfaceWithFormat(
+        0, width, height, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (scaled) {
+        SDL_SetSurfaceBlendMode(glyphs, SDL_BLENDMODE_NONE);
+        int failed;
+#if defined(LIBX11_COMPAT_SDL3)
+        failed = xc_BlitScaledMode(
+            glyphs, NULL, scaled, NULL,
+            nearest ? XC_SCALEMODE_NEAREST : XC_SCALEMODE_LINEAR);
+#elif SDL_VERSION_ATLEAST(2, 0, 16)
+        failed = !nearest && compatSdlAtLeast(2, 0, 16)
+                     ? SDL_SoftStretchLinear(glyphs, NULL, scaled, NULL)
+                     : SDL_BlitScaled(glyphs, NULL, scaled, NULL);
+#else
+        (void) nearest;
+        failed = SDL_BlitScaled(glyphs, NULL, scaled, NULL);
+#endif
+        if (failed) {
+            SDL_FreeSurface(scaled);
+            scaled = NULL;
+        }
+    }
+    SDL_FreeSurface(glyphs);
+    return scaled;
+}
+
+/* paint supplies the colors, fill style, function and plane mask; the GC only
+ * its font and clip.
+ */
 static Bool renderText(Display *display,
                        Drawable drawable,
                        SDL_Renderer *renderer,
@@ -3475,18 +3591,21 @@ static Bool renderText(Display *display,
                        const char *string,
                        size_t length,
                        size_t fixedCharCount,
+                       GraphicContext *paint,
                        SDL_Rect *drawnBounds)
 {
     if (!string || length == 0)
         return True;
     LOG("Rendering text (length=%zu): '%s'\n", length, string);
     GraphicContext *gContext = GET_GC(gc);
-    unsigned long foreground = colorWithOpaqueDefault(gContext->foreground);
+    Bool blend = textCanBlend(paint, drawable);
+    Uint32 foreground =
+        blend ? drawablePixel(drawable, paint->foreground) : 0xffffffffu;
     SDL_Color color = {
         GET_RED_FROM_COLOR(foreground),
         GET_GREEN_FROM_COLOR(foreground),
         GET_BLUE_FROM_COLOR(foreground),
-        GET_ALPHA_FROM_COLOR(foreground),
+        0xff,
     };
     if (gContext->font == None) {
         /* Lazily match Xlib's default-GC behavior: a GC without an explicit
@@ -3519,15 +3638,38 @@ static Bool renderText(Display *display,
     if (!GET_FONT(gContext->font)) {
         if (fontResource && fontResource->useFixedBitmap &&
             renderFixedBitmapTextAndInvalidate(drawable, renderer, gc, x, y,
-                                               string, length, drawnBounds))
+                                               string, length, paint,
+                                               drawnBounds))
             return True;
         return False;
     }
     Bool stringHasEmbeddedNul = strlen(string) != length;
     if (stringHasEmbeddedNul && fontResource && fontResource->useFixedBitmap &&
         renderFixedBitmapTextAndInvalidate(drawable, renderer, gc, x, y, string,
-                                           length, drawnBounds)) {
+                                           length, paint, drawnBounds)) {
         return True;
+    }
+
+    if (!blend) {
+        SDL_Surface *glyphs =
+            TTF_RenderUTF8_Blended(GET_FONT(gContext->font), string, color);
+        if (!glyphs)
+            return fontResource && fontResource->useFixedBitmap &&
+                   renderFixedBitmapTextAndInvalidate(drawable, renderer, gc, x,
+                                                      y, string, length, paint,
+                                                      drawnBounds);
+        SDL_Rect dest =
+            textDestRect(fontResource, x, y, fixedCharCount, glyphs->w,
+                         glyphs->h, TTF_FontAscent(GET_FONT(gContext->font)));
+        ShapeGuard maskGuard;
+        shapeGuardBegin(&maskGuard, drawable, renderer, &dest);
+        Bool drawn = drawTextMask(renderer, gc, drawable, glyphs, &dest, paint);
+        drawn = shapeGuardEnd(&maskGuard) && drawn;
+        SDL_FreeSurface(glyphs);
+        invalidateTextStampsForDrawableRect(drawable, &dest);
+        if (drawn && drawnBounds)
+            *drawnBounds = dest;
+        return drawn;
     }
 
     /* TTF_RenderUTF8_Solid stops at the first NUL, so embedded NULs only render
@@ -3541,16 +3683,16 @@ static Bool renderText(Display *display,
     int textureHeight = 0;
     int textureAscent = 0;
     Bool textureOwned = False; /* True means caller frees. */
-    /* Hold the cache lock across lookup, possible insert, and the
-     * SDL_RenderCopy loop. Releasing earlier would let a concurrent
-     * invalidate-eviction free the texture out from under the active blit.
+    /* Hold the cache lock across lookup, possible insert, and the copy.
+     * Releasing earlier would let a concurrent invalidate-eviction free the
+     * texture out from under the active blit.
      */
     textCacheLock();
     TextCacheEntry *hit =
         stringHasEmbeddedNul
             ? NULL
             : textCacheLookup(gContext->font, (Uint32) foreground, renderer,
-                              string);
+                              string, fixedCharCount);
     if (hit) {
         fontTexture = hit->texture;
         textureWidth = hit->width;
@@ -3563,58 +3705,44 @@ static Bool renderText(Display *display,
             textCacheUnlock();
             if (fontResource && fontResource->useFixedBitmap &&
                 renderFixedBitmapTextAndInvalidate(drawable, renderer, gc, x, y,
-                                                   string, length,
+                                                   string, length, paint,
                                                    drawnBounds)) {
                 return True;
             }
             return False;
         }
         normalizeGlyphAlpha(fontSurface);
-        textureWidth = fontSurface->w;
-        textureHeight = fontSurface->h;
+        textureAscent = TTF_FontAscent(GET_FONT(gContext->font));
+        SDL_Rect cell =
+            textDestRect(fontResource, x, y, fixedCharCount, fontSurface->w,
+                         fontSurface->h, textureAscent);
+        fontSurface = scaleGlyphs(fontSurface, cell.w, cell.h,
+                                  fontResource && fontResource->useFixedBitmap);
+        textureWidth = cell.w;
+        textureHeight = cell.h;
         fontTexture = SDL_CreateTextureFromSurface(renderer, fontSurface);
         SDL_FreeSurface(fontSurface);
         if (!fontTexture) {
             textCacheUnlock();
             if (fontResource && fontResource->useFixedBitmap &&
                 renderFixedBitmapTextAndInvalidate(drawable, renderer, gc, x, y,
-                                                   string, length,
+                                                   string, length, paint,
                                                    drawnBounds)) {
                 return True;
             }
             return False;
         }
         SDL_SetTextureBlendMode(fontTexture, SDL_BLENDMODE_BLEND);
-#if defined(LIBX11_COMPAT_SDL3) || SDL_VERSION_ATLEAST(2, 0, 12)
-        SDL_SetTextureScaleMode(fontTexture,
-                                fontResource && fontResource->useFixedBitmap
-                                    ? XC_SCALEMODE_NEAREST
-                                    : XC_SCALEMODE_LINEAR);
-#endif
-        textureAscent = TTF_FontAscent(GET_FONT(gContext->font));
         if (stringHasEmbeddedNul ||
             !textCacheInsert(gContext->font, (Uint32) foreground, renderer,
-                             string, fontTexture, textureWidth, textureHeight,
-                             textureAscent)) {
+                             string, fixedCharCount, fontTexture, textureWidth,
+                             textureHeight, textureAscent)) {
             textureOwned = True;
         }
     }
 
-    SDL_Rect destR;
-    destR.x = x;
-    if (fontResource && fontResource->hasCoreMetrics &&
-        fontResource->coreWidth > 0) {
-        size_t textLen = fixedCharCount;
-        if (textLen > (size_t) (INT_MAX / fontResource->coreWidth))
-            textLen = (size_t) (INT_MAX / fontResource->coreWidth);
-        destR.w = (int) textLen * fontResource->coreWidth;
-        destR.h = fontResource->coreAscent + fontResource->coreDescent;
-        destR.y = y - fontResource->coreAscent;
-    } else {
-        destR.w = textureWidth;
-        destR.h = textureHeight;
-        destR.y = y - textureAscent;
-    }
+    SDL_Rect destR = textDestRect(fontResource, x, y, fixedCharCount,
+                                  textureWidth, textureHeight, textureAscent);
     if (drawnBounds)
         *drawnBounds = destR;
 
@@ -3627,8 +3755,8 @@ static Bool renderText(Display *display,
      * they are not safely idempotent. Any other draw over the cell, or a
      * structural change, drops the stamp (see drawing.c).
      */
-    Bool idempotent = !stringHasEmbeddedNul && gContext->function == GXcopy &&
-                      gContext->clipMask == None &&
+    Bool idempotent = !stringHasEmbeddedNul &&
+                      gContext->subWindowMode == ClipByChildren &&
                       !gContext->clipRectanglesSet;
     if (idempotent && textStampLookup(drawable, &destR, gContext->font,
                                       (Uint32) foreground, string)) {
@@ -3639,17 +3767,8 @@ static Bool renderText(Display *display,
     }
     ShapeGuard sg;
     shapeGuardBegin(&sg, drawable, renderer, &destR);
-    int clipCount = getGcClipIterationCount(gc, drawable);
-    Bool ok = True;
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, drawable))
-            continue;
-        if (SDL_RenderCopy(renderer, fontTexture, NULL, &destR) != 0) {
-            ok = False;
-            break;
-        }
-    }
-    clearRendererClip(renderer);
+    Bool ok =
+        copyTextureClipped(renderer, gc, drawable, fontTexture, 0, 0, &destR);
     shapeGuardEnd(&sg);
     textCacheUnlock();
     if (textureOwned)
@@ -3753,27 +3872,29 @@ static int drawImageString(Display *display,
         }
     }
     SDL_Rect background = {x, y - ascent, width, ascent + descent};
-    applySdlDrawState(renderer, gc, gContext->background);
+
+    /* Image text ignores the GC's function and fill style, but not its plane
+     * mask or clip.
+     */
+    GraphicContext paint = *gContext;
+    paint.function = GXcopy;
+    paint.fillStyle = FillSolid;
+    paint.foreground = gContext->background;
     ShapeGuard sg;
     shapeGuardBegin(&sg, drawable, renderer, &background);
-    int clipCount = getGcClipIterationCount(gc, drawable);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, drawable))
-            continue;
-        if (SDL_RenderFillRect(renderer, &background) != 0) {
-            clearRendererClip(renderer);
-            shapeGuardEnd(&sg);
-            LOG("SDL_RenderFillRect failed in %s: %s\n", __func__,
-                SDL_GetError());
-            handleError(0, display, drawable, 0, BadMatch, 0);
-            return 0;
-        }
-    }
-    clearRendererClip(renderer);
+    Bool cleared =
+        fillRectsWithContext(renderer, gc, drawable, &background, 1, &paint);
     shapeGuardEnd(&sg);
+    if (!cleared) {
+        handleError(0, display, drawable, 0, BadAlloc, 0);
+        return 0;
+    }
+    /* Or text drawn here before would count as still there. */
+    invalidateTextStampsForDrawableRect(drawable, &background);
+    paint.foreground = gContext->foreground;
     SDL_Rect damage = {0, 0, 0, 0};
     int result = renderText(display, drawable, renderer, gc, x, y, text, length,
-                            fixedCharCount, &damage);
+                            fixedCharCount, &paint, &damage);
     if (result) {
         /* The background fill above paints across the entire text width x font
          * height rectangle, which can extend past the glyph damage on both
@@ -3790,7 +3911,7 @@ static int drawImageString(Display *display,
          * stamp-preserving present in finishTextDamage runs.
          */
         invalidateTextStampsForDrawableRect(drawable, &imageDamage);
-        finishTextDamage(display, drawable, &imageDamage);
+        finishTextDamage(drawable, &imageDamage);
     }
     return result;
 }
@@ -3900,9 +4021,9 @@ int XDrawString16(Display *display,
     SDL_Rect damage = {0, 0, 0, 0};
     /* Match the historical encoded-width layout of XDrawImageString16. */
     if (renderText(display, drawable, renderer, gc, x, y, text, size, size,
-                   &damage)) {
+                   GET_GC(gc), &damage)) {
         free(text);
-        finishTextDamage(display, drawable, &damage);
+        finishTextDamage(drawable, &damage);
         return 1;
     }
 
@@ -3913,10 +4034,11 @@ int XDrawString16(Display *display,
     if (fallback) {
         SDL_Rect fallbackDamage = {0, 0, 0, 0};
         if (renderText(display, drawable, renderer, gc, x, y, fallback,
-                       (size_t) length, (size_t) length, &fallbackDamage)) {
+                       (size_t) length, (size_t) length, GET_GC(gc),
+                       &fallbackDamage)) {
             free(fallback);
             free(text);
-            finishTextDamage(display, drawable, &fallbackDamage);
+            finishTextDamage(drawable, &fallbackDamage);
             return 1;
         }
         free(fallback);
@@ -3963,14 +4085,14 @@ int compatFontDrawString(Display *display,
     int res = 1;
     SDL_Rect damage = {0, 0, 0, 0};
     if (!renderText(display, drawable, renderer, gc, x, y, text,
-                    (size_t) byteLength, fixedCharCount, &damage)) {
+                    (size_t) byteLength, fixedCharCount, GET_GC(gc), &damage)) {
         LOG("Rendering the text failed in %s: %s\n", __func__, SDL_GetError());
         handleError(0, display, drawable, 0, BadMatch, 0);
         res = 0;
     }
     free(text);
     if (res)
-        finishTextDamage(display, drawable, &damage);
+        finishTextDamage(drawable, &damage);
     return res;
 }
 

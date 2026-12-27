@@ -12,7 +12,10 @@
 # only; a no-op elsewhere. (glxgears_fbconfig is temporarily out: its pbutil helper
 # needs a GLXFBConfig signature reconciled against the in-tree headers.)
 
-MESA_DEMOS_URL := https://gitlab.freedesktop.org/mesa/demos.git
+# Tried in order; the commit hash verifies whichever one answers.
+MESA_DEMOS_URLS := https://gitlab.freedesktop.org/mesa/demos.git \
+    https://github.com/gaming-vault/mesa-demos \
+    https://github.com/erichederstedt/mesa_demos
 MESA_DEMOS_COMMIT := 188fc2354de5a9cbfd73852183a35f4982ca43d5
 MESA_DEMOS_SRC_DIR := $(OUT)/upstream/mesa-demos
 MESA_DEMOS_SRC_STAMP := $(MESA_DEMOS_SRC_DIR)/.source-stamp
@@ -27,19 +30,12 @@ MESA_DEMOS_BUILD_DIR := $(OUT)/mesa-demos
 MESA_DEMOS_SIMPLE := glxgears glxdemo glxheads sharedtex multictx glxswapcontrol
 MESA_DEMOS_NAMES := $(MESA_DEMOS_SIMPLE)
 MESA_DEMOS_BINS := $(addprefix $(MESA_DEMOS_BUILD_DIR)/,$(MESA_DEMOS_NAMES))
-MESA_DEMOS_GIT_Q := $(if $(filter 1,$(V)),,--quiet)
 
 .PHONY: mesa-demos check-mesa-demos check-mesa-demos-metal
 
-$(MESA_DEMOS_SRC_STAMP): mk/mesa-demos.mk
-	@echo "  GIT     $(MESA_DEMOS_URL)"
-	$(Q)mkdir -p $(dir $(MESA_DEMOS_SRC_DIR))
-	$(Q)test -d $(MESA_DEMOS_SRC_DIR)/.git || \
-	    git clone $(MESA_DEMOS_GIT_Q) $(MESA_DEMOS_URL) $(MESA_DEMOS_SRC_DIR)
-	$(Q)cd $(MESA_DEMOS_SRC_DIR) && \
-	    git checkout $(MESA_DEMOS_GIT_Q) --detach $(MESA_DEMOS_COMMIT) && \
-	    git reset --hard $(MESA_DEMOS_GIT_Q) $(MESA_DEMOS_COMMIT) >/dev/null && \
-	    git clean $(MESA_DEMOS_GIT_Q) -fdx >/dev/null
+$(MESA_DEMOS_SRC_STAMP): mk/mesa-demos.mk scripts/fetch-git-pin.sh
+	$(Q)scripts/fetch-git-pin.sh $(MESA_DEMOS_SRC_DIR) $(MESA_DEMOS_COMMIT) \
+	    $(MESA_DEMOS_URLS)
 	$(Q)touch $@
 
 # The upstream .c files appear from the clone above; a pattern rule marks any

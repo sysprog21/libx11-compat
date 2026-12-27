@@ -283,9 +283,7 @@ Status XGetGeometry(Display *display,
         *width_return = windowStruct->w;
         *height_return = windowStruct->h;
         *border_width_return = windowStruct->borderWidth;
-        *depth_return = windowStruct->depth == CopyFromParent
-                            ? DefaultDepth(display, DefaultScreen(display))
-                            : windowStruct->depth;
+        *depth_return = windowStruct->depth;
     } else if (IS_TYPE(d, PIXMAP)) {
         PixmapStruct *pixmapStruct = GET_PIXMAP_STRUCT(d);
         *x_return = 0;

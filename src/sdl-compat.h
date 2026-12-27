@@ -567,19 +567,20 @@ static inline int xc_WarpMouseGlobal(int x, int y)
     return SDL_WarpMouseGlobal((float) x, (float) y) ? 0 : -1;
 }
 
-/* libX11-compat tracks a per-display X event count (`qlen`) that the SDL event
- * filter bumps on push and the consume path drains. SDL_FlushEvent removes
- * events without consuming them; the SDL2 build reconciled this inside the
- * dlopen wrapper by calling the exported hook below for each removed event. The
- * SDL3 build links libSDL3 directly, so reconcile here instead. The lib never
- * calls SDL_FlushEvent itself, so this only fires for client flushes.
+/* libX11-compat counts the events SDL holds: its event filter adds them, its
+ * own consume path takes them off. SDL_FlushEvent and a client's own retrieval
+ * bypass that path; the SDL2 build reports them from the dlopen wrapper through
+ * the exported hook below. The SDL3 build links libSDL3 directly, so report
+ * them here instead. The lib never calls SDL_FlushEvent itself, so this only
+ * fires for client flushes.
  */
 extern void libx11CompatSideQueueEventRemoved(SDL_EventFilter filter,
-                                              void *userdata);
+                                              void *userdata,
+                                              int count);
 extern int libx11CompatSdlPeepEventsIsXlibDrain(void);
 
-/* Decrement the lib's per-display qlen (and drain a pipe byte) once per event
- * that left SDL's queue without going through the lib's own consume path.
+/* Tell the lib about events that left SDL's queue without going through its own
+ * consume path. Call it after the removal: the lib checks against the queue.
  */
 static inline void xc_DrainQlen(int count)
 {
@@ -589,23 +590,22 @@ static inline void xc_DrainQlen(int count)
     void *userdata = NULL;
     if (!SDL_GetEventFilter(&filter, &userdata) || !filter)
         return;
-    for (int i = 0; i < count; i++)
-        libx11CompatSideQueueEventRemoved(filter, userdata);
+    libx11CompatSideQueueEventRemoved(filter, userdata, count);
 }
 
 /* SDL_PeepEvents with a NULL array is SDL's count form: it returns the exact
  * number of matching events without a stack buffer or truncation.
  */
-static inline void xc_FlushEvent(Uint32 type)
-{
-    xc_DrainQlen(SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, type, type));
-    SDL_FlushEvent(type);
-}
-
 static inline void xc_FlushEvents(Uint32 minType, Uint32 maxType)
 {
-    xc_DrainQlen(SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, minType, maxType));
+    int flushed = SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, minType, maxType);
     SDL_FlushEvents(minType, maxType);
+    xc_DrainQlen(flushed);
+}
+
+static inline void xc_FlushEvent(Uint32 type)
+{
+    xc_FlushEvents(type, type);
 }
 
 /* Client retrieval via SDL_PeepEvents(GETEVENT) removes counted events; the

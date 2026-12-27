@@ -69,17 +69,6 @@ static int isInputOnlyDrawable(xcb_drawable_t drawable)
     return IS_TYPE(drawable, WINDOW) && IS_INPUT_ONLY(drawable);
 }
 
-static unsigned int drawableDepth(xcb_connection_t *c, xcb_drawable_t drawable)
-{
-    if (IS_TYPE(drawable, PIXMAP))
-        return GET_PIXMAP_STRUCT(drawable)->depth;
-    WindowStruct *window = GET_WINDOW_STRUCT(drawable);
-    return window->depth == XCB_COPY_FROM_PARENT
-               ? (unsigned int) DefaultDepth(xcbCompatDisplay(c),
-                                             DefaultScreen(xcbCompatDisplay(c)))
-               : (unsigned int) window->depth;
-}
-
 static unsigned int nextSequence(xcb_connection_t *c)
 {
     return (unsigned int) xcbCompatNextSequence(c);
@@ -475,8 +464,9 @@ static xcb_void_cookie_t createWindow(xcb_connection_t *c,
     if (!error) {
         XSetWindowAttributes attributes;
         decodeAttributes(mask, values, &attributes);
-        unsigned int windowDepth =
-            depth == XCB_COPY_FROM_PARENT ? drawableDepth(c, parent) : depth;
+        unsigned int windowDepth = depth == XCB_COPY_FROM_PARENT
+                                       ? (unsigned int) drawableDepth(parent)
+                                       : depth;
         error = validateAttributes(mask, &attributes, windowDepth, inputOnly,
                                    &errorValue);
         if (error)
@@ -1212,7 +1202,8 @@ static xcb_void_cookie_t changeAttributes(xcb_connection_t *c,
     if (!error) {
         XSetWindowAttributes attributes;
         decodeAttributes(mask, values, &attributes);
-        error = validateAttributes(mask, &attributes, drawableDepth(c, window),
+        error = validateAttributes(mask, &attributes,
+                                   (unsigned int) drawableDepth(window),
                                    IS_INPUT_ONLY(window), &errorValue);
         if (!error && !XChangeWindowAttributes(xcbCompatDisplay(c), window,
                                                mask, &attributes))
@@ -1592,7 +1583,7 @@ static xcb_void_cookie_t createGc(xcb_connection_t *c,
     XGCValues values;
     unsigned int gcDepth = 0;
     if (!error) {
-        gcDepth = drawableDepth(c, drawable);
+        gcDepth = (unsigned int) drawableDepth(drawable);
         decodeGcValues(mask, list, &values);
         error = validateGcValues(mask, &values, gcDepth, &errorValue);
     }
@@ -1757,7 +1748,7 @@ static uint8_t lockDrawingResources(xcb_connection_t *c,
     pthread_mutex_lock(&gcMutex);
     GcEntry *entry = findGcLocked(gc);
     *xgc = entry ? entry->gc : NULL;
-    if (entry && entry->depth == drawableDepth(c, drawable))
+    if (entry && entry->depth == (unsigned int) drawableDepth(drawable))
         return 0;
     if (entry) {
         pthread_mutex_unlock(&gcMutex);
@@ -1822,7 +1813,7 @@ static xcb_void_cookie_t copyArea(xcb_connection_t *c,
                           : error == XCB_G_CONTEXT ? gc
                                                    : source;
     if (!error && !copyPlane &&
-        drawableDepth(c, source) != drawableDepth(c, destination)) {
+        drawableDepth(source) != drawableDepth(destination)) {
         error = XCB_MATCH;
         errorValue = destination;
     }
@@ -1833,7 +1824,7 @@ static xcb_void_cookie_t copyArea(xcb_connection_t *c,
      * undefined, so that case skips the range test.
      */
     if (!error && copyPlane) {
-        unsigned int sourceDepth = drawableDepth(c, source);
+        unsigned int sourceDepth = (unsigned int) drawableDepth(source);
         if (!plane || (plane & (plane - 1)) ||
             (sourceDepth < 32 && plane >= (UINT32_C(1) << sourceDepth))) {
             error = XCB_VALUE;
@@ -2102,7 +2093,7 @@ static xcb_void_cookie_t putImage(xcb_connection_t *c,
         error = XCB_VALUE;
         errorValue = height;
     }
-    if (!error && depth != drawableDepth(c, drawable)) {
+    if (!error && depth != (unsigned int) drawableDepth(drawable)) {
         error = XCB_MATCH;
         errorValue = drawable;
     }

@@ -206,6 +206,7 @@ static void test_focus_switch_done_callback(XIM im,
 }
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <locale.h>
 #include <math.h>
 #include <stdint.h>
@@ -1143,12 +1144,15 @@ static int test_gc(Display *display)
     CHECK(pixmap != None, "XCreatePixmap for GC state failed");
     CHECK(XSetTile(display, gc, pixmap), "XSetTile failed");
     CHECK(XSetStipple(display, gc, pixmap), "XSetStipple failed");
-    CHECK(XSetClipMask(display, gc, pixmap), "XSetClipMask failed");
+    Pixmap clipBitmap = XCreatePixmap(display, root, 2, 2, 1);
+    CHECK(XSetClipMask(display, gc, clipBitmap), "XSetClipMask failed");
     CHECK(XGetGCValues(display, gc, GCTile | GCStipple | GCClipMask, &values),
           "XGetGCValues for pixmap state failed");
     CHECK(values.tile == pixmap, "tile did not round-trip");
     CHECK(values.stipple == pixmap, "stipple did not round-trip");
-    CHECK(values.clip_mask == pixmap, "clip mask did not round-trip");
+    CHECK(values.clip_mask == clipBitmap, "clip mask did not round-trip");
+
+    XFreePixmap(display, clipBitmap);
 
     CHECK(XSetArcMode(display, gc, ArcChord), "XSetArcMode failed");
     CHECK(XSetFillStyle(display, gc, FillTiled), "XSetFillStyle failed");
@@ -2894,6 +2898,52 @@ static int test_raster_path_limits(Display *display)
     XFillRectangle(display, inherited, gc, 0, 0, 8, 8);
     CHECK(pixel_at(display, inherited, 2, 2) == 0x80a0b0c0ul,
           "inherited depth-32 alpha was overwritten");
+    /* A freed stipple stays usable through the GC that holds it. */
+    char stippleBits[] = {0x01};
+    Pixmap stipple = XCreateBitmapFromData(display, root, stippleBits, 2, 1);
+    Pixmap stippled = XCreatePixmap(display, root, 4, 4, 24);
+    GC stippleGc = XCreateGC(display, stippled, 0, NULL);
+    XFillRectangle(display, stippled, stippleGc, 0, 0, 4, 4);
+    XSetForeground(display, stippleGc, 0x123456ul);
+    XSetStipple(display, stippleGc, stipple);
+    XFreePixmap(display, stipple);
+    XSetFillStyle(display, stippleGc, FillStippled);
+    XFillRectangle(display, stippled, stippleGc, 0, 0, 4, 4);
+    CHECK((pixel_at(display, stippled, 2, 1) & 0xfffffful) == 0x123456ul &&
+              (pixel_at(display, stippled, 1, 1) & 0xfffffful) != 0x123456ul,
+          "a freed stipple lost its pattern");
+    XCopyArea(display, stippled, stippled, NULL, 0, 0, 1, 1, 1, 1);
+    CHECK((pixel_at(display, stippled, 1, 1) & 0xfffffful) == 0x123456ul,
+          "XCopyArea without a GC did not copy");
+    XFreeGC(display, stippleGc);
+    XFreePixmap(display, stippled);
+
+    /* Growing a depth-32 window keeps pixels whose alpha byte is zero. */
+    XSetWindowAttributes argbAttributes = {.background_pixel = 0xff00ff00ul};
+    Window argb = XCreateWindow(display, root, 0, 0, 16, 16, 0, 32, InputOutput,
+                                DefaultVisual(display, DefaultScreen(display)),
+                                CWBackPixel, &argbAttributes);
+    CHECK(argb != None, "depth-32 window creation failed");
+    XMapWindow(display, argb);
+    GC argbGc = XCreateGC(display, argb, 0, NULL);
+    XSetForeground(display, argbGc, 0x00ff0000ul);
+    XFillRectangle(display, argb, argbGc, 0, 0, 16, 16);
+    XResizeWindow(display, argb, 24, 24);
+    CHECK(pixel_at(display, argb, 4, 4) == 0x00ff0000ul,
+          "a resize lost depth-32 pixels with zero alpha");
+    CHECK(pixel_at(display, argb, 20, 20) == 0xff00ff00ul,
+          "a grown depth-32 window did not show its background");
+    XFreeGC(display, argbGc);
+    XDestroyWindow(display, argb);
+
+    /* CopyFromParent is resolved at creation, not against a later parent. */
+    Window shallow = XCreateSimpleWindow(display, root, 0, 0, 16, 16, 0, 0, 0);
+    XWindowAttributes inheritedAttributes;
+    XReparentWindow(display, inherited, shallow, 0, 0);
+    CHECK(XGetWindowAttributes(display, inherited, &inheritedAttributes) &&
+              inheritedAttributes.depth == 32,
+          "reparenting changed an inherited window depth");
+    XDestroyWindow(display, shallow);
     XDestroyWindow(display, deep);
 
     XFreeGC(display, gc);
@@ -3746,7 +3796,10 @@ static int stroke_case(Display *display,
         XDestroyImage(r);
     }
 
-    if (draw == draw_thin_closed_polyline ||
+    /* X repeats some pixels of these: crossings, and the first pixel of a
+     * closed thin line that is not solid.
+     */
+    if (draw == draw_thin_closed_polyline || draw == draw_thin_rectangle ||
         draw == draw_thin_crossing_segments ||
         draw == draw_wide_round_segments || draw == draw_thin_arcs ||
         draw == draw_wide_arcs)
@@ -4405,9 +4458,10 @@ static int test_drawables_and_gcs(Display *display)
           "GXnoop changed the destination pixel");
     CHECK(pixel_is_rgba(surface, 3, 0, 0x11, 0x22, 0x30, 255),
           "GXxor ignored the GC plane mask");
-    CHECK(pixel_is_rgba(surface, 5, 1, 0x11, 0x22, 0x33, 0x80),
+    /* Depth 24 has no alpha planes: the top byte of the pixel is ignored. */
+    CHECK(pixel_is_rgba(surface, 5, 1, 0x11, 0x22, 0x33, 255),
           "GXcopy polygon fill blended instead of replacing");
-    CHECK(pixel_is_rgba(surface, 13, 3, 0x66, 0x77, 0x88, 0x80),
+    CHECK(pixel_is_rgba(surface, 13, 3, 0x66, 0x77, 0x88, 255),
           "GXcopy arc fill blended instead of replacing");
     SDL_FreeSurface(surface);
 
@@ -5644,6 +5698,19 @@ static int test_images(Display *display)
           "XGetImage XYPixmap returned a zero-filled image");
     XDestroyImage(xyReadback);
 
+    Pixmap onePlane = XCreatePixmap(display, secondWindow, 2, 2, 1);
+    CHECK(onePlane != None, "depth-one pixmap creation failed");
+    last_error_count = 0;
+    oldErrorHandler = XSetErrorHandler(record_error);
+    XImage *emptyMask =
+        XGetImage(display, imagePixmap, 0, 0, 2, 2, 0, XYPixmap);
+    XImage *absentPlane = XGetImage(display, onePlane, 0, 0, 2, 2, 2, XYPixmap);
+    XSync(display, False);
+    XSetErrorHandler(oldErrorHandler);
+    CHECK(!emptyMask && !absentPlane && last_error_count == 0,
+          "Empty XYPixmap plane masks must return NULL silently");
+    XFreePixmap(display, onePlane);
+
     /* Verify the ZPixmap 32-bit fast path promotes X11 pixel colors (upper byte
      * == 0) to opaque alpha so SDL2 renders them visible. Without the alpha
      * promotion the entire surface would read as fully transparent.
@@ -6152,13 +6219,19 @@ static int test_events(Display *display)
     }
     CHECK(XClearArea(display, window, 12, 13, 10, 10, True),
           "XClearArea clipping case failed");
-    CHECK(XCheckTypedWindowEvent(display, clipChild, Expose, &out),
-          "child did not receive clipped Expose");
-    CHECK(out.xexpose.x == 2 && out.xexpose.y == 3 && out.xexpose.width == 6 &&
-              out.xexpose.height == 5,
-          "child Expose was not clipped to child-local coordinates");
-    while (XCheckTypedWindowEvent(display, clipChild, Expose, &out)) {
+    CHECK(!XCheckTypedWindowEvent(display, clipChild, Expose, &out),
+          "XClearArea exposed a child it did not touch");
+    /* The 10x10 area less the 6x5 corner under the child. */
+    int clearedArea = 0, lastCount = -1;
+    while (XCheckTypedWindowEvent(display, window, Expose, &out)) {
+        clearedArea += out.xexpose.width * out.xexpose.height;
+        CHECK(lastCount == -1 || out.xexpose.count == lastCount - 1,
+              "XClearArea Expose counts did not count down");
+        lastCount = out.xexpose.count;
     }
+    CHECK(lastCount == 0, "XClearArea Expose run did not end at count 0");
+    CHECK(clearedArea == 100 - 6 * 5,
+          "XClearArea Expose did not cover just the uncovered area");
     while (XCheckTypedWindowEvent(display, window, Expose, &out)) {
     }
 
@@ -6227,15 +6300,16 @@ static int test_events(Display *display)
 
     GC parentDrawGc = XCreateGC(display, window, 0, NULL);
     CHECK(parentDrawGc != NULL, "parent child-overlap GC creation failed");
+    unsigned long childPixel = pixel_at(display, clipChild, 4, 4);
+    XSetForeground(display, parentDrawGc, childPixel ^ 0x00fffffful);
     CHECK(XDrawLine(display, window, parentDrawGc, 0, 14, 31, 14),
           "parent draw across child failed");
-    CHECK(XCheckTypedWindowEvent(display, clipChild, Expose, &out),
-          "parent drawing across mapped child did not schedule child repaint");
-    CHECK(out.xexpose.x == 0 && out.xexpose.y == 3 && out.xexpose.width == 8 &&
-              out.xexpose.height == 3,
-          "child repaint damage from parent draw was not child-local");
-    while (XCheckTypedWindowEvent(display, clipChild, Expose, &out)) {
-    }
+    /* ClipByChildren keeps the line off the child, so nothing needs repair. */
+    CHECK(!XCheckTypedWindowEvent(display, clipChild, Expose, &out),
+          "parent drawing across mapped child exposed the child");
+    for (int row = 0; row < 8; row++)
+        CHECK(pixel_at(display, clipChild, 4, row) == childPixel,
+              "parent drawing overwrote a mapped child");
 
     Window unmaskedChild =
         XCreateSimpleWindow(display, window, 4, 4, 20, 20, 0, 0, 0);
@@ -6252,13 +6326,8 @@ static int test_events(Display *display)
     }
     CHECK(XDrawLine(display, window, parentDrawGc, 0, 12, 31, 12),
           "parent draw across nested child failed");
-    CHECK(XCheckTypedWindowEvent(display, nestedExposeChild, Expose, &out),
-          "nested child did not receive repaint through unmasked parent");
-    CHECK(out.xexpose.x == 0 && out.xexpose.y == 1 && out.xexpose.width == 8 &&
-              out.xexpose.height == 3,
-          "nested child repaint damage was not child-local");
-    while (XCheckTypedWindowEvent(display, nestedExposeChild, Expose, &out)) {
-    }
+    CHECK(!XCheckTypedWindowEvent(display, nestedExposeChild, Expose, &out),
+          "parent drawing across nested child exposed the child");
     while (XCheckTypedWindowEvent(display, clipChild, Expose, &out)) {
     }
     CHECK(XDestroyWindow(display, unmaskedChild),
@@ -6276,13 +6345,8 @@ static int test_events(Display *display)
                      (int) (sizeof(framePolyline) / sizeof(framePolyline[0])),
                      CoordModeOrigin),
           "parent polyline across child failed");
-    CHECK(XCheckTypedWindowEvent(display, clipChild, Expose, &out),
-          "parent polyline across mapped child did not schedule child repaint");
-    CHECK(out.xexpose.x == 0 && out.xexpose.y == 0 && out.xexpose.width == 8 &&
-              out.xexpose.height == 6,
-          "child repaint damage from parent polyline was not child-local");
-    while (XCheckTypedWindowEvent(display, clipChild, Expose, &out)) {
-    }
+    CHECK(!XCheckTypedWindowEvent(display, clipChild, Expose, &out),
+          "parent polyline across mapped child exposed the child");
     XFreeGC(display, parentDrawGc);
 
     Window offsetWindow =
@@ -9157,13 +9221,6 @@ static int test_ewmh_root_supported(Display *display)
         _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_STATE_MAXIMIZED_VERT,
         _NET_WM_STATE_HIDDEN,
-#if SDL_VERSION_ATLEAST(2, 0, 16)
-        /* Matches the same gate on netWmStateHonored: below 2.0.16 the
-         * always-on-top apply is compiled out, so the atom must not be
-         * advertised either.
-         */
-        _NET_WM_STATE_ABOVE,
-#endif
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_MENU,
         _NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
@@ -9176,8 +9233,18 @@ static int test_ewmh_root_supported(Display *display)
         closeWindow,
         _NET_WM_NAME,
         _NET_WM_ICON,
+#if SDL_VERSION_ATLEAST(2, 0, 16)
+        /* Last, to drop it below: always-on-top needs 2.0.16 both to compile
+         * and to run, and the atom must not be advertised without it.
+         */
+        _NET_WM_STATE_ABOVE,
+#endif
     };
-    const size_t expectedCount = sizeof(expected) / sizeof(expected[0]);
+    size_t expectedCount = sizeof(expected) / sizeof(expected[0]);
+#if SDL_VERSION_ATLEAST(2, 0, 16)
+    if (!compatSdlAtLeast(2, 0, 16))
+        expectedCount--;
+#endif
 
     data = NULL;
     CHECK(XGetWindowProperty(display, root, supported, 0, 128, False, XA_ATOM,
@@ -11349,6 +11416,28 @@ static int test_fonts(Display *display)
         CHECK(stampBlackRedraw > stampBlackCleared,
               "overwriting a stamped cell left a stale skip that dropped the "
               "redraw");
+
+        /* Text a parent draws under a child paints nothing there, so it must
+         * not make the child skip the same text in the same place.
+         */
+        Window stampChild = XCreateSimpleWindow(display, stampDrawWindow, 0, 0,
+                                                96, 32, 0, 0, 0x00FFFFFF);
+        CHECK(stampChild != None, "text stamp child creation failed");
+        XMapWindow(display, stampChild);
+        CHECK(XClearWindow(display, stampChild), "text stamp child clear");
+        XDrawString(display, stampDrawWindow, stampDrawGc, 2, 18, "WW", 2);
+        textSurface = getRenderSurface(renderer);
+        CHECK(textSurface, "text stamp covered readback failed");
+        int stampBlackCovered = count_rgb_pixels(textSurface, 0, 0, 0);
+        SDL_FreeSurface(textSurface);
+        CHECK(stampBlackCovered == 0, "parent text painted over its child");
+        XDrawString(display, stampChild, stampDrawGc, 2, 18, "WW", 2);
+        textSurface = getRenderSurface(renderer);
+        CHECK(textSurface, "text stamp child readback failed");
+        int stampBlackChild = count_rgb_pixels(textSurface, 0, 0, 0);
+        SDL_FreeSurface(textSurface);
+        CHECK(stampBlackChild > 0,
+              "text drawn by a parent suppressed its child's text");
         XFreeFont(display, stampDrawFont);
         XFreeGC(display, stampDrawGc);
         XDestroyWindow(display, stampDrawWindow);
@@ -13287,6 +13376,572 @@ static int connection_readable(Display *display)
 {
     struct pollfd wake = {ConnectionNumber(display), POLLIN, 0};
     return poll(&wake, 1, 0);
+}
+
+/* Whether an empty queue's connection goes quiet. The pump-wake timer of a real
+ * video driver may make it readable now and then.
+ */
+static Bool connection_goes_quiet(Display *display)
+{
+    for (int i = 0; i < 2000; i++) {
+        if (connection_readable(display) == 0)
+            return True;
+        if (XPending(display) != 0)
+            return False;
+        SDL_Delay(1);
+    }
+    return False;
+}
+
+typedef struct {
+    SDL_atomic_t requested, pushed, failed, stop;
+    Uint32 type;
+} WakePusher;
+
+static XC_EVENTFILTER_RET wake_accept_filter(void *userdata, SDL_Event *event)
+{
+    (void) userdata;
+    (void) event;
+    return 1;
+}
+
+static void *wake_pusher(void *data)
+{
+    WakePusher *pusher = data;
+    int round = 0;
+    while (!SDL_AtomicGet(&pusher->stop)) {
+        if (SDL_AtomicGet(&pusher->requested) == round)
+            continue;
+        round++;
+        SDL_Event event;
+        SDL_zero(event);
+        event.type = pusher->type;
+        if (SDL_PushEvent(&event) != 1)
+            SDL_AtomicSet(&pusher->failed, 1);
+        SDL_AtomicSet(&pusher->pushed, round);
+    }
+    return NULL;
+}
+
+typedef struct {
+    SDL_EventFilter callback;
+    void *userdata;
+    Uint32 type;
+    SDL_atomic_t done;
+} WakeFilter;
+
+static void *wake_filter_reinstaller(void *data)
+{
+    WakeFilter *filter = data;
+    for (int i = 0; i < 5000; i++) {
+        SDL_Event event;
+        SDL_zero(event);
+        event.type = filter->type;
+        SDL_PushEvent(&event);
+        SDL_SetEventFilter(filter->callback, filter->userdata);
+    }
+    SDL_AtomicSet(&filter->done, 1);
+    return NULL;
+}
+
+/* SDL3 runs a filter being installed over its queue with the queue locked, so
+ * the library must not reach for that lock while holding its own. A failure
+ * hangs.
+ */
+static int test_wake_filter_reinstall(Display *display)
+{
+    WakeFilter filter = {.type = SDL_RegisterEvents(1)};
+    CHECK(filter.type != (Uint32) -1, "wake: no event type left");
+    SDL_GetEventFilter(&filter.callback, &filter.userdata);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, wake_filter_reinstaller, &filter) == 0,
+          "wake: could not start a thread");
+    while (!SDL_AtomicGet(&filter.done))
+        XPending(display);
+    pthread_join(thread, NULL);
+    XSync(display, True);
+    CHECK(connection_goes_quiet(display),
+          "wake: reinstalling the filter left the connection readable");
+    return 1;
+}
+
+/* A flat ellipse at the protocol limit, less a slice too thin for any pixel. By
+ * the X server's arithmetic each half fills both rows, the center pixel of the
+ * first and all of the second, so with GXxor nothing stays. The server itself
+ * overruns a buffer here (see probe-arc-large.c), so it cannot be asked.
+ */
+static int test_extreme_pie(Display *display)
+{
+    enum { SIDE = 12 };
+    Pixmap pixmap =
+        XCreatePixmap(display, DefaultRootWindow(display), SIDE, SIDE, 24);
+    GC gc = XCreateGC(display, pixmap, 0, NULL);
+    XSetArcMode(display, gc, ArcPieSlice);
+    for (int twice = 0; twice < 2; twice++) {
+        XSetFunction(display, gc, GXcopy);
+        clear_drawable(display, pixmap, gc, 0, SIDE, SIDE);
+        XSetForeground(display, gc, 0x123456);
+        XSetFunction(display, gc, twice ? GXxor : GXcopy);
+        XFillArc(display, pixmap, gc, -32767, 2, 65534, 2, 17 * 64, 359 * 64);
+        XImage *image =
+            XGetImage(display, pixmap, 0, 0, SIDE, SIDE, AllPlanes, ZPixmap);
+        CHECK(image, "pie readback failed");
+        for (int y = 0; y < SIDE; y++)
+            for (int x = 0; x < SIDE; x++) {
+                Bool inside = (y == 2 && x == 0) || y == 3;
+                CHECK((XGetPixel(image, x, y) & 0xffffff) ==
+                          (inside && !twice ? 0x123456ul : 0ul),
+                      "an extreme pie slice has wrong pixels");
+            }
+        XDestroyImage(image);
+    }
+    XFreeGC(display, gc);
+    XFreePixmap(display, pixmap);
+    return 1;
+}
+
+/* The pixels of long strokes overlap far beyond what a cover holds apart, and
+ * the cap style does not shorten a thin arc.
+ */
+static int test_long_strokes(Display *display)
+{
+    enum { W = 800, H = 600, POINTS = 12000 };
+    Pixmap pixmap =
+        XCreatePixmap(display, DefaultRootWindow(display), W, H, 24);
+    GC gc = XCreateGC(display, pixmap, 0, NULL);
+    XPoint *points = malloc(POINTS * sizeof(*points));
+    CHECK(points, "polyline allocation failed");
+    for (int i = 0; i < POINTS; i++)
+        points[i] = (XPoint) {(short) (i % W), (short) (i % 2 ? H - 1 : 0)};
+    for (int width = 0; width < 4; width += 3) {
+        XSetForeground(display, gc, 0);
+        XFillRectangle(display, pixmap, gc, 0, 0, W, H);
+        XSetForeground(display, gc, 0xffffff);
+        XSetLineAttributes(display, gc, (unsigned) width, LineSolid, CapButt,
+                           JoinMiter);
+        CHECK(XDrawLines(display, pixmap, gc, points, POINTS, CoordModeOrigin),
+              "a long polyline failed");
+        XImage *image =
+            XGetImage(display, pixmap, 400, 300, 1, 1, AllPlanes, ZPixmap);
+        CHECK((XGetPixel(image, 0, 0) & 0xffffff) == 0xffffff,
+              "a long polyline left a gap");
+        XDestroyImage(image);
+    }
+    free(points);
+    int counts[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        XSetForeground(display, gc, 0);
+        XFillRectangle(display, pixmap, gc, 0, 0, W, H);
+        XSetForeground(display, gc, 0xffffff);
+        XSetLineAttributes(display, gc, 0, LineSolid, i ? CapNotLast : CapButt,
+                           JoinMiter);
+        XDrawArc(display, pixmap, gc, 5, 5, 50, 40, 30 * 64, 200 * 64);
+        XImage *image =
+            XGetImage(display, pixmap, 0, 0, 60, 50, AllPlanes, ZPixmap);
+        for (int y = 0; y < 50; y++)
+            for (int x = 0; x < 60; x++)
+                counts[i] += (XGetPixel(image, x, y) & 0xffffff) != 0;
+        XDestroyImage(image);
+    }
+    CHECK(counts[0] > 50 && counts[0] == counts[1],
+          "the cap style changed a thin arc");
+    XFreeGC(display, gc);
+    XFreePixmap(display, pixmap);
+    return 1;
+}
+
+/* A clip may only hide pixels of a line, an arc or a string, never move them,
+ * and where its rectangles overlap a raster operation still applies once.
+ */
+static int test_clip_keeps_pixels(Display *display)
+{
+    enum { W = 60, H = 40, SHAPES = 6 };
+    Window root = DefaultRootWindow(display);
+    Pixmap pixmap = XCreatePixmap(display, root, W, H, 24);
+    Pixmap mask = XCreatePixmap(display, root, W, H, 1);
+    GC bits = XCreateGC(display, mask, 0, NULL);
+    XSetForeground(display, bits, 0);
+    XFillRectangle(display, mask, bits, 0, 0, W, H);
+    XSetForeground(display, bits, 1);
+    for (int y = 0; y < H; y++)
+        for (int x = y % 3; x < W; x += 3)
+            XDrawPoint(display, mask, bits, x, y);
+    XFreeGC(display, bits);
+    GC gc = XCreateGC(display, pixmap, 0, NULL);
+    Font font = XLoadFont(display, "9x15");
+    XSetFont(display, gc, font);
+    XSegment segments[] = {{0, 3, 59, 20}, {50, 0, 41, 39}, {59, 30, 2, 37}};
+    XPoint points[] = {{1, 1}, {55, 9}, {4, 33}, {58, 38}};
+    XRectangle overlapping[] = {{0, 0, 30, 30}, {10, 10, 40, 25}};
+    for (int shape = 0; shape < SHAPES; shape++) {
+        XImage *images[2];
+        for (int clipped = 0; clipped < 2; clipped++) {
+            XSetFunction(display, gc, GXcopy);
+            XSetClipMask(display, gc, None);
+            XSetForeground(display, gc, 0);
+            XFillRectangle(display, pixmap, gc, 0, 0, W, H);
+            XSetForeground(display, gc, 0xf0c0a0);
+            if (shape == 5) {
+                XSetFunction(display, gc, GXxor);
+                if (clipped)
+                    XSetClipRectangles(display, gc, 0, 0, overlapping, 2,
+                                       Unsorted);
+            } else if (clipped) {
+                XSetClipMask(display, gc, mask);
+            }
+            XSetLineAttributes(display, gc, 0,
+                               shape == 2 ? LineOnOffDash : LineSolid, CapButt,
+                               JoinMiter);
+            if (shape == 0)
+                XDrawSegments(display, pixmap, gc, segments, 3);
+            else if (shape < 3)
+                XDrawLines(display, pixmap, gc, points, 4, CoordModeOrigin);
+            else if (shape == 3)
+                XDrawArc(display, pixmap, gc, 3, 2, 50, 33, 0, 300 * 64);
+            else if (shape == 4)
+                XDrawString(display, pixmap, gc, 2, 25, "Wxgj", 4);
+            else
+                XFillRectangle(display, pixmap, gc, 0, 0, W, H);
+            images[clipped] =
+                XGetImage(display, pixmap, 0, 0, W, H, AllPlanes, ZPixmap);
+            CHECK(images[clipped], "clip readback failed");
+        }
+        int drawn = 0;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                Bool inside = shape == 5
+                                  ? (x < 30 && y < 30) ||
+                                        (x >= 10 && x < 50 && y >= 10 && y < 35)
+                                  : x % 3 == y % 3;
+                unsigned long want =
+                    inside ? XGetPixel(images[0], x, y) & 0xffffff : 0;
+                drawn += want != 0;
+                CHECK((XGetPixel(images[1], x, y) & 0xffffff) == want,
+                      "a clip changed the pixels it lets through");
+            }
+        CHECK(drawn > 20, "clipped drawing left nothing to compare");
+        XDestroyImage(images[0]);
+        XDestroyImage(images[1]);
+    }
+    XUnloadFont(display, font);
+    XFreeGC(display, gc);
+    XFreePixmap(display, mask);
+    XFreePixmap(display, pixmap);
+    return 1;
+}
+
+/* A bitmap clip mask counts as it was when set, moves with the clip origin, and
+ * goes along with XCopyGC.
+ */
+static int test_clip_mask(Display *display)
+{
+    Window root = DefaultRootWindow(display);
+    Window window = XCreateSimpleWindow(display, root, 0, 0, 20, 20, 0, 0, 0);
+    XSetWindowBackground(display, window, 0x505050);
+    XMapWindow(display, window);
+    Pixmap mask = XCreatePixmap(display, root, 8, 8, 1);
+    GC bits = XCreateGC(display, mask, 0, NULL);
+    XSetForeground(display, bits, 0);
+    XFillRectangle(display, mask, bits, 0, 0, 8, 8);
+    XSetForeground(display, bits, 1);
+    XFillRectangle(display, mask, bits, 2, 2, 4, 3);
+    GC gc = XCreateGC(display, window, 0, NULL);
+    CHECK(XSetClipMask(display, gc, mask), "clip mask: not accepted");
+    GraphicContext *context = GET_GC(gc);
+    CHECK(context->clipRectCount == 1 && context->clipRects[0].h == 3,
+          "clip mask: equal rows were not merged");
+    unsigned long next = NextRequest(display);
+    XSetClipMask(display, gc, mask);
+    CHECK(NextRequest(display) == next + 1,
+          "clip mask: reading the bitmap counted as a request");
+    XFillRectangle(display, mask, bits, 0, 0, 8, 8);
+    XFreePixmap(display, mask);
+    XSetClipOrigin(display, gc, 5, 0);
+    GC copy = XCreateGC(display, window, 0, NULL);
+    CHECK(XCopyGC(display, gc, GCClipMask | GCClipXOrigin, copy),
+          "clip mask: XCopyGC failed");
+    GC used[] = {gc, copy};
+    for (int i = 0; i < 2; i++) {
+        XClearWindow(display, window);
+        XSetForeground(display, used[i], 0x202020);
+        XFillRectangle(display, window, used[i], 0, 0, 20, 20);
+        CHECK((pixel_at(display, window, 7, 2) & 0xffffff) == 0x202020 &&
+                  (pixel_at(display, window, 10, 4) & 0xffffff) == 0x202020,
+              "clip mask: nothing drawn inside the mask");
+        CHECK((pixel_at(display, window, 6, 2) & 0xffffff) == 0x505050 &&
+                  (pixel_at(display, window, 7, 5) & 0xffffff) == 0x505050,
+              "clip mask: drew outside the mask");
+    }
+    char dash = 7;
+    XSetDashes(display, gc, 0, &dash, 1);
+    XCopyGC(display, gc, GCClipMask, copy);
+    CHECK(GET_GC(copy)->dashes[0] == 4, "clip mask: XCopyGC took the dashes");
+
+    /* A copy that fails leaves the old clip along with its old origin. */
+    GC failing = XCreateGC(display, window, 0, NULL);
+    GET_GC(failing)->font = (Font) ~0UL;
+    XRectangle other = {0, 0, 1, 1};
+    XSetClipRectangles(display, failing, 9, 9, &other, 1, Unsorted);
+    XErrorHandler oldHandler = XSetErrorHandler(ignored_error);
+    int copied =
+        XCopyGC(display, failing,
+                GCFont | GCClipMask | GCClipXOrigin | GCClipYOrigin, copy);
+    XSetErrorHandler(oldHandler);
+    GET_GC(failing)->font = None;
+    XFreeGC(display, failing);
+    CHECK(!copied && GET_GC(copy)->clipRects[0].w == 4 &&
+              GET_GC(copy)->clipOriginX == 5,
+          "clip mask: a failed XCopyGC changed the clip");
+
+    /* A copy from outside its source paints and reports only inside the clip.
+     */
+    Pixmap source = XCreatePixmap(display, root, 4, 4, 24);
+    XFillRectangle(display, window, copy, 0, 0, 20, 20);
+    XSync(display, True);
+    XCopyArea(display, source, window, copy, 50, 50, 20, 20, 0, 0);
+    XEvent event;
+    CHECK(XCheckTypedEvent(display, GraphicsExpose, &event) &&
+              event.xgraphicsexpose.x == 7 && event.xgraphicsexpose.y == 2 &&
+              event.xgraphicsexpose.width == 4 &&
+              event.xgraphicsexpose.height == 3,
+          "clip mask: the wrong missing area was reported");
+    XFreePixmap(display, source);
+    XFreeGC(display, bits);
+    XFreeGC(display, copy);
+    XFreeGC(display, gc);
+    XDestroyWindow(display, window);
+    return 1;
+}
+
+/* The software renderer can hold mask runs beyond signed 16-bit positions. */
+static int test_wide_clip_mask(Display *display)
+{
+    if (strcmp(SDL_GetCurrentVideoDriver(), "dummy") != 0)
+        return 1;
+
+    enum { START = 32767, WIDTH = 33000 };
+    Window root = DefaultRootWindow(display);
+    Pixmap mask = XCreatePixmap(display, root, WIDTH, 1, 1);
+    Pixmap target = XCreatePixmap(display, root, 6, 1, 1);
+    CHECK(mask && target, "wide clip mask: could not allocate pixmaps");
+    GC gc = XCreateGC(display, mask, 0, NULL);
+    CHECK(gc, "wide clip mask: could not allocate GC");
+    clear_drawable(display, mask, gc, 0, WIDTH, 1);
+    clear_drawable(display, target, gc, 0, 6, 1);
+    XSetForeground(display, gc, 1);
+    XFillRectangle(display, mask, gc, START, 0, 4, 1);
+    CHECK(XSetClipMask(display, gc, mask),
+          "wide clip mask: could not set mask");
+    XSetClipOrigin(display, gc, 1 - START, 0);
+    XFillRectangle(display, target, gc, 0, 0, 6, 1);
+    for (int x = 0; x < 6; x++)
+        CHECK(pixel_at(display, target, x, 0) == (x >= 1 && x <= 4),
+              "wide clip mask: incorrect pixel under translated mask");
+    XFreeGC(display, gc);
+    XFreePixmap(display, target);
+    XFreePixmap(display, mask);
+    return 1;
+}
+
+/* A copy moves only what its source shows; the rest of the destination gets the
+ * window background and is reported.
+ */
+static int test_copy_source_region(Display *display)
+{
+    Window root = DefaultRootWindow(display);
+    Window top = XCreateSimpleWindow(display, root, 0, 0, 60, 30, 0, 0, 0);
+    Window from = XCreateSimpleWindow(display, top, 0, 0, 20, 20, 0, 0, 0);
+    Window child =
+        XCreateSimpleWindow(display, from, 5, 5, 5, 5, 0, 0, 0x202020);
+    Window to =
+        XCreateSimpleWindow(display, top, 30, 0, 20, 20, 0, 0, 0x505050);
+    XMapWindow(display, top);
+    XMapWindow(display, from);
+    XMapWindow(display, child);
+    XMapWindow(display, to);
+    GC gc = XCreateGC(display, to, 0, NULL);
+    for (int step = 0; step < 5; step++) {
+        /* 0: covered; 1: child included; 2: no background; 3: unmapped; 4: a
+         * hole in the source's shape in place of the child.
+         */
+        XSetForeground(display, gc, 0x101010);
+        XFillRectangle(display, from, gc, 0, 0, 20, 20);
+        XClearWindow(display, child);
+        XSetForeground(display, gc, 0x404040);
+        XFillRectangle(display, to, gc, 0, 0, 20, 20);
+        XSetSubwindowMode(display, gc,
+                          step == 1 ? IncludeInferiors : ClipByChildren);
+        if (step == 2)
+            XSetWindowBackgroundPixmap(display, to, None);
+        if (step == 3) {
+            XSetWindowBackground(display, to, 0x505050);
+            XUnmapWindow(display, from);
+        }
+        if (step == 4) {
+            XRectangle solid[] = {
+                {0, 0, 20, 5}, {0, 5, 5, 5}, {10, 5, 10, 5}, {0, 10, 20, 10}};
+            XMapWindow(display, from);
+            XFillRectangle(display, to, gc, 0, 0, 20, 20);
+            XUnmapWindow(display, child);
+            XSetForeground(display, gc, 0x101010);
+            XFillRectangle(display, from, gc, 0, 0, 20, 20);
+            XShapeCombineRectangles(display, from, ShapeBounding, 0, 0, solid,
+                                    4, ShapeSet, Unsorted);
+        }
+        XSync(display, True);
+        CHECK(XCopyArea(display, from, to, gc, 0, 0, 20, 20, 0, 0),
+              "copy source: copy failed");
+        static const unsigned long covered[] = {0x505050, 0x202020, 0x404040,
+                                                0x505050, 0x505050};
+        CHECK((pixel_at(display, to, 7, 7) & 0xffffff) == covered[step],
+              "copy source: wrong pixel where a child covers the source");
+        CHECK((pixel_at(display, to, 1, 1) & 0xffffff) ==
+                  (step == 3 ? 0x505050ul : 0x101010ul),
+              "copy source: wrong pixel where the source is clear");
+        XEvent event;
+        if (step == 1) {
+            CHECK(XCheckTypedEvent(display, NoExpose, &event),
+                  "copy source: a whole copy reported a missing area");
+            continue;
+        }
+        CHECK(XCheckTypedEvent(display, GraphicsExpose, &event),
+              "copy source: the missing area was not reported");
+        int size = step == 3 ? 20 : 5;
+        CHECK(event.xgraphicsexpose.x == (step == 3 ? 0 : 5) &&
+                  event.xgraphicsexpose.width == size &&
+                  event.xgraphicsexpose.height == size &&
+                  event.xgraphicsexpose.count == 0,
+              "copy source: the wrong area was reported");
+    }
+
+    /* A destination that shows nothing misses nothing: first an unmapped one,
+     * then one that its grandparent clips away.
+     */
+    Window outside = XCreateSimpleWindow(display, top, 80, 0, 15, 15, 0, 0, 0);
+    Window hidden =
+        XCreateSimpleWindow(display, outside, -5, -5, 20, 20, 0, 0, 0);
+    XMapWindow(display, hidden);
+    XMapWindow(display, outside);
+    XUnmapWindow(display, to);
+    Window unseen[] = {to, hidden};
+    for (int i = 0; i < 2; i++) {
+        XEvent event;
+        XSync(display, True);
+        CHECK(XCopyArea(display, from, unseen[i], gc, -10, 0, 20, 20, 0, 0),
+              "copy source: copy to an unseen window failed");
+        CHECK(!XCheckTypedEvent(display, GraphicsExpose, &event),
+              "copy source: an unseen window reported a missing area");
+        CHECK(XCheckTypedEvent(display, NoExpose, &event),
+              "copy source: a copy to an unseen window reported nothing");
+    }
+
+    /* The host hiding a top-level keeps its pixels, and showing it sends no
+     * Expose, so a scroll in between must still happen.
+     */
+    XShapeCombineMask(display, from, ShapeBounding, 0, 0, None, ShapeSet);
+    XSetForeground(display, gc, 0x101010);
+    XFillRectangle(display, from, gc, 0, 0, 20, 10);
+    XSetForeground(display, gc, 0x404040);
+    XFillRectangle(display, from, gc, 0, 10, 20, 10);
+    XSync(display, True);
+    SDL_Event host;
+    SDL_zero(host);
+    XC_INIT_WINDOW_EVENT(&host);
+    host.window.windowID = SDL_GetWindowID(GET_WINDOW_STRUCT(top)->sdlWindow);
+    XEvent converted;
+    XC_SET_WINDOW_SUBEVENT(&host, SDL_WINDOWEVENT_HIDDEN);
+    CHECK(convertEvent(display, &host, &converted, True) == 0,
+          "copy source: the host could not hide the window");
+    XCopyArea(display, from, from, gc, 0, 10, 20, 10, 0, 0);
+    XC_SET_WINDOW_SUBEVENT(&host, SDL_WINDOWEVENT_SHOWN);
+    CHECK(convertEvent(display, &host, &converted, True) == 0,
+          "copy source: the host could not show the window");
+    CHECK((pixel_at(display, from, 1, 1) & 0xffffff) == 0x404040,
+          "copy source: a scroll in a hidden window was lost");
+    XFreeGC(display, gc);
+    XDestroyWindow(display, top);
+    return 1;
+}
+
+/* A queued event keeps the connection readable even when another thread pushes
+ * it while this one rewrites the wake pipes, and nothing stays readable once
+ * the queue is empty.
+ */
+static int test_wake_pipe(Display *display)
+{
+    enum { ROUNDS = 20000, MANY = 6000 };
+    XSync(display, True);
+    WakePusher pusher = {.type = SDL_RegisterEvents(1)};
+    CHECK(pusher.type != (Uint32) -1, "wake: no event type left");
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, wake_pusher, &pusher) == 0,
+          "wake: could not start a thread");
+    int lost = 0;
+    for (int round = 1; round <= ROUNDS; round++) {
+        SDL_AtomicSet(&pusher.requested, round);
+        while (SDL_AtomicGet(&pusher.pushed) != round)
+            wakeEventPipeForExternalEvent(display);
+        lost += connection_readable(display) != 1;
+        SDL_FlushEvent(pusher.type);
+    }
+    SDL_AtomicSet(&pusher.stop, 1);
+    pthread_join(thread, NULL);
+    CHECK(!SDL_AtomicGet(&pusher.failed), "wake: a push failed");
+    CHECK(lost == 0, "wake: a queued event left the connection quiet");
+
+    CHECK(connection_goes_quiet(display),
+          "wake: an empty queue left the connection readable");
+
+    /* More events than a pipe holds bytes, put back and then in SDL's queue. */
+#ifdef F_SETPIPE_SZ
+    fcntl(ConnectionNumber(display), F_SETPIPE_SZ, 4096);
+#endif
+    XEvent message = make_event(ClientMessage, DefaultRootWindow(display));
+    message.xclient.display = display;
+    XEvent event = message;
+    for (int i = 0; i < MANY; i++)
+        XPutBackEvent(display, &event);
+    int quiet = 0;
+    for (int i = 0; i < MANY; i++) {
+        quiet += connection_readable(display) != 1;
+        XNextEvent(display, &event);
+    }
+    CHECK(quiet == 0, "wake: many events lost wakeups");
+    CHECK(connection_goes_quiet(display),
+          "wake: a drained connection stayed readable");
+    SDL_Event unconverted;
+    SDL_zero(unconverted);
+    unconverted.type = pusher.type;
+    for (int i = 0; i < MANY; i++)
+        CHECK(SDL_PushEvent(&unconverted) == 1, "wake: a push failed");
+    CHECK(connection_readable(display) == 1, "wake: pushes were not signaled");
+    CHECK(XPending(display) == 0, "wake: an SDL event became an X event");
+    CHECK(connection_goes_quiet(display),
+          "wake: discarded events left the connection readable");
+
+    /* An event posted past a client's filter still counts once the put-back
+     * event ahead of it is gone.
+     */
+    SDL_EventFilter filter = NULL;
+    void *userdata = NULL;
+    SDL_GetEventFilter(&filter, &userdata);
+    XEvent *posted = malloc(sizeof(*posted));
+    CHECK(posted != NULL, "wake: out of memory");
+    *posted = message;
+    SDL_SetEventFilter(wake_accept_filter, NULL);
+    XPutBackEvent(display, &event);
+    Bool enqueued = enqueueEvent(display, DefaultRootWindow(display), posted);
+    XNextEvent(display, &event);
+    int readable = connection_readable(display);
+    int pending = XPending(display);
+    XSync(display, True);
+    SDL_SetEventFilter(filter, userdata);
+    if (!enqueued)
+        free(posted);
+    CHECK(enqueued, "wake: could not post an event");
+    CHECK(pending == 1, "wake: the posted event was lost");
+    CHECK(readable == 1, "wake: an uncounted post left the connection quiet");
+    return 1;
 }
 
 static int test_sync_discard(Display *display)
@@ -16745,6 +17400,237 @@ static int test_shape_mask_intersection(Display *display)
     return 1;
 }
 
+/* What later draws and reads must not lose: text under image text, bits in the
+ * RGBA layout, the root's own pixels and a parent's beside a child.
+ */
+static int test_kept_pixels(Display *display)
+{
+    enum { SIDE = 40 };
+    Window root = DefaultRootWindow(display);
+    XSetWindowAttributes attributes = {.override_redirect = True};
+    Window window = XCreateWindow(
+        display, root, 0, 0, SIDE, SIDE, 0, CopyFromParent, InputOutput,
+        CopyFromParent, CWOverrideRedirect | CWBackPixel, &attributes);
+    Window child =
+        XCreateSimpleWindow(display, window, 0, 0, 10, 10, 0, 0, 0xff00);
+    CHECK(window != None && child != None, "kept pixels: no windows");
+    XMapWindow(display, window);
+    GC gc = XCreateGC(display, window, 0, NULL);
+    CHECK(gc != NULL, "kept pixels: no GC");
+    XFontStruct *font = XLoadQueryFont(display, "fixed");
+    CHECK(font != NULL, "kept pixels: no font");
+    XSetFont(display, gc, font->fid);
+    XSetForeground(display, gc, 0xffffff);
+
+    for (int rop = 0; rop < 2; rop++) {
+        XSetFunction(display, gc, GXcopy);
+        XDrawString(display, window, gc, 5, 30, "A", 1);
+        XSetFunction(display, gc, rop ? GXxor : GXcopy);
+        XDrawImageString(display, window, gc, 5, 30, "A", 1);
+        XImage *text =
+            XGetImage(display, window, 0, 0, SIDE, SIDE, AllPlanes, ZPixmap);
+        CHECK(text != NULL, "kept pixels: no text readback");
+        int inked = 0;
+        for (int y = 0; y < SIDE; y++)
+            for (int x = 0; x < SIDE; x++)
+                inked += (XGetPixel(text, x, y) & 0xffffff) != 0;
+        XDestroyImage(text);
+        CHECK(inked > 0, "kept pixels: image text erased itself");
+    }
+
+    /* A shape reaches no further than its window. */
+    XRectangle wide = {0, 0, 20, 10};
+    XShapeCombineRectangles(display, child, ShapeBounding, 0, 0, &wide, 1,
+                            ShapeSet, Unsorted);
+    XMapWindow(display, child);
+    XSetFunction(display, gc, GXcopy);
+    XFillRectangle(display, window, gc, 0, 0, SIDE, SIDE);
+    XClearArea(display, window, 0, 0, SIDE, 10, False);
+    XImage *beside =
+        XGetImage(display, window, 15, 5, 1, 1, AllPlanes, ZPixmap);
+    CHECK(beside != NULL, "kept pixels: no window readback");
+    unsigned long pixel = XGetPixel(beside, 0, 0) & 0xffffff;
+    XDestroyImage(beside);
+    CHECK(pixel == 0, "kept pixels: a shape hid its parent beside the child");
+
+    /* Pixels in the RGBA layout take a raster op like any other. */
+    Pixmap pixmap = XCreatePixmap(display, window, 1, 1, 24);
+    XSetForeground(display, gc, 0);
+    XFillRectangle(display, pixmap, gc, 0, 0, 1, 1);
+    uint32_t word = 0x112233ff;
+    XImage *rgba = XCreateImage(display, NULL, 24, ZPixmap, 0, (char *) &word,
+                                1, 1, 32, 4);
+    CHECK(rgba != NULL, "kept pixels: no image");
+    rgba->red_mask = 0xff000000;
+    rgba->green_mask = 0x00ff0000;
+    rgba->blue_mask = 0x0000ff00;
+    XSetFunction(display, gc, GXor);
+    XPutImage(display, pixmap, gc, rgba, 0, 0, 0, 0, 1, 1);
+    rgba->data = NULL;
+    XDestroyImage(rgba);
+    XImage *stored = XGetImage(display, pixmap, 0, 0, 1, 1, AllPlanes, ZPixmap);
+    CHECK(stored != NULL, "kept pixels: no pixmap readback");
+    pixel = XGetPixel(stored, 0, 0) & 0xffffff;
+    XDestroyImage(stored);
+    CHECK(pixel == 0x112233, "kept pixels: a raster op misread RGBA rows");
+
+    /* A clip out of range hides everything instead of wrapping around. */
+    XRectangle clip = {1, 0, 1, 1};
+    XSetClipRectangles(display, gc, INT_MAX, 0, &clip, 1, Unsorted);
+    XSetFunction(display, gc, GXset);
+    XFillRectangle(display, pixmap, gc, 0, 0, 1, 1);
+    stored = XGetImage(display, pixmap, 0, 0, 1, 1, AllPlanes, ZPixmap);
+    CHECK(stored != NULL, "kept pixels: no clipped readback");
+    pixel = XGetPixel(stored, 0, 0) & 0xffffff;
+    XDestroyImage(stored);
+    CHECK(pixel == 0x112233, "kept pixels: a far clip let a fill through");
+
+    /* Clearing the root exposes it, though it has no region of its own. */
+    XEvent event;
+    XSync(display, True);
+    XSelectInput(display, root, ExposureMask);
+    XClearArea(display, root, 0, 0, 1, 1, True);
+    Bool exposed = XCheckTypedWindowEvent(display, root, Expose, &event);
+    XSelectInput(display, root, NoEventMask);
+    CHECK(exposed, "kept pixels: clearing the root sent no Expose");
+
+    /* An empty plane mask does not excuse a bad drawable. */
+    last_error_count = 0;
+    int (*oldHandler)(Display *, XErrorEvent *) =
+        XSetErrorHandler(record_error);
+    XImage *none = XGetImage(display, None, 0, 0, 1, 1, 0, XYPixmap);
+    XSetErrorHandler(oldHandler);
+    CHECK(!none && last_error_count == 1,
+          "kept pixels: reading no drawable raised no error");
+
+    XFreePixmap(display, pixmap);
+    XFreeFont(display, font);
+    XFreeGC(display, gc);
+    XDestroyWindow(display, window);
+    return 1;
+}
+
+/* What a line paints past its points, a miter tip or the long cap of a dash,
+ * must stay inside the shape of the window.
+ */
+static int test_shape_line_tips(Display *display)
+{
+    XSetWindowAttributes attributes = {.override_redirect = True};
+    Window parent =
+        XCreateWindow(display, DefaultRootWindow(display), 0, 0, 80, 80, 0,
+                      CopyFromParent, InputOutput, CopyFromParent,
+                      CWOverrideRedirect | CWBackPixel, &attributes);
+    Window window =
+        XCreateWindow(display, parent, 0, 0, 80, 80, 0, CopyFromParent,
+                      InputOutput, CopyFromParent, CWBackPixel, &attributes);
+    CHECK(parent != None && window != None, "shape line: no windows");
+    XMapWindow(display, window);
+    XMapWindow(display, parent);
+    GC gc = XCreateGC(display, window, 0, NULL);
+    CHECK(gc != NULL, "shape line: no GC");
+    XSetForeground(display, gc, 0xffffff);
+    XSetBackground(display, gc, 0xffffff);
+
+    static const struct {
+        XPoint points[4];
+        int count, width, line, cap, rows;
+        const char *failure;
+    } cases[] = {
+        {{{37, 5}, {45, 42}, {53, 5}},
+         3,
+         8,
+         LineSolid,
+         CapButt,
+         50,
+         "shape line: miter tip escaped the shape"},
+        {{{20, 10}, {22, 20}, {24, 10}},
+         3,
+         1,
+         LineSolid,
+         CapButt,
+         22,
+         "shape line: thin miter tip escaped the shape"},
+        {{{30, 30}, {20, 40}},
+         2,
+         10,
+         LineSolid,
+         CapProjecting,
+         46,
+         "shape line: projecting cap escaped the shape"},
+        {{{45, 42}, {37, 5}, {53, 5}, {45, 42}},
+         4,
+         8,
+         LineDoubleDash,
+         CapButt,
+         50,
+         "shape line: closing miter tip escaped the shape"},
+        {{{20, 25}, {20, 8}, {35, 12}, {20, 25}},
+         4,
+         4,
+         LineOnOffDash,
+         CapProjecting,
+         32,
+         "shape line: long cap escaped the shape"},
+    };
+    static const char dashes[] = {3, 2};
+    XSetDashes(display, gc, 0, dashes, 2);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        XRectangle shape = {0, 0, 80, (unsigned short) cases[i].rows};
+        XShapeCombineRectangles(display, window, ShapeBounding, 0, 0, &shape, 1,
+                                ShapeSet, Unsorted);
+        XClearWindow(display, parent);
+        XClearWindow(display, window);
+        XSetLineAttributes(display, gc, (unsigned) cases[i].width,
+                           cases[i].line, cases[i].cap, JoinMiter);
+        XDrawLines(display, window, gc, (XPoint *) cases[i].points,
+                   cases[i].count, CoordModeOrigin);
+        XSync(display, False);
+        XImage *image =
+            XGetImage(display, parent, 0, 0, 80, 80, AllPlanes, ZPixmap);
+        CHECK(image != NULL, "shape line: XGetImage failed");
+        int painted[2] = {0, 0}; /* inside the shape and outside */
+        for (int y = 0; y < 80; y++)
+            for (int x = 0; x < 80; x++)
+                painted[y >= cases[i].rows] +=
+                    (XGetPixel(image, x, y) & 0xffffff) != 0;
+        XDestroyImage(image);
+        CHECK(painted[0] > 0, "shape line: nothing drawn");
+        CHECK(painted[1] == 0, cases[i].failure);
+    }
+    XFreeGC(display, gc);
+    XDestroyWindow(display, parent);
+    return 1;
+}
+
+/* The X server takes no depth it does not offer, and none for InputOnly. */
+static int test_window_depths(Display *display)
+{
+    static const struct {
+        int depth, clazz, error;
+    } cases[] = {
+        {CopyFromParent, InputOutput, 0}, {24, InputOutput, 0},
+        {-1, InputOutput, BadMatch},      {7, InputOutput, BadMatch},
+        {40, InputOutput, BadMatch},      {CopyFromParent, InputOnly, 0},
+        {24, InputOnly, BadMatch},        {-1, InputOnly, BadMatch},
+    };
+    for (size_t i = 0; i < ARRAY_LENGTH(cases); i++) {
+        last_error_code = 0;
+        XErrorHandler old = XSetErrorHandler(record_error);
+        Window window = XCreateWindow(display, DefaultRootWindow(display), 0, 0,
+                                      9, 9, 0, cases[i].depth, cases[i].clazz,
+                                      CopyFromParent, 0, NULL);
+        XSync(display, False);
+        XSetErrorHandler(old);
+        CHECK(last_error_code == cases[i].error,
+              "window depth: wrong error for a depth");
+        CHECK((window != None) == !cases[i].error,
+              "window depth: window does not match the error");
+        if (window != None)
+            XDestroyWindow(display, window);
+    }
+    return 1;
+}
+
 static int test_shape_combine_ops(Display *display)
 {
     enum { W = 16, H = 10, MW = 8, MH = 6 };
@@ -17006,7 +17892,10 @@ static int test_sibling_occlusion_respects_shape(Display *display)
     return 1;
 }
 
-static int test_sibling_occlusion_shape_extends_outside_frame(Display *display)
+/* A bounding shape hides nothing outside its own window, however far it
+ * extends. Xvfb draws there too.
+ */
+static int test_sibling_occlusion_shape_ends_at_frame(Display *display)
 {
     enum { W = 72, H = 48 };
     enum { LOWER_X = 4, LOWER_Y = 8, LOWER_W = 32, LOWER_H = 24 };
@@ -17047,14 +17936,14 @@ static int test_sibling_occlusion_shape_extends_outside_frame(Display *display)
     CHECK(XFillRectangle(display, lower, gc, 0, 0, LOWER_W, LOWER_H),
           "shape extent: baseline fill failed");
 
-    int occludedX = UPPER_X + MASK_OFFSET_X - LOWER_X + 2;
-    int occludedY = UPPER_Y - LOWER_Y + 2;
+    int underX = UPPER_X + MASK_OFFSET_X - LOWER_X + 2;
+    int underY = UPPER_Y - LOWER_Y + 2;
     int openX = 2, openY = 2;
 
     XImage *pre =
         XGetImage(display, lower, 0, 0, LOWER_W, LOWER_H, AllPlanes, ZPixmap);
     CHECK(pre != NULL, "shape extent: pre XGetImage failed");
-    unsigned long preOccluded = XGetPixel(pre, occludedX, occludedY);
+    unsigned long preUnder = XGetPixel(pre, underX, underY);
     unsigned long preOpen = XGetPixel(pre, openX, openY);
     XDestroyImage(pre);
 
@@ -17066,14 +17955,14 @@ static int test_sibling_occlusion_shape_extends_outside_frame(Display *display)
     XImage *post =
         XGetImage(display, lower, 0, 0, LOWER_W, LOWER_H, AllPlanes, ZPixmap);
     CHECK(post != NULL, "shape extent: post XGetImage failed");
-    unsigned long postOccluded = XGetPixel(post, occludedX, occludedY);
+    unsigned long postUnder = XGetPixel(post, underX, underY);
     unsigned long postOpen = XGetPixel(post, openX, openY);
     XDestroyImage(post);
 
-    CHECK(postOccluded == preOccluded,
-          "shape extent: extended shape was culled before clipping");
+    CHECK(postUnder != preUnder,
+          "shape extent: a shape hid pixels outside its window");
     CHECK(postOpen != preOpen,
-          "shape extent: non-occluded lower pixel did not receive fill");
+          "shape extent: open lower pixel did not receive fill");
 
     XFreeGC(display, gc);
     XFreeGC(display, maskGC);
@@ -18431,6 +19320,14 @@ int main(void)
     run_test("preedit_preserves_client_content",
              test_preedit_preserves_client_content);
     run_test("event_serials_advance", test_event_serials_advance);
+    run_test("clip_mask", test_clip_mask);
+    run_test("wide_clip_mask", test_wide_clip_mask);
+    run_test("clip_keeps_pixels", test_clip_keeps_pixels);
+    run_test("long_strokes", test_long_strokes);
+    run_test("extreme_pie", test_extreme_pie);
+    run_test("copy_source_region", test_copy_source_region);
+    run_test("wake_pipe", test_wake_pipe);
+    run_test("wake_filter_reinstall", test_wake_filter_reinstall);
     run_test("sync_discard", test_sync_discard);
     run_test("event_ownership", test_event_ownership);
     run_test("input_methods", test_input_methods);
@@ -18439,12 +19336,15 @@ int main(void)
     run_test("defaults", test_defaults);
     run_test("shape_mask", test_shape_mask);
     run_test("shape_mask_intersection", test_shape_mask_intersection);
+    run_test("shape_line_tips", test_shape_line_tips);
+    run_test("kept_pixels", test_kept_pixels);
+    run_test("window_depths", test_window_depths);
     run_test("shape_combine_ops", test_shape_combine_ops);
     run_test("sibling_occlusion_clip", test_sibling_occlusion_clip);
     run_test("sibling_occlusion_respects_shape",
              test_sibling_occlusion_respects_shape);
-    run_test("sibling_occlusion_shape_extends_outside_frame",
-             test_sibling_occlusion_shape_extends_outside_frame);
+    run_test("sibling_occlusion_shape_ends_at_frame",
+             test_sibling_occlusion_shape_ends_at_frame);
     run_test("overlap_pointer_routing", test_overlap_pointer_routing);
     run_test("coalesce_gate", test_coalesce_gate);
     run_test("present_software_fallback", test_present_software_fallback);

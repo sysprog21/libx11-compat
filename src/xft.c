@@ -11,8 +11,10 @@
 #include <strings.h>
 
 #include "colors.h"
+#include "display.h"
 #include "drawing.h"
 #include "font.h"
+#include "gc.h"
 #include "util.h"
 
 typedef struct {
@@ -79,21 +81,18 @@ struct _FcPattern {
     int refcount;
 };
 
-typedef struct {
-    int x;
-    int y;
-    int width;
-    int height;
-} XftClipRect;
-
 struct _XftDraw {
     Display *display;
     Drawable drawable;
     Visual *visual;
     Colormap colormap;
-    XftClipRect *clipRects;
+    XRectangle *clipRects;
+    int clipOriginX, clipOriginY;
     int clipRectCount;
+    int64_t clipLeft, clipTop, clipRight, clipBottom; /* extents, if clipSet */
     Bool clipSet;
+    GC gc;            /* created by xftDrawGC on first use */
+    Bool gcClipStale; /* the clip changed since gc got it */
 };
 
 typedef struct {
@@ -2280,24 +2279,82 @@ XftDraw *XftDrawCreateBitmap(Display *dpy, Pixmap bitmap)
 
 void XftDrawDestroy(XftDraw *draw)
 {
-    if (draw)
-        free(draw->clipRects);
+    if (!draw)
+        return;
+    if (draw->gc)
+        XFreeGC(draw->display, draw->gc);
+    free(draw->clipRects);
     free(draw);
 }
 
 void XftDrawChange(XftDraw *draw, Drawable drawable)
 {
-    if (draw)
-        draw->drawable = drawable;
+    if (!draw || draw->drawable == drawable)
+        return;
+    draw->drawable = drawable;
+    /* Creating one again checks that the new drawable can be drawn on. */
+    if (draw->gc)
+        XFreeGC(draw->display, draw->gc);
+    draw->gc = NULL;
 }
 
-static int xftClampToInt(long long value)
+/* The part of a rectangle that can show: inside the drawable and the extents of
+ * the clip. Intersected before narrowing, so a large position or size neither
+ * wraps around nor hides it. Returns False when there is none.
+ */
+static Bool xftVisibleRect(const XftDraw *draw,
+                           int64_t x,
+                           int64_t y,
+                           unsigned int width,
+                           unsigned int height,
+                           SDL_Rect *out)
 {
-    if (value < INT_MIN)
-        return INT_MIN;
-    if (value > INT_MAX)
-        return INT_MAX;
-    return (int) value;
+    TYPE_CHECK(draw->drawable, DRAWABLE, draw->display, False);
+    int dw, dh;
+    if (!getDrawableSize(draw->drawable, &dw, &dh))
+        return False;
+    int64_t left = MAX(x, 0), top = MAX(y, 0);
+    int64_t right = MIN(x + width, dw), bottom = MIN(y + height, dh);
+    if (draw->clipSet) {
+        left = MAX(left, draw->clipLeft);
+        top = MAX(top, draw->clipTop);
+        right = MIN(right, draw->clipRight);
+        bottom = MIN(bottom, draw->clipBottom);
+    }
+    if (left >= right || top >= bottom)
+        return False;
+    *out = (SDL_Rect) {(int) left, (int) top, (int) (right - left),
+                       (int) (bottom - top)};
+    return True;
+}
+
+/* Replace the clip and take over rects. */
+static void xftSetClip(XftDraw *draw,
+                       Bool set,
+                       int x,
+                       int y,
+                       XRectangle *rects,
+                       int count)
+{
+    free(draw->clipRects);
+    draw->clipRects = rects;
+    draw->clipRectCount = count;
+    draw->clipSet = set;
+    draw->clipOriginX = x;
+    draw->clipOriginY = y;
+    draw->gcClipStale = True;
+    draw->clipLeft = draw->clipTop = INT64_MAX;
+    draw->clipRight = draw->clipBottom = INT64_MIN;
+    for (int i = 0; i < count; i++) {
+        if (!rects[i].width || !rects[i].height)
+            continue;
+        int64_t left = (int64_t) x + rects[i].x;
+        int64_t top = (int64_t) y + rects[i].y;
+        draw->clipLeft = MIN(draw->clipLeft, left);
+        draw->clipTop = MIN(draw->clipTop, top);
+        draw->clipRight = MAX(draw->clipRight, left + rects[i].width);
+        draw->clipBottom = MAX(draw->clipBottom, top + rects[i].height);
+    }
 }
 
 Bool XftDrawSetClipRectangles(XftDraw *draw,
@@ -2306,35 +2363,23 @@ Bool XftDrawSetClipRectangles(XftDraw *draw,
                               const XRectangle *rects,
                               int n)
 {
-    if (!draw || n < 0)
-        return False;
-    if (n == 0) {
-        free(draw->clipRects);
-        draw->clipRects = NULL;
-        draw->clipRectCount = 0;
-        draw->clipSet = True;
-        return True;
-    }
-    if (!rects || (size_t) n > SIZE_MAX / sizeof(XftClipRect))
+    if (!draw || n < 0 || (n > 0 && !rects) ||
+        (size_t) n > SIZE_MAX / sizeof(XRectangle))
         return False;
 
     /* Build the replacement before touching the live clip so a failed
-     * allocation or invalid input leaves the existing clip intact instead of
-     * silently dropping it (the API has no way to report a partial failure).
+     * allocation leaves the existing clip intact instead of silently dropping
+     * it.
      */
-    XftClipRect *newRects = malloc(sizeof(XftClipRect) * (size_t) n);
-    if (!newRects)
-        return False;
-    for (int i = 0; i < n; i++) {
-        newRects[i].x = xftClampToInt((long long) rects[i].x + x_origin);
-        newRects[i].y = xftClampToInt((long long) rects[i].y + y_origin);
-        newRects[i].width = rects[i].width;
-        newRects[i].height = rects[i].height;
+    XRectangle *copy = NULL;
+    if (n > 0) {
+        size_t size = (size_t) n * sizeof(*copy);
+        copy = malloc(size);
+        if (!copy)
+            return False;
+        memcpy(copy, rects, size);
     }
-    free(draw->clipRects);
-    draw->clipRects = newRects;
-    draw->clipRectCount = n;
-    draw->clipSet = True;
+    xftSetClip(draw, True, x_origin, y_origin, copy, n);
     return True;
 }
 
@@ -2343,32 +2388,25 @@ Bool XftDrawSetClip(XftDraw *draw, Region region)
     if (!draw)
         return False;
     if (!region) {
-        free(draw->clipRects);
-        draw->clipRects = NULL;
-        draw->clipRectCount = 0;
-        draw->clipSet = False;
+        xftSetClip(draw, False, 0, 0, NULL, 0);
         return True;
     }
     if (region->numRects <= 0)
         return XftDrawSetClipRectangles(draw, 0, 0, NULL, 0);
     if (region->numRects > INT_MAX ||
-        (size_t) region->numRects > SIZE_MAX / sizeof(XftClipRect))
+        (size_t) region->numRects > SIZE_MAX / sizeof(XRectangle))
         return False;
-    XftClipRect *newRects =
-        malloc(sizeof(XftClipRect) * (size_t) region->numRects);
-    if (!newRects)
+    XRectangle *rects = malloc(sizeof(*rects) * (size_t) region->numRects);
+    if (!rects)
         return False;
+    int count = 0;
     for (long i = 0; i < region->numRects; i++) {
-        BOX *box = &region->rects[i];
-        newRects[i].x = box->x1;
-        newRects[i].y = box->y1;
-        newRects[i].width = box->x2 - box->x1;
-        newRects[i].height = box->y2 - box->y1;
+        const BOX *box = &region->rects[i];
+        if (box->x1 < box->x2 && box->y1 < box->y2)
+            rects[count++] = (XRectangle) {box->x1, box->y1, box->x2 - box->x1,
+                                           box->y2 - box->y1};
     }
-    free(draw->clipRects);
-    draw->clipRects = newRects;
-    draw->clipRectCount = (int) region->numRects;
-    draw->clipSet = True;
+    xftSetClip(draw, True, 0, 0, rects, count);
     return True;
 }
 
@@ -2565,6 +2603,86 @@ static SDL_Color sdlColorFromXft(const XftColor *color)
     return sdl;
 }
 
+/* What a color stores in a drawable without blending it. A bitmap keeps only
+ * coverage, so like Xft's own, its ink is the color's alpha. Other shallow
+ * depths have nowhere to keep alpha: returns False for a mostly transparent
+ * color, which leaves their pixels alone.
+ */
+static Bool xftStoredPixel(Drawable drawable,
+                           const XftColor *color,
+                           unsigned long *pixel)
+{
+    Bool opaque = !color || color->color.alpha >= 0x8000;
+    if (drawableDepth(drawable) == 1) {
+        *pixel = opaque;
+        return True;
+    }
+    *pixel = color ? color->pixel : 0;
+    return opaque || drawableCanBlend(drawable);
+}
+
+/* The GC of draw, set to paint color under its clip. NULL if there is nothing
+ * to paint.
+ */
+static GC xftDrawGC(XftDraw *draw, const XftColor *color)
+{
+    unsigned long pixel;
+    if (!xftStoredPixel(draw->drawable, color, &pixel))
+        return NULL;
+    if (!draw->gc) {
+        draw->gc = XCreateGC(draw->display, draw->drawable, 0, NULL);
+        if (!draw->gc)
+            return NULL;
+        draw->gcClipStale = True;
+    }
+    if (GET_GC(draw->gc)->foreground != pixel)
+        XSetForeground(draw->display, draw->gc, pixel);
+    if (draw->gcClipStale) {
+        if (!draw->clipSet)
+            XSetClipMask(draw->display, draw->gc, None);
+        else if (!XSetClipRectangles(draw->display, draw->gc, draw->clipOriginX,
+                                     draw->clipOriginY, draw->clipRects,
+                                     draw->clipRectCount, Unsorted))
+            return NULL;
+        draw->gcClipStale = False;
+    }
+    return draw->gc;
+}
+
+/* Draw text as a bitmap, like core text, on a drawable without true color. */
+static void drawXftInk(XftDraw *draw,
+                       const XftColor *color,
+                       TTF_Font *font,
+                       int x,
+                       int64_t y,
+                       const char *text)
+{
+    GC gc = xftDrawGC(draw, color);
+    if (!gc)
+        return;
+    SDL_Surface *glyphs =
+        TTF_RenderUTF8_Blended(font, text, (SDL_Color) {0, 0, 0, 0xff});
+    if (!glyphs)
+        return;
+    SDL_Rect visible;
+    if (!xftVisibleRect(draw, x, y, glyphs->w, glyphs->h, &visible)) {
+        SDL_FreeSurface(glyphs);
+        return;
+    }
+    /* The mask sampler needs the unclipped destination to locate its source. */
+    SDL_Rect dest = {x, (int) y, glyphs->w, glyphs->h};
+    SDL_Renderer *renderer = NULL;
+    GET_RENDERER(draw->drawable, renderer);
+    if (renderer) {
+        ShapeGuard sg;
+        shapeGuardBegin(&sg, draw->drawable, renderer, &visible);
+        drawTextMask(renderer, gc, draw->drawable, glyphs, &dest, GET_GC(gc));
+        if (shapeGuardEnd(&sg))
+            presentDrawableRectIfVisible(draw->drawable, &visible);
+    }
+    SDL_FreeSurface(glyphs);
+}
+
 static void drawUtf8String(XftDraw *draw,
                            const XftColor *color,
                            XftFont *font,
@@ -2575,65 +2693,27 @@ static void drawUtf8String(XftDraw *draw,
     if (!draw || !font || !text)
         return;
     CompatXftFont *compat = (CompatXftFont *) font;
+    int64_t top = (int64_t) y - font->ascent;
+    SDL_Rect destRect;
+    /* Before rendering only the start is known: skip text that begins past all
+     * that shows.
+     */
+    if (!xftVisibleRect(draw, x, top, INT_MAX, INT_MAX, &destRect))
+        return;
+    if (!drawableCanBlend(draw->drawable)) {
+        drawXftInk(draw, color, compat->ttf, x, top, text);
+        return;
+    }
     SDL_Color sdlColor = sdlColorFromXft(color);
     SDL_Surface *glyphs = TTF_RenderUTF8_Blended(compat->ttf, text, sdlColor);
     if (!glyphs)
         return;
-    int top = y - font->ascent;
-    if (glyphs->w <= 0 || glyphs->h <= 0) {
+    if (!xftVisibleRect(draw, x, top, glyphs->w, glyphs->h, &destRect)) {
         SDL_FreeSurface(glyphs);
         return;
     }
-
-    /* Clip the source/destination rect against the drawable's bounds so a
-     * string that overflows the drawable - common at edges and when clients
-     * pass y past the baseline - paints only its visible portion instead of
-     * stretching the glyph over the whole target. Intersect the glyph rect with
-     * [0, dw) x [0, dh) and adjust the source offset into the glyphs surface to
-     * match.
-     */
-    Window rootRet = None;
-    int dx = 0;
-    int dy = 0;
-    unsigned int dw = 0;
-    unsigned int dh = 0;
-    unsigned int borderRet = 0;
-    unsigned int depthRet = 0;
-    if (!XGetGeometry(draw->display, draw->drawable, &rootRet, &dx, &dy, &dw,
-                      &dh, &borderRet, &depthRet) ||
-        dw == 0 || dh == 0) {
-        SDL_FreeSurface(glyphs);
-        return;
-    }
-    int destX = x;
-    int destY = top;
-    int srcX = 0;
-    int srcY = 0;
-    int rectW = glyphs->w;
-    int rectH = glyphs->h;
-    if (destX < 0) {
-        srcX = -destX;
-        rectW -= srcX;
-        destX = 0;
-    }
-    if (destY < 0) {
-        srcY = -destY;
-        rectH -= srcY;
-        destY = 0;
-    }
-    if ((unsigned) destX >= dw || (unsigned) destY >= dh || rectW <= 0 ||
-        rectH <= 0) {
-        SDL_FreeSurface(glyphs);
-        return;
-    }
-    if ((unsigned) (destX + rectW) > dw)
-        rectW = (int) dw - destX;
-    if ((unsigned) (destY + rectH) > dh)
-        rectH = (int) dh - destY;
-    if (rectW <= 0 || rectH <= 0) {
-        SDL_FreeSurface(glyphs);
-        return;
-    }
+    int srcX = destRect.x - x;
+    int srcY = (int) (destRect.y - top);
 
     /* Composite the glyph on the GPU instead of reading the destination back
      * for a CPU blend. The previous XGetImage/blendPixel/XPutImage path forced
@@ -2662,58 +2742,16 @@ static void drawUtf8String(XftDraw *draw,
      * (font.c) copies the blended texture the same way without an alpha mod.
      */
 #if defined(LIBX11_COMPAT_SDL3) || SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(texture, XC_SCALEMODE_LINEAR);
+    if (compatSdlAtLeast(2, 0, 12))
+        SDL_SetTextureScaleMode(texture, XC_SCALEMODE_LINEAR);
 #endif
-    SDL_Rect srcRect = {srcX, srcY, rectW, rectH};
-    SDL_Rect destRect = {destX, destY, rectW, rectH};
     ShapeGuard sg;
     shapeGuardBegin(&sg, draw->drawable, renderer, &destRect);
 
-    /* Clip to the drawable's sibling visible region the same way the core-font
-     * path does (font.c), so Xft text into a child obscured by a higher-stacked
-     * sibling cannot paint over that sibling. getWindowRenderer resolves every
-     * child to its top-level's shared backing texture, so without this the copy
-     * would only honour the base clip and the Xft clip rects. Passing gc==NULL
-     * makes these helpers iterate the visible region alone (gc-clip count 1),
-     * and setGcClipForIteration installs the base clip intersected with each
-     * visible-region rect; a fully occluded window reports 0 iterations.
-     */
-    int clipCount = getGcClipIterationCount(NULL, draw->drawable);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, NULL, clip, draw->drawable))
-            continue;
-
-        /* No clip set means draw unclipped; a clip that was set but holds no
-         * rects is an empty region, so nothing is visible and the glyph is
-         * skipped. Only clipRectCount alone cannot tell these apart.
-         */
-        if (!draw->clipSet) {
-            SDL_RenderCopy(renderer, texture, &srcRect, &destRect);
-            continue;
-        }
-        if (draw->clipRectCount <= 0)
-            continue;
-
-        /* Xft clip rects share the drawable/viewport space of the base+sibling
-         * clip just installed, so intersect each one with that clip (read back
-         * from the renderer) and copy per rect.
-         */
-        SDL_bool baseClipEnabled = SDL_RenderIsClipEnabled(renderer);
-        SDL_Rect baseClip;
-        if (baseClipEnabled)
-            SDL_RenderGetClipRect(renderer, &baseClip);
-        for (int i = 0; i < draw->clipRectCount; i++) {
-            SDL_Rect xftClip = {draw->clipRects[i].x, draw->clipRects[i].y,
-                                draw->clipRects[i].width,
-                                draw->clipRects[i].height};
-            if (baseClipEnabled &&
-                !SDL_IntersectRect(&xftClip, &baseClip, &xftClip))
-                continue;
-            SDL_RenderSetClipRect(renderer, &xftClip);
-            SDL_RenderCopy(renderer, texture, &srcRect, &destRect);
-        }
-    }
-    clearRendererClip(renderer);
+    GC gc = xftDrawGC(draw, color);
+    if (gc)
+        copyTextureClipped(renderer, gc, draw->drawable, texture, srcX, srcY,
+                           &destRect);
 
     /* If the post-draw shape composite failed, masked-out pixels may still be
      * on the renderer; skip the present so the next draw recomposes from a
@@ -2978,11 +3016,7 @@ void XftDrawGlyphFontSpec(XftDraw *draw,
     }
 }
 
-/* Fill an axis-aligned rectangle on `draw`'s drawable using the caller's
- * XftColor. Maps to XFillRectangle through a one-shot GC so the call always
- * routes through the libx11-compat surface (the X Render Composite path is not
- * available in this shim).
- */
+/* Fill an axis-aligned rectangle under the draw's GC clip. */
 void XftDrawRect(XftDraw *draw,
                  const XftColor *color,
                  int x,
@@ -2990,42 +3024,12 @@ void XftDrawRect(XftDraw *draw,
                  unsigned int width,
                  unsigned int height)
 {
-    if (!draw || !color || width == 0 || height == 0)
+    SDL_Rect rect;
+    if (!draw || !color || !xftVisibleRect(draw, x, y, width, height, &rect))
         return;
-    GC gc = XCreateGC(draw->display, draw->drawable, 0, NULL);
-    if (!gc)
-        return;
-    XSetForeground(draw->display, gc, color->pixel);
-    if (!draw->clipSet) {
-        XFillRectangle(draw->display, draw->drawable, gc, x, y, width, height);
-        XFreeGC(draw->display, gc);
-        return;
-    }
-
-    /* Clip the fill against each clip rectangle. Opaque fills tolerate the
-     * overlap that intersecting regions would produce. Edges are computed in
-     * long long so caller-controlled dimensions cannot signed-overflow.
-     */
-    long long rectLeft = x;
-    long long rectTop = y;
-    long long rectRight = (long long) x + width;
-    long long rectBottom = (long long) y + height;
-    for (int i = 0; i < draw->clipRectCount; i++) {
-        const XftClipRect *clip = &draw->clipRects[i];
-        long long left = clip->x > rectLeft ? clip->x : rectLeft;
-        long long top = clip->y > rectTop ? clip->y : rectTop;
-        long long right = (long long) clip->x + clip->width;
-        if (right > rectRight)
-            right = rectRight;
-        long long bottom = (long long) clip->y + clip->height;
-        if (bottom > rectBottom)
-            bottom = rectBottom;
-        if (right > left && bottom > top)
-            XFillRectangle(draw->display, draw->drawable, gc, (int) left,
-                           (int) top, (unsigned int) (right - left),
-                           (unsigned int) (bottom - top));
-    }
-    XFreeGC(draw->display, gc);
+    GC gc = xftDrawGC(draw, color);
+    if (gc)
+        fillDrawableRects(draw->display, draw->drawable, gc, &rect, 1);
 }
 
 /* Decode the next UTF-8 codepoint in `src`.

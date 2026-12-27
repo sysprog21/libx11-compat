@@ -261,6 +261,13 @@ typedef struct {
     Colormap colormap;
     unsigned long backgroundColor;
     Pixmap background;
+
+    /* backgroundColor applies. False with no pixmap either means background
+     * None, which leaves exposed pixels alone.
+     */
+    Bool hasBackgroundPixel;
+    /* The background pixmap itself, which outlives the client freeing it. */
+    struct PixmapStruct *backgroundTile;
     int colormapWindowsCount;
     Window *colormapWindows;
     Array properties;
@@ -327,6 +334,13 @@ typedef struct {
      */
     pixman_region32_t visibleRegion;
     Bool visibleRegionValid;
+
+    /* visibleRegion minus this window's own viewable InputOutput children: what
+     * a ClipByChildren draw may touch. Lazily computed by
+     * ensureUnobscuredRegion and invalidated together with visibleRegion.
+     */
+    pixman_region32_t unobscuredRegion;
+    Bool unobscuredRegionValid;
 #ifdef DEBUG_WINDOWS
     /* Random id used for debugging. */
     unsigned long debugId;

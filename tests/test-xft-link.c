@@ -11,9 +11,8 @@
  * regardless of host endianness. A correct Xft draw of an opaque black string
  * against a white pixmap should yield pixels whose R, G, B bytes are all low
  * and roughly equal; a channel-swap regression in blendPixel /
- * XftColorAllocValue routes the black through xColorToRgba8888 with the wrong
- * shifts and ends up storing blue (the smoking gun the multi-model review
- * flagged).
+ * XftColorAllocValue packs the black with the wrong shifts and ends up storing
+ * blue (the smoking gun the multi-model review flagged).
  */
 static int has_neutral_dark_pixel(XImage *image)
 {
@@ -325,6 +324,240 @@ cleanup:
     return result;
 }
 
+/* Below true color a glyph pixel is either the old value or the ink: the
+ * color's pixel, or for a bitmap its alpha, as real Xft does.
+ */
+static int exercise_low_depths(Display *display, int screen)
+{
+    enum { W = 64, H = 24 };
+    static const struct {
+        int depth;
+        unsigned long old, pixel, ink;
+        unsigned short alpha;
+    } cases[] = {
+        {1, 0, 0, 1, 0xffff},
+        {1, 1, 0, 0, 0x4000},
+        {16, 0x1234, 0xf800, 0xf800, 0xffff},
+        {16, 0x1234, 0xf800, 0x1234, 0x4000},
+    };
+    XftFont *font = XftFontOpenName(display, screen, "Sans-12");
+    if (!font)
+        return 0;
+    int ok = 1;
+    for (size_t i = 0; ok && i < sizeof(cases) / sizeof(cases[0]); i++) {
+        Pixmap pixmap = XCreatePixmap(display, RootWindow(display, screen), W,
+                                      H, (unsigned) cases[i].depth);
+        GC gc = XCreateGC(display, pixmap, 0, NULL);
+        XSetForeground(display, gc, cases[i].old);
+        XFillRectangle(display, pixmap, gc, 0, 0, W, H);
+        XFreeGC(display, gc);
+        XftDraw *draw =
+            XftDrawCreate(display, pixmap, DefaultVisual(display, screen),
+                          DefaultColormap(display, screen));
+        XftColor color = {.pixel = cases[i].pixel,
+                          .color = {.alpha = cases[i].alpha}};
+        XRectangle clip = {0, 0, W - 16, H};
+        XftDrawSetClipRectangles(draw, 0, 0, &clip, 1);
+        XftDrawStringUtf8(draw, &color, font, -3, 18,
+                          (const FcChar8 *) "MWMWMWMWMW", 10);
+        XftDrawRect(draw, &color, W - 18, 0, 8, 2);
+        XImage *image =
+            XGetImage(display, pixmap, 0, 0, W, H, AllPlanes, ZPixmap);
+        if (!image) {
+            fprintf(stderr, "Xft pixels could not be read at depth %d\n",
+                    cases[i].depth);
+            ok = 0;
+            XftDrawDestroy(draw);
+            XFreePixmap(display, pixmap);
+            break;
+        }
+        int ink = 0;
+        for (int y = 0; ok && y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                unsigned long pixel = XGetPixel(image, x, y);
+                int inside = x < W - 16;
+                if (pixel == cases[i].ink && inside)
+                    ink++;
+                else if (pixel != cases[i].old)
+                    ok = 0;
+            }
+        }
+        ok = ok && ink > 40 && XGetPixel(image, W - 18, 0) == cases[i].ink;
+        if (!ok)
+            fprintf(stderr, "Xft drew wrong pixels at depth %d (case %d)\n",
+                    cases[i].depth, (int) i);
+        XDestroyImage(image);
+        XftDrawDestroy(draw);
+        XFreePixmap(display, pixmap);
+    }
+    XftFontClose(display, font);
+    return ok;
+}
+
+static int count_ink(Display *display, Pixmap pixmap, int width, int height)
+{
+    XImage *image =
+        XGetImage(display, pixmap, 0, 0, width, height, AllPlanes, ZPixmap);
+    if (!image)
+        return -1;
+    int ink = 0;
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+            ink += XGetPixel(image, x, y) != 0;
+    XDestroyImage(image);
+    return ink;
+}
+
+/* Rectangles beyond 16 bits must not wrap back into view, and the thin strokes
+ * of a tiny font must leave ink on a bitmap.
+ */
+static int exercise_bitmap_edges(Display *display, int screen)
+{
+    enum { W = 64, H = 24 };
+    static const struct {
+        int x;
+        unsigned int width;
+        int ink;
+    } rects[] = {
+        {40000, 60000, 0},
+        {-40000, 40010, 10 * H},
+        {-70000, 70020, 20 * H},
+        {10, 70000, (W - 10) * H},
+    };
+    XftFont *font = XftFontOpenName(display, screen, "Sans-4");
+    if (!font)
+        return 0;
+    XftColor color = {.pixel = 1, .color = {.alpha = 0xffff}};
+    XRectangle clip = {0, 0, W, H};
+    int ok = 1;
+    int count = (int) (sizeof(rects) / sizeof(rects[0]));
+    for (int i = 0; ok && i < 2 * count + 1; i++) {
+        Pixmap pixmap =
+            XCreatePixmap(display, RootWindow(display, screen), W, H, 1);
+        GC gc = XCreateGC(display, pixmap, 0, NULL);
+        XSetForeground(display, gc, 0);
+        XFillRectangle(display, pixmap, gc, 0, 0, W, H);
+        XFreeGC(display, gc);
+        XftDraw *draw = XftDrawCreateBitmap(display, pixmap);
+        if (i < 2 * count) {
+            if (i >= count)
+                XftDrawSetClipRectangles(draw, 0, 0, &clip, 1);
+            XftDrawRect(draw, &color, rects[i % count].x, 0,
+                        rects[i % count].width, H);
+            ok = count_ink(display, pixmap, W, H) == rects[i % count].ink;
+        } else {
+            XftDrawStringUtf8(draw, &color, font, 2, 18, (const FcChar8 *) "|",
+                              1);
+            ok = count_ink(display, pixmap, W, H) > 0;
+        }
+        if (!ok)
+            fprintf(stderr, "Xft drew wrong bitmap pixels (case %d)\n", i);
+        XftDrawDestroy(draw);
+        XFreePixmap(display, pixmap);
+    }
+    XftFontClose(display, font);
+    return ok;
+}
+
+/* Cover the blended and bitmap text paths and the solid fill on a drawable wide
+ * enough to place the whole translated clip past SHRT_MAX.
+ */
+static int exercise_wide_clip(Display *display, int screen)
+{
+    enum { W = 40040, H = 24, X = 40000 };
+    XftFont *font = XftFontOpenName(display, screen, "Sans-12");
+    if (!font)
+        return 0;
+    XftColor color = {.pixel = 0xffffff,
+                      .color = {0xffff, 0xffff, 0xffff, 0xffff}};
+    XRectangle clip = {0, 0, 30, H};
+    const int depths[] = {24, 1};
+    int ok = 1;
+    for (size_t i = 0; ok && i < sizeof(depths) / sizeof(depths[0]); i++) {
+        Pixmap pixmap = XCreatePixmap(display, RootWindow(display, screen), W,
+                                      H, depths[i]);
+        if (!pixmap) {
+            ok = 0;
+            break;
+        }
+        GC gc = XCreateGC(display, pixmap, 0, NULL);
+        XSetForeground(display, gc, 0);
+        XFillRectangle(display, pixmap, gc, 0, 0, W, H);
+        XFreeGC(display, gc);
+        XftDraw *draw =
+            XftDrawCreate(display, pixmap, DefaultVisual(display, screen),
+                          DefaultColormap(display, screen));
+        ok = XftDrawSetClipRectangles(draw, X, 0, &clip, 1);
+        XftDrawStringUtf8(draw, &color, font, X, 18, (const FcChar8 *) "HI", 2);
+        XftDrawRect(draw, &color, X + 28, 0, 6, 2);
+        XImage *image =
+            XGetImage(display, pixmap, X - 1, 0, 36, H, AllPlanes, ZPixmap);
+        int glyph = 0;
+        if (image) {
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < 36; x++) {
+                    int ink = XGetPixel(image, x, y) != 0;
+                    if (x == 0 || x > clip.width)
+                        ok &= !ink;
+                    else if (y < 2 && x >= 29)
+                        ok &= ink;
+                    else
+                        glyph += ink;
+                }
+            }
+            XDestroyImage(image);
+        }
+        ok &= glyph > 0;
+        XftDrawDestroy(draw);
+        XFreePixmap(display, pixmap);
+    }
+    XftFontClose(display, font);
+    if (!ok)
+        fprintf(stderr, "Xft drew wrong pixels under a wide translated clip\n");
+    return ok;
+}
+
+static int badDrawables;
+
+static int countBadDrawable(Display *display, XErrorEvent *event)
+{
+    (void) display;
+    badDrawables += event->error_code == BadDrawable;
+    return 0;
+}
+
+/* Text and rectangles on a freed drawable are an error, not a silent no-op. */
+static int exercise_stale_drawable(Display *display, int screen)
+{
+    XftFont *font = XftFontOpenName(display, screen, "Sans-12");
+    if (!font)
+        return 0;
+    XftColor color = {.pixel = 1, .color = {.alpha = 0xffff}};
+    Pixmap pixmap =
+        XCreatePixmap(display, RootWindow(display, screen), 32, 32, 24);
+    XftDraw *draw =
+        XftDrawCreate(display, pixmap, DefaultVisual(display, screen),
+                      DefaultColormap(display, screen));
+    XFreePixmap(display, pixmap);
+    XErrorHandler old = XSetErrorHandler(countBadDrawable);
+    badDrawables = 0;
+    XftDrawRect(draw, &color, 0, 0, 8, 8);
+    XSync(display, False);
+    int rect = badDrawables;
+    XftDrawStringUtf8(draw, &color, font, 0, 16, (const FcChar8 *) "x", 1);
+    XSync(display, False);
+    int text = badDrawables - rect;
+    XSetErrorHandler(old);
+    XftDrawDestroy(draw);
+    XftFontClose(display, font);
+    if (rect != 1 || text != 1) {
+        fprintf(stderr, "stale Xft drawable: %d rect and %d text errors\n",
+                rect, text);
+        return 0;
+    }
+    return 1;
+}
+
 int main(void)
 {
     Display *display = XOpenDisplay(NULL);
@@ -338,6 +571,13 @@ int main(void)
         return 1;
     }
     if (!exercise_mixed_charset(display)) {
+        XCloseDisplay(display);
+        return 1;
+    }
+    if (!exercise_low_depths(display, screen) ||
+        !exercise_bitmap_edges(display, screen) ||
+        !exercise_wide_clip(display, screen) ||
+        !exercise_stale_drawable(display, screen)) {
         XCloseDisplay(display);
         return 1;
     }

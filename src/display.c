@@ -27,6 +27,7 @@
 #include "input-method.h"
 #include "mac-live-resize.h"
 #include "util.h"
+#include "wrapper/dlwrap.h"
 
 #ifndef SDL_HINT_VIDEO_X11_XKB
 #define SDL_HINT_VIDEO_X11_XKB "SDL_VIDEO_X11_XKB"
@@ -296,6 +297,21 @@ void compatPublishHiDpiScaleProperty(Display *display)
                     PropModeReplace, (const unsigned char *) &fixed, 1);
 }
 
+Bool compatSdlAtLeast(int major, int minor, int patch)
+{
+#if defined(LIBX11_COMPAT_SDL3)
+    (void) major;
+    (void) minor;
+    (void) patch;
+    return True;
+#else
+    SDL_version linked;
+    SDL_GetVersion(&linked);
+    return SDL_VERSIONNUM(linked.major, linked.minor, linked.patch) >=
+           SDL_VERSIONNUM(major, minor, patch);
+#endif
+}
+
 Bool compatSdlHasWindowSizeInPixels(void)
 {
 #if defined(LIBX11_COMPAT_SDL3)
@@ -305,12 +321,7 @@ Bool compatSdlHasWindowSizeInPixels(void)
     const char *force = getenv("LIBX11_COMPAT_NO_SIZE_IN_PIXELS");
     if (force && force[0] == '1')
         return False;
-    SDL_version linked;
-    SDL_GetVersion(&linked);
-    return SDL_VERSIONNUM(linked.major, linked.minor, linked.patch) >=
-                   SDL_VERSIONNUM(2, 26, 0)
-               ? True
-               : False;
+    return compatSdlAtLeast(2, 26, 0);
 #else
     return False;
 #endif
@@ -592,6 +603,81 @@ void libx11CompatRunDeferredDisplayClose(void)
  */
 static COMPAT_THREAD_LOCAL Bool sdlVideoInitInProgress = False;
 
+#ifdef __linux__
+/* Whether the client or a preload replaces malloc. A deep-bound library frees
+ * with libc's free, but gets memory from the replacement through SDL and
+ * through libc's own reallocarray and strdup. A non-PIE client that takes the
+ * address of a function makes dlsym return its PLT entry, so one name that
+ * still leads to libc is enough to rule a replacement out.
+ */
+static Bool mallocIsReplaced(void)
+{
+    static const char *const names[] = {"malloc", "calloc", "realloc", "free"};
+    void *libc = dlopen("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
+    if (!libc)
+        return True;
+    Bool replaced = True;
+    for (size_t i = 0; replaced && i < ARRAY_LENGTH(names); i++)
+        replaced = dlsym(RTLD_DEFAULT, names[i]) != dlsym(libc, names[i]);
+    dlclose(libc);
+    return replaced;
+}
+
+static Bool driverListOmitsX11(const char *list)
+{
+    return list && list[0] && !strcasestr(list, "x11");
+}
+
+static Bool videoDriverRulesOutX11(void)
+{
+#ifdef LIBX11_COMPAT_SDL3
+    return driverListOmitsX11(SDL_GetHint(SDL_HINT_VIDEO_DRIVER));
+#else
+    /* Older SDL2 releases read the environment directly. sdl2-compat can also
+     * refresh SDL3's environment during initialization.
+     */
+    const char *driver = SDL_GetHint("SDL_VIDEO_DRIVER");
+    const char *env = getenv("SDL_VIDEO_DRIVER");
+    return driverListOmitsX11(SDL_GetHint("SDL_VIDEODRIVER")) &&
+           driverListOmitsX11(getenv("SDL_VIDEODRIVER")) &&
+           (!driver || driverListOmitsX11(driver)) &&
+           (!env || driverListOmitsX11(env));
+#endif
+}
+#endif
+
+/* SDL3's x11 driver opens the host X libraries, and they look their symbols up
+ * in the executable's scope first, which holds this library: libXi would ask
+ * our XQueryExtension about the host's Display. Load them first, each bound to
+ * its own dependencies; SDL then gets these copies. They are never closed,
+ * since a reload by SDL would bind to us again. This cannot help a library that
+ * is already loaded, by the client or by an SDL3 linked to it directly, and it
+ * is not done for a client that replaces malloc.
+ *
+ * An SDL2 build needs it too, as its SDL2 may be sdl2-compat over SDL3. libGL
+ * is left out: it loads its vendor library itself, without deep binding, and
+ * that one would then pass the host's Display to us.
+ */
+static void bindHostXLibraries(void)
+{
+#ifdef __linux__
+    static const char *const libraries[] = {
+        "libX11.so.6",    "libXext.so.6",   "libXcursor.so.1", "libXi.so.6",
+        "libXfixes.so.3", "libXrandr.so.2", "libXss.so.1",
+    };
+    if (videoDriverRulesOutX11())
+        return;
+    Bool hasX11 = False;
+    for (int i = 0; !hasX11 && i < SDL_GetNumVideoDrivers(); i++)
+        hasX11 = strcmp(SDL_GetVideoDriver(i), "x11") == 0;
+    int deepBind = dlwrapDeepBind();
+    if (!hasX11 || !deepBind || mallocIsReplaced())
+        return;
+    for (size_t i = 0; i < ARRAY_LENGTH(libraries); i++)
+        (void) dlopen(libraries[i], RTLD_NOW | RTLD_LOCAL | deepBind);
+#endif
+}
+
 Display *XOpenDisplay(_Xconst char *display_name)
 {
     /* Refuse the re-entrant open from SDL's x11 driver so SDL reports x11
@@ -657,6 +743,7 @@ Display *XOpenDisplay(_Xconst char *display_name)
          * event subsystem; ThreadSanitizer flags that overlap as a race.
          */
         cancelPresentWakeTimer();
+        bindHostXLibraries();
         sdlVideoInitInProgress = True;
 
         /* Init the timer subsystem alongside video so this display owns its

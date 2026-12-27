@@ -106,6 +106,7 @@ static SDL_Texture *ensurePutImageStagingTexture(SDL_Renderer *renderer,
                               SDL_TEXTUREACCESS_STREAMING, width, height);
         if (!putImageScratch.texture)
             return NULL;
+        SDL_SetTextureBlendMode(putImageScratch.texture, SDL_BLENDMODE_NONE);
         putImageScratch.textureRenderer = renderer;
         putImageScratch.textureWidth = width;
         putImageScratch.textureHeight = height;
@@ -141,18 +142,11 @@ static int renderRgba8888Locked(Drawable drawable,
     };
     ShapeGuard sg;
     shapeGuardBegin(&sg, drawable, renderer, &dst);
-    int clipCount = getGcClipIterationCount(gc, drawable);
-    for (int clip = 0; clip < clipCount; clip++) {
-        if (!setGcClipForIteration(renderer, gc, clip, drawable))
-            continue;
-        if (SDL_RenderCopy(renderer, texture, NULL, &dst) < 0) {
-            clearRendererClip(renderer);
-            shapeGuardEnd(&sg);
-            LOG("SDL_RenderCopy failed: %s\n", SDL_GetError());
-            return -1;
-        }
+    SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
+    if (!copyTextureClipped(renderer, gc, drawable, texture, 0, 0, &dst)) {
+        shapeGuardEnd(&sg);
+        return -1;
     }
-    clearRendererClip(renderer);
     Bool shapeOk = shapeGuardEnd(&sg);
     if (shapeOk)
         presentDrawableRectIfVisible(drawable, &dst);
@@ -192,42 +186,14 @@ void freeImageStorage(void)
     unlockPutImageScratch(lock);
 }
 
-/* Pack an X11 pixel into SDL2's RGBA8888 layout, which matches every drawable
- * render target in this layer so SDL_RenderCopy of the staging texture stays a
- * straight per-row copy instead of a converting blit. Promotes a zero (core-X11
- * opaque) alpha byte to 0xFF branch-free so core-X11 pixels render opaque
- * instead of vanishing into SDL2's alpha-aware blend, and does the whole
- * swizzle in Uint32 so the 32-bit XPutImage loops vectorize with narrow lanes
- * (NEON on arm64, SSE on x86) once this TU is built optimized.
+/* Pack an X pixel into the RGBA8888 layout every drawable's render target uses,
+ * so SDL_RenderCopy of the staging texture stays a per-row copy. planes and
+ * opaque describe the destination's storage (see drawablePixel). Kept
+ * branch-free so the 32-bit XPutImage loop vectorizes.
  */
-static inline Uint32 xColorToRgba8888(unsigned long color)
+static inline Uint32 pixelToRgba8888(Uint32 pixel, Uint32 planes, Uint32 opaque)
 {
-    Uint32 c = (Uint32) color;
-    Uint32 alpha = (Uint32) 0xFF << ALPHA_SHIFT;
-    c |= alpha & -(Uint32) ((c & alpha) == 0);
-    return ((c >> RED_SHIFT & 0xFF) << 24) | ((c >> GREEN_SHIFT & 0xFF) << 16) |
-           ((c >> BLUE_SHIFT & 0xFF) << 8) | (c >> ALPHA_SHIFT & 0xFF);
-}
-
-static unsigned long oneBitPixelFromRgba(Uint32 pixel)
-{
-    return (pixel & 0xFFFFFF00u) != 0 ? 1 : 0;
-}
-
-/* Inverse of xColorToRgba8888: the readback surfaces this file consumes are
- * RGBA8888 (0xRRGGBBAA), but a 32-bit ZPixmap's words are the compat's
- * canonical XColor (0xAARRGGBB via RED_SHIFT/etc), the same form XPutImage and
- * the Xft glyph blend expect. Convert on the way out of XGetImage so a client
- * that reads a colour back and either inspects it with GET_*_FROM_COLOR or
- * hands it straight back to XPutImage round-trips the pixel unchanged instead
- * of shifting every channel by a byte.
- */
-static inline unsigned long rgba8888ToXColor(Uint32 rgba)
-{
-    return ((unsigned long) ((rgba >> 24) & 0xFF) << RED_SHIFT) |
-           ((unsigned long) ((rgba >> 16) & 0xFF) << GREEN_SHIFT) |
-           ((unsigned long) ((rgba >> 8) & 0xFF) << BLUE_SHIFT) |
-           ((unsigned long) (rgba & 0xFF) << ALPHA_SHIFT);
+    return argbToRgba((pixel & planes) | opaque);
 }
 
 void invalidatePutImageStagingTexture(SDL_Renderer *renderer)
@@ -712,6 +678,10 @@ int XPutImage(Display *display,
     // https://tronche.com/gui/x/xlib/graphics/XPutImage.html
     SET_X_SERVER_REQUEST(display, X_PutImage);
     TYPE_CHECK(drawable, DRAWABLE, display, 0);
+    if (!gc) {
+        handleError(0, display, None, 0, BadGC, 0);
+        return -1;
+    }
     if (IS_TYPE(drawable, WINDOW) && IS_INPUT_ONLY(drawable)) {
         handleError(0, display, drawable, 0, BadMatch, 0);
         return -1;
@@ -789,10 +759,23 @@ int XPutImage(Display *display,
         }
     }
 
-    GraphicContext *graphicContext =
-        image->format == XYBitmap ? GET_GC(gc) : NULL;
+    if (width == 0 || height == 0)
+        return 1;
+
+    GraphicContext *graphicContext = GET_GC(gc);
+    Bool plainCopy = gcIsPlainCopy(graphicContext, drawable);
+    Uint32 planes = depthPlanes(drawableDepth(drawable));
+    /* Only a depth-32 image carries alpha planes to store. */
+    Uint32 opaque = drawablePixel(drawable, 0);
+    if (image->depth < 32)
+        opaque |= 0xff000000u;
+    Uint32 foreground =
+        argbToRgba(drawablePixel(drawable, graphicContext->foreground));
+    Uint32 background =
+        argbToRgba(drawablePixel(drawable, graphicContext->background));
     SDL_mutex *scratchLock = lockPutImageScratch();
-    if (imageRowsAreRgba8888(display, image)) {
+    Bool rgbaRows = imageRowsAreRgba8888(display, image);
+    if (plainCopy && rgbaRows) {
         if (image->depth == 32) {
             /* The low byte is a real alpha channel, so the caller rows are
              * already in the staging texture's layout: upload them straight
@@ -810,7 +793,7 @@ int XPutImage(Display *display,
         /* Depth below 32 leaves the low byte as padding, not alpha. Copying the
          * rows raw would upload a zero alpha and the image would vanish into
          * SDL's alpha-aware blend, so force each pixel opaque through the
-         * scratch buffer, matching the alpha promotion xColorToRgba8888 applies
+         * scratch buffer, matching the opaque storage pixelToRgba8888 applies
          * on the general path. The byte-order match in the predicate means the
          * memcpy word already carries the pixel in RGBA8888 order.
          */
@@ -849,18 +832,7 @@ int XPutImage(Display *display,
         return -1;
     }
 
-    if (!image->data) {
-        if (image->format == XYBitmap && graphicContext) {
-            Uint32 background = xColorToRgba8888(graphicContext->background);
-            for (unsigned int y = 0; y < height; y++) {
-                Uint32 *dst = data + y * width;
-                for (unsigned int x = 0; x < width; x++)
-                    dst[x] = background;
-            }
-        } else {
-            memset(data, 0, sizeof(Uint32) * width * height);
-        }
-    } else if (image->format == ZPixmap && image->bits_per_pixel == 32) {
+    if (image->format == ZPixmap && image->bits_per_pixel == 32) {
         /* Caller-supplied image->data carries no guaranteed type or alignment,
          * so read each 32-bit pixel through memcpy. A direct (Uint32 *) cast of
          * the char buffer is undefined under strict aliasing and would bite
@@ -874,12 +846,11 @@ int XPutImage(Display *display,
             for (unsigned int x = 0; x < width; x++) {
                 Uint32 color;
                 memcpy(&color, srcRow + x * sizeof(Uint32), sizeof(Uint32));
-                dst[x] = xColorToRgba8888(color);
+                dst[x] = rgbaRows ? color | (opaque >> 24)
+                                  : pixelToRgba8888(color, planes, opaque);
             }
         }
     } else if (image->format == XYBitmap) {
-        Uint32 foreground = xColorToRgba8888(graphicContext->foreground);
-        Uint32 background = xColorToRgba8888(graphicContext->background);
         Bool msbFirst = image->bitmap_bit_order == MSBFirst;
 
         /* The 256-entry LUT below costs ~2us to build, only worth it when the
@@ -940,32 +911,39 @@ int XPutImage(Display *display,
                 }
             }
         }
-    } else if (image->format == XYPixmap) {
+    } else {
         for (unsigned int y = 0; y < height; y++) {
             for (unsigned int x = 0; x < width; x++) {
                 unsigned long color =
                     XGetPixel(image, src_x + (int) x, src_y + (int) y);
-                data[y * width + x] = xColorToRgba8888(color);
-            }
-        }
-    } else {
-        for (unsigned int y = 0; y < height; y++) {
-            for (unsigned int x = 0; x < width; x++) {
-                unsigned long color = XGetPixel(image, src_x + x, src_y + y);
-                if (graphicContext) {
-                    color = color ? graphicContext->foreground
-                                  : graphicContext->background;
-                }
-                data[y * width + x] = xColorToRgba8888(color);
+                data[y * width + x] =
+                    pixelToRgba8888((Uint32) color, planes, opaque);
             }
         }
     }
 
-    int result = renderRgba8888Locked(drawable, gc, renderer, data,
+    int result;
+    if (plainCopy) {
+        result = renderRgba8888Locked(drawable, gc, renderer, data,
                                       (int) (width * sizeof(Uint32)), dest_x,
                                       dest_y, width, height);
+    } else {
+        for (size_t i = 0; i < (size_t) width * height; i++)
+            data[i] = rgbaToArgb(data[i]);
+        SDL_Rect dst = {dest_x, dest_y, (int) width, (int) height};
+        result = drawPixels(renderer, gc, drawable, data, &dst) ? 1 : -1;
+    }
     unlockPutImageScratch(scratchLock);
     return result;
+}
+
+static unsigned long packPlanes(unsigned long pixel, unsigned long planes)
+{
+    unsigned long packed = 0;
+    int out = 0;
+    for (; planes; planes &= planes - 1)
+        packed |= (unsigned long) ((pixel & planes & -planes) != 0) << out++;
+    return packed;
 }
 
 XImage *XGetImage(Display *display,
@@ -980,6 +958,7 @@ XImage *XGetImage(Display *display,
     // https://tronche.com/gui/x/xlib/graphics/XGetImage.html
     SET_X_SERVER_REQUEST(display, X_GetImage);
     LOG("%s: From %lu\n", __func__, drawable);
+    TYPE_CHECK(drawable, DRAWABLE, display, NULL);
     if (IS_TYPE(drawable, WINDOW) && drawable == SCREEN_WINDOW) {
         /* Root-window readback would need a compositing pass: top-level
          * SDL_Windows present independently, the SCREEN renderer's backing
@@ -1004,14 +983,17 @@ XImage *XGetImage(Display *display,
         handleError(0, display, drawable, 0, BadValue, 0);
         return NULL;
     }
-    int depth = DefaultDepth(display, DefaultScreen(display));
-    if (IS_TYPE(drawable, WINDOW)) {
-        WindowStruct *windowStruct = GET_WINDOW_STRUCT(drawable);
-        depth = windowStruct->depth == CopyFromParent
-                    ? DefaultDepth(display, DefaultScreen(display))
-                    : windowStruct->depth;
-    } else if (IS_TYPE(drawable, PIXMAP)) {
-        depth = (int) GET_PIXMAP_STRUCT(drawable)->depth;
+    const int drawableBits = drawableDepth(drawable);
+    int depth = drawableBits;
+    plane_mask &= depthPlanes(depth);
+
+    /* An XYPixmap reply holds only the requested planes, packed together. */
+    if (format == XYPixmap) {
+        if (!plane_mask)
+            return NULL;
+        depth = 0;
+        for (unsigned long rest = plane_mask; rest; rest &= rest - 1)
+            depth++;
     }
 
     int bitsPerPixel = bitsPerPixelForDepth((unsigned int) depth, format);
@@ -1082,32 +1064,22 @@ XImage *XGetImage(Display *display,
                                  currY * drawableSurface->pitch;
             Uint32 *dst =
                 (Uint32 *) (image->data + currY * image->bytes_per_line);
-            if (plane_mask == (unsigned long) ~0) {
-                for (unsigned int currX = 0; currX < width; currX++) {
-                    Uint32 rgba;
-                    memcpy(&rgba, srcRow + currX * sizeof(Uint32),
-                           sizeof(Uint32));
-                    dst[currX] = (Uint32) rgba8888ToXColor(rgba);
-                }
-            } else {
-                for (unsigned int currX = 0; currX < width; currX++) {
-                    Uint32 rgba;
-                    memcpy(&rgba, srcRow + currX * sizeof(Uint32),
-                           sizeof(Uint32));
-                    dst[currX] = (Uint32) (plane_mask & rgba8888ToXColor(rgba));
-                }
+            for (unsigned int currX = 0; currX < width; currX++) {
+                Uint32 rgba;
+                memcpy(&rgba, srcRow + currX * sizeof(Uint32), sizeof(Uint32));
+                dst[currX] = (Uint32) plane_mask & rgbaToArgb(rgba);
             }
         }
     } else {
-        for (unsigned int currX = 0; currX < width; currX++) {
-            for (unsigned int currY = 0; currY < height; currY++) {
-                Uint32 sourcePixel = getPixel(drawableSurface, currX, currY);
-                unsigned long imagePixel =
-                    image->bits_per_pixel == 1
-                        ? oneBitPixelFromRgba(sourcePixel)
-                        : sourcePixel;
-                XPutPixel(image, (int) currX, (int) currY,
-                          plane_mask & imagePixel);
+        for (unsigned int currY = 0; currY < height; currY++) {
+            for (unsigned int currX = 0; currX < width; currX++) {
+                Uint32 stored = getPixel(drawableSurface, currX, currY);
+                unsigned long pixel =
+                    pixelFromStorage(drawableBits, rgbaToArgb(stored));
+                pixel &= plane_mask;
+                if (format == XYPixmap)
+                    pixel = packPlanes(pixel, plane_mask);
+                XPutPixel(image, (int) currX, (int) currY, pixel);
             }
         }
     }
