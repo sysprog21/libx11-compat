@@ -3563,8 +3563,9 @@ static SDL_Surface *scaleGlyphs(SDL_Surface *glyphs,
             glyphs, NULL, scaled, NULL,
             nearest ? XC_SCALEMODE_NEAREST : XC_SCALEMODE_LINEAR);
 #elif SDL_VERSION_ATLEAST(2, 0, 16)
-        failed = nearest ? SDL_BlitScaled(glyphs, NULL, scaled, NULL)
-                         : SDL_SoftStretchLinear(glyphs, NULL, scaled, NULL);
+        failed = !nearest && compatSdlAtLeast(2, 0, 16)
+                     ? SDL_SoftStretchLinear(glyphs, NULL, scaled, NULL)
+                     : SDL_BlitScaled(glyphs, NULL, scaled, NULL);
 #else
         (void) nearest;
         failed = SDL_BlitScaled(glyphs, NULL, scaled, NULL);

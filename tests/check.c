@@ -9221,13 +9221,6 @@ static int test_ewmh_root_supported(Display *display)
         _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_STATE_MAXIMIZED_VERT,
         _NET_WM_STATE_HIDDEN,
-#if SDL_VERSION_ATLEAST(2, 0, 16)
-        /* Matches the same gate on netWmStateHonored: below 2.0.16 the
-         * always-on-top apply is compiled out, so the atom must not be
-         * advertised either.
-         */
-        _NET_WM_STATE_ABOVE,
-#endif
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_MENU,
         _NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
@@ -9240,8 +9233,18 @@ static int test_ewmh_root_supported(Display *display)
         closeWindow,
         _NET_WM_NAME,
         _NET_WM_ICON,
+#if SDL_VERSION_ATLEAST(2, 0, 16)
+        /* Last, to drop it below: always-on-top needs 2.0.16 both to compile
+         * and to run, and the atom must not be advertised without it.
+         */
+        _NET_WM_STATE_ABOVE,
+#endif
     };
-    const size_t expectedCount = sizeof(expected) / sizeof(expected[0]);
+    size_t expectedCount = sizeof(expected) / sizeof(expected[0]);
+#if SDL_VERSION_ATLEAST(2, 0, 16)
+    if (!compatSdlAtLeast(2, 0, 16))
+        expectedCount--;
+#endif
 
     data = NULL;
     CHECK(XGetWindowProperty(display, root, supported, 0, 128, False, XA_ATOM,

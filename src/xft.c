@@ -11,6 +11,7 @@
 #include <strings.h>
 
 #include "colors.h"
+#include "display.h"
 #include "drawing.h"
 #include "font.h"
 #include "gc.h"
@@ -2741,7 +2742,8 @@ static void drawUtf8String(XftDraw *draw,
      * (font.c) copies the blended texture the same way without an alpha mod.
      */
 #if defined(LIBX11_COMPAT_SDL3) || SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(texture, XC_SCALEMODE_LINEAR);
+    if (compatSdlAtLeast(2, 0, 12))
+        SDL_SetTextureScaleMode(texture, XC_SCALEMODE_LINEAR);
 #endif
     ShapeGuard sg;
     shapeGuardBegin(&sg, draw->drawable, renderer, &destRect);

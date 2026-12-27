@@ -46,3 +46,4 @@ resourceTypeToErrorCode
 setRendererDrawableClip
 compatFontRecallProbe
 compatFontRememberProbe
+compatSdlAtLeast

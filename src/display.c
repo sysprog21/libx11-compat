@@ -297,6 +297,21 @@ void compatPublishHiDpiScaleProperty(Display *display)
                     PropModeReplace, (const unsigned char *) &fixed, 1);
 }
 
+Bool compatSdlAtLeast(int major, int minor, int patch)
+{
+#if defined(LIBX11_COMPAT_SDL3)
+    (void) major;
+    (void) minor;
+    (void) patch;
+    return True;
+#else
+    SDL_version linked;
+    SDL_GetVersion(&linked);
+    return SDL_VERSIONNUM(linked.major, linked.minor, linked.patch) >=
+           SDL_VERSIONNUM(major, minor, patch);
+#endif
+}
+
 Bool compatSdlHasWindowSizeInPixels(void)
 {
 #if defined(LIBX11_COMPAT_SDL3)
@@ -306,12 +321,7 @@ Bool compatSdlHasWindowSizeInPixels(void)
     const char *force = getenv("LIBX11_COMPAT_NO_SIZE_IN_PIXELS");
     if (force && force[0] == '1')
         return False;
-    SDL_version linked;
-    SDL_GetVersion(&linked);
-    return SDL_VERSIONNUM(linked.major, linked.minor, linked.patch) >=
-                   SDL_VERSIONNUM(2, 26, 0)
-               ? True
-               : False;
+    return compatSdlAtLeast(2, 26, 0);
 #else
     return False;
 #endif

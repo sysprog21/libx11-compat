@@ -536,7 +536,8 @@ static Bool realizeTopLevelWindow(Display *display, Window window)
      */
     if (windowStruct->overrideRedirect && windowStruct->popupParent == None) {
 #if SDL_VERSION_ATLEAST(2, 0, 16)
-        SDL_SetWindowAlwaysOnTop(sdlWindow, SDL_TRUE);
+        if (compatSdlAtLeast(2, 0, 16))
+            SDL_SetWindowAlwaysOnTop(sdlWindow, SDL_TRUE);
 #endif
     }
     windowStruct->needsPresent = True;

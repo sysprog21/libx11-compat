@@ -1168,9 +1168,10 @@ static Bool presentWindowAccelerated(Window win,
      * rewritten on monitor moves, so a creation-time mode would go stale.
      */
 #if defined(LIBX11_COMPAT_SDL3) || SDL_VERSION_ATLEAST(2, 0, 12)
-    SDL_SetTextureScaleMode(child->presentTexture, integerScalePresent
-                                                       ? XC_SCALEMODE_NEAREST
-                                                       : XC_SCALEMODE_LINEAR);
+    if (compatSdlAtLeast(2, 0, 12))
+        SDL_SetTextureScaleMode(
+            child->presentTexture,
+            integerScalePresent ? XC_SCALEMODE_NEAREST : XC_SCALEMODE_LINEAR);
 #endif
     if (SDL_RenderCopy(child->presentRenderer, child->presentTexture, NULL,
                        &dstCopy) != 0) {
