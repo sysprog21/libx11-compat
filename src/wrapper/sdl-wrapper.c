@@ -361,12 +361,12 @@ static int invokeRealEventFilter(SDL_Event *event,
 
 static void undoSideQueueAccounting(SDL_EventFilter filter, void *userdata)
 {
-    typedef void (*HookFunc)(SDL_EventFilter, void *);
+    typedef void (*HookFunc)(SDL_EventFilter, void *, int);
     static HookFunc hook;
     CACHED_SYMBOL(HookFunc, hook,
                   dlsym(RTLD_DEFAULT, "libx11CompatSideQueueEventRemoved"));
     if (cached)
-        cached(filter, userdata);
+        cached(filter, userdata, 1);
 }
 
 static bool sideQueueDrainShouldReclaim(void)
@@ -422,9 +422,10 @@ static int sideQueueTextPush(SDL_Event *event)
         return 0;
     int enqueued =
         sideQueueRawEnqueue(event, filter != NULL, filter, filterUserdata);
-    /* The filter (onSdlEvent) already bumped the wake-pipe and qlen accounting;
-     * if a concurrent push filled the ring in the gap and we drop the event,
-     * undo that accounting so XEventsQueued does not report a phantom event.
+
+    /* The filter (onSdlEvent) already counted the event; if a concurrent push
+     * filled the ring in the gap and we drop the event, undo that so the
+     * display does not wait on a phantom event.
      */
     if (enqueued < 0 && filter != NULL)
         undoSideQueueAccounting(filter, filterUserdata);
@@ -436,11 +437,10 @@ static int sideQueueTextPush(SDL_Event *event)
  * non-removing PEEK is forced when events is NULL (the SDL count form).
  * Returns how many were placed (or would be placed, for the count form). When
  * reclaim is true the caller consumes the drained events itself and libX11's
- * Xlib drain will NOT read their wake-pipe bytes, so we reclaim the push-time
+ * Xlib drain will NOT take them off its count, so we reclaim the push-time
  * accounting here. When reclaim is false the events are handed back to libX11's
- * SDL_PeepEvents drain, which reads one pipe byte per returned event (its qlen
- * count includes ours), so reclaiming here too would double-decrement and steal
- * another event's wake byte.
+ * SDL_PeepEvents drain, which takes every returned event off its count, ours
+ * included, so reclaiming here too would subtract them twice.
  */
 static int sideQueueDrain(SDL_Event *events,
                           int numevents,
@@ -545,7 +545,7 @@ static NativePeepFunc nativePeepEvents(void)
 
 /* During an SDL2 text-input restart, save the whole native prefix so text
  * commits retain their position relative to key and other queued events. These
- * events have already passed SDL's filter and keep their wake bytes.
+ * events have already passed SDL's filter and stay counted.
  */
 static pthread_mutex_t nativeQueueMutex = PTHREAD_MUTEX_INITIALIZER;
 static SDL_Event *savedNativeEvents;
@@ -1060,7 +1060,7 @@ int SDLCALL SDL_WaitEvent(SDL_Event *event)
         /* Return an already-queued side event before pumping, so unrelated host
          * events are not admitted ahead of it. reclaim = true: libX11's Xlib
          * drain does not run for a direct SDL_WaitEvent consumer, so the
-         * push-time wake byte is reclaimed here. Real events come from
+         * push-time count is reclaimed here. Real events come from
          * sdl2-compat's own queue, which never holds our side-queued text.
          */
         if (sideQueueDrain(dst, 1, SDL_GETEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT,

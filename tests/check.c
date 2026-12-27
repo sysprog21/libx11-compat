@@ -206,6 +206,7 @@ static void test_focus_switch_done_callback(XIM im,
 }
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <locale.h>
 #include <math.h>
 #include <stdint.h>
@@ -13368,6 +13369,174 @@ static int connection_readable(Display *display)
     return poll(&wake, 1, 0);
 }
 
+/* Whether an empty queue's connection goes quiet. The pump-wake timer of a real
+ * video driver may make it readable now and then.
+ */
+static Bool connection_goes_quiet(Display *display)
+{
+    for (int i = 0; i < 2000; i++) {
+        if (connection_readable(display) == 0)
+            return True;
+        if (XPending(display) != 0)
+            return False;
+        SDL_Delay(1);
+    }
+    return False;
+}
+
+typedef struct {
+    SDL_atomic_t requested, pushed, failed, stop;
+    Uint32 type;
+} WakePusher;
+
+static XC_EVENTFILTER_RET wake_accept_filter(void *userdata, SDL_Event *event)
+{
+    (void) userdata;
+    (void) event;
+    return 1;
+}
+
+static void *wake_pusher(void *data)
+{
+    WakePusher *pusher = data;
+    int round = 0;
+    while (!SDL_AtomicGet(&pusher->stop)) {
+        if (SDL_AtomicGet(&pusher->requested) == round)
+            continue;
+        round++;
+        SDL_Event event;
+        SDL_zero(event);
+        event.type = pusher->type;
+        if (SDL_PushEvent(&event) != 1)
+            SDL_AtomicSet(&pusher->failed, 1);
+        SDL_AtomicSet(&pusher->pushed, round);
+    }
+    return NULL;
+}
+
+typedef struct {
+    SDL_EventFilter callback;
+    void *userdata;
+    Uint32 type;
+    SDL_atomic_t done;
+} WakeFilter;
+
+static void *wake_filter_reinstaller(void *data)
+{
+    WakeFilter *filter = data;
+    for (int i = 0; i < 5000; i++) {
+        SDL_Event event;
+        SDL_zero(event);
+        event.type = filter->type;
+        SDL_PushEvent(&event);
+        SDL_SetEventFilter(filter->callback, filter->userdata);
+    }
+    SDL_AtomicSet(&filter->done, 1);
+    return NULL;
+}
+
+/* SDL3 runs a filter being installed over its queue with the queue locked, so
+ * the library must not reach for that lock while holding its own. A failure
+ * hangs.
+ */
+static int test_wake_filter_reinstall(Display *display)
+{
+    WakeFilter filter = {.type = SDL_RegisterEvents(1)};
+    CHECK(filter.type != (Uint32) -1, "wake: no event type left");
+    SDL_GetEventFilter(&filter.callback, &filter.userdata);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, wake_filter_reinstaller, &filter) == 0,
+          "wake: could not start a thread");
+    while (!SDL_AtomicGet(&filter.done))
+        XPending(display);
+    pthread_join(thread, NULL);
+    XSync(display, True);
+    CHECK(connection_goes_quiet(display),
+          "wake: reinstalling the filter left the connection readable");
+    return 1;
+}
+
+/* A queued event keeps the connection readable even when another thread pushes
+ * it while this one rewrites the wake pipes, and nothing stays readable once
+ * the queue is empty.
+ */
+static int test_wake_pipe(Display *display)
+{
+    enum { ROUNDS = 20000, MANY = 6000 };
+    XSync(display, True);
+    WakePusher pusher = {.type = SDL_RegisterEvents(1)};
+    CHECK(pusher.type != (Uint32) -1, "wake: no event type left");
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, wake_pusher, &pusher) == 0,
+          "wake: could not start a thread");
+    int lost = 0;
+    for (int round = 1; round <= ROUNDS; round++) {
+        SDL_AtomicSet(&pusher.requested, round);
+        while (SDL_AtomicGet(&pusher.pushed) != round)
+            wakeEventPipeForExternalEvent(display);
+        lost += connection_readable(display) != 1;
+        SDL_FlushEvent(pusher.type);
+    }
+    SDL_AtomicSet(&pusher.stop, 1);
+    pthread_join(thread, NULL);
+    CHECK(!SDL_AtomicGet(&pusher.failed), "wake: a push failed");
+    CHECK(lost == 0, "wake: a queued event left the connection quiet");
+
+    CHECK(connection_goes_quiet(display),
+          "wake: an empty queue left the connection readable");
+
+    /* More events than a pipe holds bytes, put back and then in SDL's queue. */
+#ifdef F_SETPIPE_SZ
+    fcntl(ConnectionNumber(display), F_SETPIPE_SZ, 4096);
+#endif
+    XEvent message = make_event(ClientMessage, DefaultRootWindow(display));
+    message.xclient.display = display;
+    XEvent event = message;
+    for (int i = 0; i < MANY; i++)
+        XPutBackEvent(display, &event);
+    int quiet = 0;
+    for (int i = 0; i < MANY; i++) {
+        quiet += connection_readable(display) != 1;
+        XNextEvent(display, &event);
+    }
+    CHECK(quiet == 0, "wake: many events lost wakeups");
+    CHECK(connection_goes_quiet(display),
+          "wake: a drained connection stayed readable");
+    SDL_Event unconverted;
+    SDL_zero(unconverted);
+    unconverted.type = pusher.type;
+    for (int i = 0; i < MANY; i++)
+        CHECK(SDL_PushEvent(&unconverted) == 1, "wake: a push failed");
+    CHECK(connection_readable(display) == 1, "wake: pushes were not signaled");
+    CHECK(XPending(display) == 0, "wake: an SDL event became an X event");
+    CHECK(connection_goes_quiet(display),
+          "wake: discarded events left the connection readable");
+
+    /* An event posted past a client's filter still counts once the put-back
+     * event ahead of it is gone.
+     */
+    SDL_EventFilter filter = NULL;
+    void *userdata = NULL;
+    SDL_GetEventFilter(&filter, &userdata);
+    XEvent *posted = malloc(sizeof(*posted));
+    CHECK(posted != NULL, "wake: out of memory");
+    *posted = message;
+    SDL_SetEventFilter(wake_accept_filter, NULL);
+    XPutBackEvent(display, &event);
+    Bool enqueued = enqueueEvent(display, DefaultRootWindow(display), posted);
+    XNextEvent(display, &event);
+    int readable = connection_readable(display);
+    int pending = XPending(display);
+    XSync(display, True);
+    SDL_SetEventFilter(filter, userdata);
+    if (!enqueued)
+        free(posted);
+    CHECK(enqueued, "wake: could not post an event");
+    CHECK(pending == 1, "wake: the posted event was lost");
+    CHECK(readable == 1, "wake: an uncounted post left the connection quiet");
+    return 1;
+}
+
 static int test_sync_discard(Display *display)
 {
     Window root = RootWindow(display, DefaultScreen(display));
@@ -18539,6 +18708,8 @@ int main(void)
     run_test("preedit_preserves_client_content",
              test_preedit_preserves_client_content);
     run_test("event_serials_advance", test_event_serials_advance);
+    run_test("wake_pipe", test_wake_pipe);
+    run_test("wake_filter_reinstall", test_wake_filter_reinstall);
     run_test("sync_discard", test_sync_discard);
     run_test("event_ownership", test_event_ownership);
     run_test("input_methods", test_input_methods);
