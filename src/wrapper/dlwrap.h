@@ -46,7 +46,15 @@
 #define RTLD_DEEPBIND 0
 #endif
 
-#define DLWRAP_FLAGS (RTLD_LAZY | RTLD_LOCAL | RTLD_DEEPBIND)
+/* RTLD_DEEPBIND, or 0 where a load with it would fail: the client can have a
+ * dlopen-intercepting sanitizer even if this library was built without one.
+ */
+static inline int dlwrapDeepBind(void)
+{
+    if (!RTLD_DEEPBIND || dlsym(RTLD_DEFAULT, "__interceptor_dlopen"))
+        return 0;
+    return RTLD_DEEPBIND;
+}
 
 /* Resolve and cache the real library handle into the caller-owned slot. The
  * slot is accessed with atomic ACQUIRE/RELEASE so concurrent first callers have
@@ -65,11 +73,12 @@ static inline void *dlwrapOpen(void **handleSlot,
         return cached;
 
     const char *override = getenv(overrideEnv);
+    int flags = RTLD_LAZY | RTLD_LOCAL | dlwrapDeepBind();
     void *opened = NULL;
     if (override && override[0])
-        opened = dlopen(override, DLWRAP_FLAGS);
+        opened = dlopen(override, flags);
     for (size_t i = 0; !opened && candidates[i]; i++)
-        opened = dlopen(candidates[i], DLWRAP_FLAGS);
+        opened = dlopen(candidates[i], flags);
     if (!opened) {
         fprintf(stderr, "libX11-compat: failed to load %s: %s\n", libDesc,
                 dlerror());

@@ -175,10 +175,12 @@ SDL_WRAP(SDL_bool,
          (SDL_EventFilter * filter, void **userdata),
          (filter, userdata))
 SDL_WRAP(Uint32, SDL_GetGlobalMouseState, (int *x, int *y), (x, y))
+SDL_WRAP(const char *, SDL_GetHint, (const char *name), (name))
 SDL_WRAP(SDL_Keycode, SDL_GetKeyFromScancode, (SDL_Scancode s), (s))
 SDL_WRAP(SDL_Scancode, SDL_GetScancodeFromKey, (SDL_Keycode k), (k))
 SDL_WRAP(SDL_Keymod, SDL_GetModState, (void), ())
 SDL_WRAP(SDL_Window *, SDL_GetMouseFocus, (void), ())
+SDL_WRAP(int, SDL_GetNumVideoDrivers, (void), ())
 SDL_WRAP(SDL_Window *, SDL_GetKeyboardFocus, (void), ())
 SDL_WRAP(Uint32, SDL_GetMouseState, (int *x, int *y), (x, y))
 SDL_WRAP(int, SDL_GetNumVideoDisplays, (void), ())
@@ -204,6 +206,7 @@ SDL_WRAP(SDL_Texture *,
          (SDL_Renderer * renderer),
          (renderer))
 SDL_WRAP(SDL_bool, SDL_GetRelativeMouseMode, (void), ())
+SDL_WRAP(const char *, SDL_GetVideoDriver, (int index), (index))
 SDL_WRAP(Uint32, SDL_GetWindowFlags, (SDL_Window * window), (window))
 SDL_WRAP(SDL_Window *, SDL_GetWindowFromID, (Uint32 id), (id))
 /* Metal view/layer, used by the GLX layer to give ANGLE a CAMetalLayer window

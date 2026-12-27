@@ -6,6 +6,10 @@
 # result is self-contained under $PREFIX and cache-friendly: point
 # PKG_CONFIG_PATH and LD_LIBRARY_PATH at it to build and run SDL_BACKEND=sdl3.
 #
+# SDL3_X11=ON adds SDL's own X11 driver, which check-sdl3-x11-isolation needs.
+# It takes the development packages of libX11, libXext, libXcursor, libXi,
+# libXfixes, libXrandr and libXss.
+#
 # Pinned versions with published SHA-256 so a compromised or truncated download
 # cannot slip in unnoticed. Bump the version and its checksum together.
 set -euo pipefail
@@ -13,6 +17,14 @@ set -euo pipefail
 PREFIX="${SDL3_PREFIX:-$HOME/sdl3-prefix}"
 SRC="${SDL3_SRC:-$HOME/sdl3-src}"
 JOBS="${JOBS:-$(nproc)}"
+SDL3_X11="${SDL3_X11:-OFF}"
+case "$SDL3_X11" in
+    ON | OFF) ;;
+    *)
+        echo "SDL3_X11 must be ON or OFF, not $SDL3_X11" >&2
+        exit 2
+        ;;
+esac
 
 SDL_VER=3.2.14
 TTF_VER=3.2.2
@@ -48,11 +60,21 @@ tar xf SDL3_ttf.tar.gz
 # runnable without manual cleanup.
 rm -rf build-sdl3 build-ttf
 
-echo "== build SDL3 (Wayland + X11) =="
+echo "== build SDL3 (Wayland, X11 $SDL3_X11) =="
 cmake -S "SDL3-$SDL_VER" -B build-sdl3 -G Ninja \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_BUILD_TYPE=Release \
-    -DSDL_WAYLAND=ON -DSDL_X11=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF \
+    -DSDL_WAYLAND=ON -DSDL_X11="$SDL3_X11" -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF \
     -DSDL_SHARED=ON -DSDL_STATIC=OFF
+# CMake only warns about missing headers and leaves the part out.
+if [ "$SDL3_X11" = ON ]; then
+    config=$(find build-sdl3 -name SDL_build_config.h)
+    for part in X11 X11_XINPUT2 X11_XRANDR X11_XSYNC; do
+        grep -q "^#define SDL_VIDEO_DRIVER_$part 1" "$config" || {
+            echo "SDL3 was configured without $part" >&2
+            exit 1
+        }
+    done
+fi
 ninja -j"$JOBS" -C build-sdl3
 ninja -C build-sdl3 install
 

@@ -228,7 +228,21 @@ ifeq ($(XCB),1)
 endif
 
 ifeq ($(SDL_BACKEND),sdl3)
-.PHONY: check-sdl3-x11-headless check-sdl3-x11-wm
+.PHONY: check-sdl3-x11-headless check-sdl3-x11-wm check-sdl3-x11-isolation
+## Check that SDL3's X11 driver finds the server's extensions and that no host X
+## library binds to this one. Needs glibc, whose loader writes the trace, and an
+## SDL3 built with SDL3_X11=ON.
+check-sdl3-x11-isolation: $(OUT)/tests/probe-sdl3-x11
+	@command -v xvfb-run >/dev/null || { echo "Error: xvfb-run is required" >&2; exit 1; }
+	$(Q)xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	    env -u SDL_VIDEO_DRIVER $(TEST_RUNTIME_ENV) SDL_VIDEODRIVER=x11 \
+	    $(PYTHON) scripts/audit-sdl3-x11-bindings.py --require-isolated \
+	    --run $(OUT)/tests/probe-sdl3-x11
+	$(Q)xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
+	    env $(TEST_RUNTIME_ENV) SDL_VIDEO_DRIVER=dummy \
+	    $(PYTHON) scripts/audit-sdl3-x11-bindings.py --require-isolated \
+	    --run $(OUT)/tests/probe-sdl3-x11 --hint-override
+
 ## Run the Xlib unit binary on SDL3's native X11 driver under bare Xvfb.
 check-sdl3-x11-headless: $(OUT)/tests/check
 	@command -v xvfb-run >/dev/null || { echo "Error: xvfb-run is required" >&2; exit 1; }
