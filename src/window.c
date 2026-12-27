@@ -2345,9 +2345,7 @@ int XSetWindowBackground(Display *display,
             return 0;
         }
         WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
-        windowStruct->backgroundColor = background_pixel;
-        /* The pixel replaces any background pixmap. */
-        setWindowBackgroundPixmap(windowStruct, None);
+        setWindowBackgroundPixel(windowStruct, background_pixel);
     }
     return 1;
 }

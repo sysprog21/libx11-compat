@@ -13456,6 +13456,126 @@ static int test_wake_filter_reinstall(Display *display)
     return 1;
 }
 
+/* A copy moves only what its source shows; the rest of the destination gets the
+ * window background and is reported.
+ */
+static int test_copy_source_region(Display *display)
+{
+    Window root = DefaultRootWindow(display);
+    Window top = XCreateSimpleWindow(display, root, 0, 0, 60, 30, 0, 0, 0);
+    Window from = XCreateSimpleWindow(display, top, 0, 0, 20, 20, 0, 0, 0);
+    Window child =
+        XCreateSimpleWindow(display, from, 5, 5, 5, 5, 0, 0, 0x202020);
+    Window to =
+        XCreateSimpleWindow(display, top, 30, 0, 20, 20, 0, 0, 0x505050);
+    XMapWindow(display, top);
+    XMapWindow(display, from);
+    XMapWindow(display, child);
+    XMapWindow(display, to);
+    GC gc = XCreateGC(display, to, 0, NULL);
+    for (int step = 0; step < 5; step++) {
+        /* 0: covered; 1: child included; 2: no background; 3: unmapped; 4: a
+         * hole in the source's shape in place of the child.
+         */
+        XSetForeground(display, gc, 0x101010);
+        XFillRectangle(display, from, gc, 0, 0, 20, 20);
+        XClearWindow(display, child);
+        XSetForeground(display, gc, 0x404040);
+        XFillRectangle(display, to, gc, 0, 0, 20, 20);
+        XSetSubwindowMode(display, gc,
+                          step == 1 ? IncludeInferiors : ClipByChildren);
+        if (step == 2)
+            XSetWindowBackgroundPixmap(display, to, None);
+        if (step == 3) {
+            XSetWindowBackground(display, to, 0x505050);
+            XUnmapWindow(display, from);
+        }
+        if (step == 4) {
+            XRectangle solid[] = {
+                {0, 0, 20, 5}, {0, 5, 5, 5}, {10, 5, 10, 5}, {0, 10, 20, 10}};
+            XMapWindow(display, from);
+            XFillRectangle(display, to, gc, 0, 0, 20, 20);
+            XUnmapWindow(display, child);
+            XSetForeground(display, gc, 0x101010);
+            XFillRectangle(display, from, gc, 0, 0, 20, 20);
+            XShapeCombineRectangles(display, from, ShapeBounding, 0, 0, solid,
+                                    4, ShapeSet, Unsorted);
+        }
+        XSync(display, True);
+        CHECK(XCopyArea(display, from, to, gc, 0, 0, 20, 20, 0, 0),
+              "copy source: copy failed");
+        static const unsigned long covered[] = {0x505050, 0x202020, 0x404040,
+                                                0x505050, 0x505050};
+        CHECK((pixel_at(display, to, 7, 7) & 0xffffff) == covered[step],
+              "copy source: wrong pixel where a child covers the source");
+        CHECK((pixel_at(display, to, 1, 1) & 0xffffff) ==
+                  (step == 3 ? 0x505050ul : 0x101010ul),
+              "copy source: wrong pixel where the source is clear");
+        XEvent event;
+        if (step == 1) {
+            CHECK(XCheckTypedEvent(display, NoExpose, &event),
+                  "copy source: a whole copy reported a missing area");
+            continue;
+        }
+        CHECK(XCheckTypedEvent(display, GraphicsExpose, &event),
+              "copy source: the missing area was not reported");
+        int size = step == 3 ? 20 : 5;
+        CHECK(event.xgraphicsexpose.x == (step == 3 ? 0 : 5) &&
+                  event.xgraphicsexpose.width == size &&
+                  event.xgraphicsexpose.height == size &&
+                  event.xgraphicsexpose.count == 0,
+              "copy source: the wrong area was reported");
+    }
+
+    /* A destination that shows nothing misses nothing: first an unmapped one,
+     * then one that its grandparent clips away.
+     */
+    Window outside = XCreateSimpleWindow(display, top, 80, 0, 15, 15, 0, 0, 0);
+    Window hidden =
+        XCreateSimpleWindow(display, outside, -5, -5, 20, 20, 0, 0, 0);
+    XMapWindow(display, hidden);
+    XMapWindow(display, outside);
+    XUnmapWindow(display, to);
+    Window unseen[] = {to, hidden};
+    for (int i = 0; i < 2; i++) {
+        XEvent event;
+        XSync(display, True);
+        CHECK(XCopyArea(display, from, unseen[i], gc, -10, 0, 20, 20, 0, 0),
+              "copy source: copy to an unseen window failed");
+        CHECK(!XCheckTypedEvent(display, GraphicsExpose, &event),
+              "copy source: an unseen window reported a missing area");
+        CHECK(XCheckTypedEvent(display, NoExpose, &event),
+              "copy source: a copy to an unseen window reported nothing");
+    }
+
+    /* The host hiding a top-level keeps its pixels, and showing it sends no
+     * Expose, so a scroll in between must still happen.
+     */
+    XShapeCombineMask(display, from, ShapeBounding, 0, 0, None, ShapeSet);
+    XSetForeground(display, gc, 0x101010);
+    XFillRectangle(display, from, gc, 0, 0, 20, 10);
+    XSetForeground(display, gc, 0x404040);
+    XFillRectangle(display, from, gc, 0, 10, 20, 10);
+    XSync(display, True);
+    SDL_Event host;
+    SDL_zero(host);
+    XC_INIT_WINDOW_EVENT(&host);
+    host.window.windowID = SDL_GetWindowID(GET_WINDOW_STRUCT(top)->sdlWindow);
+    XEvent converted;
+    XC_SET_WINDOW_SUBEVENT(&host, SDL_WINDOWEVENT_HIDDEN);
+    CHECK(convertEvent(display, &host, &converted, True) == 0,
+          "copy source: the host could not hide the window");
+    XCopyArea(display, from, from, gc, 0, 10, 20, 10, 0, 0);
+    XC_SET_WINDOW_SUBEVENT(&host, SDL_WINDOWEVENT_SHOWN);
+    CHECK(convertEvent(display, &host, &converted, True) == 0,
+          "copy source: the host could not show the window");
+    CHECK((pixel_at(display, from, 1, 1) & 0xffffff) == 0x404040,
+          "copy source: a scroll in a hidden window was lost");
+    XFreeGC(display, gc);
+    XDestroyWindow(display, top);
+    return 1;
+}
+
 /* A queued event keeps the connection readable even when another thread pushes
  * it while this one rewrites the wake pipes, and nothing stays readable once
  * the queue is empty.
@@ -17283,7 +17403,10 @@ static int test_sibling_occlusion_respects_shape(Display *display)
     return 1;
 }
 
-static int test_sibling_occlusion_shape_extends_outside_frame(Display *display)
+/* A bounding shape hides nothing outside its own window, however far it
+ * extends. Xvfb draws there too.
+ */
+static int test_sibling_occlusion_shape_ends_at_frame(Display *display)
 {
     enum { W = 72, H = 48 };
     enum { LOWER_X = 4, LOWER_Y = 8, LOWER_W = 32, LOWER_H = 24 };
@@ -17324,14 +17447,14 @@ static int test_sibling_occlusion_shape_extends_outside_frame(Display *display)
     CHECK(XFillRectangle(display, lower, gc, 0, 0, LOWER_W, LOWER_H),
           "shape extent: baseline fill failed");
 
-    int occludedX = UPPER_X + MASK_OFFSET_X - LOWER_X + 2;
-    int occludedY = UPPER_Y - LOWER_Y + 2;
+    int underX = UPPER_X + MASK_OFFSET_X - LOWER_X + 2;
+    int underY = UPPER_Y - LOWER_Y + 2;
     int openX = 2, openY = 2;
 
     XImage *pre =
         XGetImage(display, lower, 0, 0, LOWER_W, LOWER_H, AllPlanes, ZPixmap);
     CHECK(pre != NULL, "shape extent: pre XGetImage failed");
-    unsigned long preOccluded = XGetPixel(pre, occludedX, occludedY);
+    unsigned long preUnder = XGetPixel(pre, underX, underY);
     unsigned long preOpen = XGetPixel(pre, openX, openY);
     XDestroyImage(pre);
 
@@ -17343,14 +17466,14 @@ static int test_sibling_occlusion_shape_extends_outside_frame(Display *display)
     XImage *post =
         XGetImage(display, lower, 0, 0, LOWER_W, LOWER_H, AllPlanes, ZPixmap);
     CHECK(post != NULL, "shape extent: post XGetImage failed");
-    unsigned long postOccluded = XGetPixel(post, occludedX, occludedY);
+    unsigned long postUnder = XGetPixel(post, underX, underY);
     unsigned long postOpen = XGetPixel(post, openX, openY);
     XDestroyImage(post);
 
-    CHECK(postOccluded == preOccluded,
-          "shape extent: extended shape was culled before clipping");
+    CHECK(postUnder != preUnder,
+          "shape extent: a shape hid pixels outside its window");
     CHECK(postOpen != preOpen,
-          "shape extent: non-occluded lower pixel did not receive fill");
+          "shape extent: open lower pixel did not receive fill");
 
     XFreeGC(display, gc);
     XFreeGC(display, maskGC);
@@ -18708,6 +18831,7 @@ int main(void)
     run_test("preedit_preserves_client_content",
              test_preedit_preserves_client_content);
     run_test("event_serials_advance", test_event_serials_advance);
+    run_test("copy_source_region", test_copy_source_region);
     run_test("wake_pipe", test_wake_pipe);
     run_test("wake_filter_reinstall", test_wake_filter_reinstall);
     run_test("sync_discard", test_sync_discard);
@@ -18723,8 +18847,8 @@ int main(void)
     run_test("sibling_occlusion_clip", test_sibling_occlusion_clip);
     run_test("sibling_occlusion_respects_shape",
              test_sibling_occlusion_respects_shape);
-    run_test("sibling_occlusion_shape_extends_outside_frame",
-             test_sibling_occlusion_shape_extends_outside_frame);
+    run_test("sibling_occlusion_shape_ends_at_frame",
+             test_sibling_occlusion_shape_ends_at_frame);
     run_test("overlap_pointer_routing", test_overlap_pointer_routing);
     run_test("coalesce_gate", test_coalesce_gate);
     run_test("present_software_fallback", test_present_software_fallback);

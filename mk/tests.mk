@@ -163,6 +163,7 @@ $(eval $(call raster_reference,wide-dashed-groups,probe-polygon-reference,-DPROB
 $(eval $(call raster_reference,wide-joins,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_JOINS))
 $(eval $(call raster_reference,bitmap,test-bitmap-file))
 $(eval $(call raster_reference,draw-gaps,probe-draw-gaps))
+$(eval $(call raster_reference,copy-source,probe-copy-source))
 
 $(XCB_REFERENCE_BIN): tests/probe-system-xcb.c | $(OUT)
 	@mkdir -p $(dir $@)

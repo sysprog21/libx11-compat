@@ -87,6 +87,9 @@ static SDL_atomic_t coalesceDeadlineLoNs = {0};
 #define COALESCE_CLIENT_REPAINT_MAX_MS 150
 
 static Bool getDrawableSize(Drawable drawable, int *width, int *height);
+static Bool paintWindowBackground(SDL_Renderer *renderer,
+                                  Window w,
+                                  pixman_region32_t *region);
 
 /* Rectangles produced by scan-converting a polygon or an arc. Non-solid fill
  * styles are painted from the span list in one batch so the stipple and tile
@@ -455,12 +458,7 @@ static int buildPresentDirtyRects(WindowStruct *child,
             pixman_box32_t *boxes =
                 pixman_region32_rectangles(&child->dirty, NULL);
             for (int b = 0; b < rn; b++) {
-                SDL_Rect r = {
-                    .x = boxes[b].x1,
-                    .y = boxes[b].y1,
-                    .w = boxes[b].x2 - boxes[b].x1,
-                    .h = boxes[b].y2 - boxes[b].y1,
-                };
+                SDL_Rect r = boxRect(&boxes[b]);
                 if (!SDL_IntersectRect(&r, bounds, &r))
                     continue;
                 out[nrects++] = r;
@@ -2729,17 +2727,30 @@ Bool applyShapeMaskOverDrawnRect(Drawable d,
     return ok;
 }
 
+/* While a copy whose source is not one rectangle draws, the only part of its
+ * destination it may touch.
+ */
+static struct {
+    Drawable dest;
+    pixman_region32_t *region;
+} copyClip;
+
 /* Returns the cached region "gc" may draw in "d" along with its rect count.
  *   - (NULL, 1): "d" is None or a pixmap, so no sibling occlusion applies.
  *   - (&region, N): "d" is a window; the region holds N >= 1 visible rects
  *     (top-levels see their full frame as one rect).
  *   - (&region, 0): "d" is a window fully covered by higher-stacked siblings;
  *     the caller must skip drawing.
+ * Under an active copyClip, that region instead, for a pixmap too.
  */
 static const pixman_region32_t *drawableRegion(Drawable d,
                                                GC gc,
                                                int *visCountOut)
 {
+    if (copyClip.region && copyClip.dest == d) {
+        *visCountOut = pixman_region32_n_rects(copyClip.region);
+        return copyClip.region;
+    }
     if (d == None || !IS_TYPE(d, WINDOW)) {
         *visCountOut = 1;
         return NULL;
@@ -2785,127 +2796,13 @@ int getGcClipIterationCount(GC gc, Drawable d)
     return cappedClipIterationCount(gcCount, visCount);
 }
 
-/* Centralize the graphics-exposures lookup so every XCopyArea exit path
- * tolerates a NULL gc the same way the clip helpers already do.
- */
+/* XCopyArea tolerates a NULL gc, like the clip helpers. */
 static Bool gcWantsGraphicsExposures(GC gc)
 {
     if (!gc)
         return False;
     GraphicContext *gContext = GET_GC(gc);
     return gContext ? gContext->graphicsExposures : False;
-}
-
-static Bool rectInsideDrawable(Drawable drawable, const SDL_Rect *rect)
-{
-    if (!rect)
-        return False;
-    int width = 0;
-    int height = 0;
-    if (!getDrawableSize(drawable, &width, &height))
-        return False;
-    return rect->x >= 0 && rect->y >= 0 && rect->w >= 0 && rect->h >= 0 &&
-           rect->x <= width && rect->y <= height &&
-           rect->w <= width - rect->x && rect->h <= height - rect->y;
-}
-
-static Bool clipCopyAreaRects(Drawable src,
-                              Drawable dest,
-                              int srcX,
-                              int srcY,
-                              unsigned int width,
-                              unsigned int height,
-                              int destX,
-                              int destY,
-                              SDL_Rect *srcOut,
-                              SDL_Rect *destOut)
-{
-    int srcWidth = 0, srcHeight = 0, destWidth = 0, destHeight = 0;
-    if (!getDrawableSize(src, &srcWidth, &srcHeight) ||
-        !getDrawableSize(dest, &destWidth, &destHeight))
-        return False;
-
-    SDL_Rect requestedDest = {destX, destY, (int) width, (int) height};
-    SDL_Rect destBounds = {0, 0, destWidth, destHeight};
-    SDL_Rect clippedDest;
-    if (!SDL_IntersectRect(&requestedDest, &destBounds, &clippedDest))
-        return False;
-
-    SDL_Rect shiftedSrc = {
-        .x = srcX + (clippedDest.x - destX),
-        .y = srcY + (clippedDest.y - destY),
-        .w = clippedDest.w,
-        .h = clippedDest.h,
-    };
-    SDL_Rect srcBounds = {0, 0, srcWidth, srcHeight};
-    SDL_Rect clippedSrc;
-    if (!SDL_IntersectRect(&shiftedSrc, &srcBounds, &clippedSrc))
-        return False;
-
-    clippedDest.x += clippedSrc.x - shiftedSrc.x;
-    clippedDest.y += clippedSrc.y - shiftedSrc.y;
-    clippedDest.w = clippedSrc.w;
-    clippedDest.h = clippedSrc.h;
-    *srcOut = clippedSrc;
-    *destOut = clippedDest;
-    return clippedSrc.w > 0 && clippedSrc.h > 0;
-}
-
-static void postCopyAreaExposure(Display *display,
-                                 Drawable src,
-                                 Drawable dest,
-                                 GC gc,
-                                 const SDL_Rect *srcRect,
-                                 const SDL_Rect *requestedDestRect,
-                                 const SDL_Rect *copiedDestRect,
-                                 int request)
-{
-    if (!gcWantsGraphicsExposures(gc))
-        return;
-    if (rectInsideDrawable(src, srcRect)) {
-        postEvent(display, dest, NoExpose, request, 0);
-        return;
-    }
-    int destWidth = 0, destHeight = 0;
-    SDL_Rect destBounds;
-    SDL_Rect visibleDest;
-    if (!getDrawableSize(dest, &destWidth, &destHeight))
-        return;
-    destBounds = (SDL_Rect) {0, 0, destWidth, destHeight};
-    if (!SDL_IntersectRect(requestedDestRect, &destBounds, &visibleDest))
-        return;
-
-    SDL_Rect expose[4];
-    size_t exposeCount = 0;
-    if (!copiedDestRect) {
-        expose[exposeCount++] = visibleDest;
-    } else {
-        SDL_Rect copied;
-        if (!SDL_IntersectRect(copiedDestRect, &visibleDest, &copied)) {
-            expose[exposeCount++] = visibleDest;
-        } else {
-            if (copied.y > visibleDest.y)
-                expose[exposeCount++] =
-                    (SDL_Rect) {visibleDest.x, visibleDest.y, visibleDest.w,
-                                copied.y - visibleDest.y};
-            if (copied.y + copied.h < visibleDest.y + visibleDest.h)
-                expose[exposeCount++] = (SDL_Rect) {
-                    visibleDest.x, copied.y + copied.h, visibleDest.w,
-                    visibleDest.y + visibleDest.h - (copied.y + copied.h)};
-            if (copied.x > visibleDest.x)
-                expose[exposeCount++] =
-                    (SDL_Rect) {visibleDest.x, copied.y,
-                                copied.x - visibleDest.x, copied.h};
-            if (copied.x + copied.w < visibleDest.x + visibleDest.w)
-                expose[exposeCount++] = (SDL_Rect) {
-                    copied.x + copied.w, copied.y,
-                    visibleDest.x + visibleDest.w - (copied.x + copied.w),
-                    copied.h};
-        }
-    }
-    for (size_t i = 0; i < exposeCount; i++)
-        postEvent(display, dest, GraphicsExpose, &expose[i], exposeCount - i,
-                  request, 0);
 }
 
 void setRendererDrawableClip(SDL_Renderer *renderer, const SDL_Rect *clip)
@@ -3002,13 +2899,7 @@ static Bool gcClipRect(SDL_Renderer *renderer,
     if (region && visIdx < visCount) {
         pixman_box32_t *boxes =
             pixman_region32_rectangles((pixman_region32_t *) region, NULL);
-        pixman_box32_t b = boxes[visIdx];
-        SDL_Rect visRect = {
-            .x = b.x1,
-            .y = b.y1,
-            .w = b.x2 - b.x1,
-            .h = b.y2 - b.y1,
-        };
+        SDL_Rect visRect = boxRect(&boxes[visIdx]);
         if (visRect.w <= 0 || visRect.h <= 0)
             return False;
         if (!SDL_IntersectRect(&clip, &visRect, &clip))
@@ -5301,6 +5192,351 @@ static SDL_Surface *readDrawablePixels(Drawable d, const SDL_Rect *rect)
     return surface;
 }
 
+/* What a copy moves and what its source cannot supply. */
+typedef struct {
+    SDL_Rect srcRect, destRect; /* bounds of the copied part; w 0 if none */
+    pixman_region32_t copied;   /* both regions in destination coordinates */
+    pixman_region32_t missing;
+} CopyPlan;
+
+/* The part of a window in area that a copy from it may read. An unmapped window
+ * keeps no pixels, nor do the covered and clipped parts of a mapped one.
+ */
+static Bool readableWindowRegion(Display *display,
+                                 Window window,
+                                 GC gc,
+                                 const SDL_Rect *area,
+                                 pixman_region32_t *out)
+{
+    if (!windowKeepsPixels(window))
+        return True;
+    if (!getWindowRenderer(window)) {
+        handleError(0, display, window, 0, BadDrawable, 0);
+        return False;
+    }
+    /* Binding the renderer clipped it to the window's ancestors. */
+    SDL_Rect readable;
+    if (!SDL_IntersectRect(area, &rendererDrawableClip.clip, &readable))
+        return True;
+    pixman_region32_union_rect(out, out, readable.x, readable.y,
+                               (unsigned int) readable.w,
+                               (unsigned int) readable.h);
+    /* The root has no region of its own. */
+    int count;
+    const pixman_region32_t *region =
+        window == SCREEN_WINDOW ? NULL : drawableRegion(window, gc, &count);
+    if (region)
+        pixman_region32_intersect(out, out, (pixman_region32_t *) region);
+    intersectWindowShape(window, out);
+    return True;
+}
+
+/* Split a copy into the part its source can supply and the missing rest, both
+ * within the destination's bounds. The caller releases both regions. On failure
+ * the error has been raised and there is nothing to release.
+ */
+static Bool planCopy(Display *display,
+                     Drawable src,
+                     Drawable dest,
+                     GC gc,
+                     int srcX,
+                     int srcY,
+                     int width,
+                     int height,
+                     int destX,
+                     int destY,
+                     CopyPlan *plan)
+{
+    plan->srcRect = plan->destRect = (SDL_Rect) {0};
+    pixman_region32_init(&plan->copied);
+    pixman_region32_init(&plan->missing);
+    SDL_Rect srcBounds = {0}, destBounds = {0}, wanted, target;
+    if (!getDrawableSize(src, &srcBounds.w, &srcBounds.h) ||
+        !getDrawableSize(dest, &destBounds.w, &destBounds.h))
+        return True;
+    SDL_Rect requestedDest = {destX, destY, width, height};
+    if (!SDL_IntersectRect(&requestedDest, &destBounds, &target))
+        return True;
+    pixman_region32_union_rect(&plan->missing, &plan->missing, target.x,
+                               target.y, (unsigned int) target.w,
+                               (unsigned int) target.h);
+    SDL_Rect requestedSrc = {srcX + (target.x - destX),
+                             srcY + (target.y - destY), target.w, target.h};
+    if (!SDL_IntersectRect(&requestedSrc, &srcBounds, &wanted))
+        return True;
+
+    if (!IS_TYPE(src, WINDOW)) {
+        pixman_region32_union_rect(&plan->copied, &plan->copied, wanted.x,
+                                   wanted.y, (unsigned int) wanted.w,
+                                   (unsigned int) wanted.h);
+    } else if (!readableWindowRegion(display, src, gc, &wanted,
+                                     &plan->copied)) {
+        pixman_region32_fini(&plan->copied);
+        pixman_region32_fini(&plan->missing);
+        return False;
+    }
+    if (!pixman_region32_not_empty(&plan->copied))
+        return True;
+    const pixman_box32_t *box = pixman_region32_extents(&plan->copied);
+    plan->srcRect = boxRect(box);
+    plan->destRect = plan->srcRect;
+    plan->destRect.x += target.x - requestedSrc.x;
+    plan->destRect.y += target.y - requestedSrc.y;
+    pixman_region32_translate(&plan->copied, target.x - requestedSrc.x,
+                              target.y - requestedSrc.y);
+    pixman_region32_subtract(&plan->missing, &plan->missing, &plan->copied);
+
+    return True;
+}
+
+/* Keep drawing to the copied part of the destination, until endCopyClip. Raise
+ * no X error in between: its handler may draw, or jump away for good.
+ */
+static void beginCopyClip(Drawable dest, GC gc, CopyPlan *plan)
+{
+    /* One rectangle is destRect itself. */
+    if (pixman_region32_n_rects(&plan->copied) <= 1)
+        return;
+    int count;
+    const pixman_region32_t *region = drawableRegion(dest, gc, &count);
+    if (region)
+        pixman_region32_intersect(&plan->copied, &plan->copied,
+                                  (pixman_region32_t *) region);
+    copyClip.dest = dest;
+    copyClip.region = &plan->copied;
+}
+
+static void endCopyClip(void)
+{
+    copyClip.region = NULL;
+}
+
+/* Cut a region of d down to where gc draws, which is nowhere in an unmapped
+ * window. The renderer must be bound to d.
+ */
+static Bool clipRegionToGc(SDL_Renderer *renderer,
+                           Drawable d,
+                           GC gc,
+                           pixman_region32_t *region)
+{
+    int clips = getGcClipIterationCount(gc, d);
+    if (clips == 0 || (IS_TYPE(d, WINDOW) && !windowKeepsPixels(d))) {
+        pixman_region32_clear(region);
+        return True;
+    }
+    pixman_box32_t *boxes = malloc((size_t) clips * sizeof(*boxes));
+    if (!boxes)
+        return False;
+    SDL_Rect bounds = boxRect(pixman_region32_extents(region)), clip;
+    int used = 0;
+    for (int i = 0; i < clips; i++) {
+        if (gcClipRect(renderer, gc, i, d, &bounds, &clip) &&
+            SDL_IntersectRect(&clip, &bounds, &clip))
+            boxes[used++] = (pixman_box32_t) {clip.x, clip.y, clip.x + clip.w,
+                                              clip.y + clip.h};
+    }
+    pixman_region32_t drawn;
+    Bool ok = pixman_region32_init_rects(&drawn, boxes, used);
+    free(boxes);
+    if (!ok)
+        return False;
+    pixman_region32_intersect(region, region, &drawn);
+    pixman_region32_fini(&drawn);
+    if (IS_TYPE(d, WINDOW))
+        intersectWindowShape(d, region);
+    return True;
+}
+
+/* False for background None, which leaves exposed pixels alone. */
+static Bool windowHasBackground(Window window)
+{
+    const WindowStruct *source = windowBackgroundSource(window, NULL);
+    return source->backgroundTile || source->hasBackgroundPixel;
+}
+
+/* Copy the part of a plan that its source can supply: one bit plane of it in
+ * gc's colors, or for plane 0 the pixels.
+ */
+static Bool copyPlannedPixels(Display *display,
+                              Drawable src,
+                              Drawable dest,
+                              GC gc,
+                              CopyPlan *plan,
+                              unsigned long plane)
+{
+    const SDL_Rect *srcRect = &plan->srcRect, *destRect = &plan->destRect;
+
+    /* Plane copies, non-GXcopy functions and partial plane masks need per-pixel
+     * arithmetic that SDL_RenderCopy cannot express. Read the source before the
+     * destination renderer is touched: both can share one renderer.
+     */
+    if (plane || (gc && !gcIsPlainCopy(GET_GC(gc), dest))) {
+        SDL_Surface *surface = readDrawablePixels(src, srcRect);
+        if (!surface) {
+            handleError(0, display, src, 0, BadAlloc, 0);
+            return False;
+        }
+        Uint32 *pixels = surface->pixels;
+        if (plane) {
+            GraphicContext *gContext = GET_GC(gc);
+            Uint32 foreground = drawablePixel(dest, gContext->foreground);
+            Uint32 background = drawablePixel(dest, gContext->background);
+            int srcDepth = drawableDepth(src);
+            size_t pixelCount = (size_t) srcRect->w * (size_t) srcRect->h;
+            for (size_t i = 0; i < pixelCount; i++)
+                pixels[i] = pixelFromStorage(srcDepth, pixels[i]) & plane
+                                ? foreground
+                                : background;
+        }
+        SDL_Renderer *renderer;
+        GET_RENDERER(dest, renderer);
+        beginCopyClip(dest, gc, plan);
+        Bool ok = renderer && drawPixels(renderer, gc, dest, pixels, destRect);
+        endCopyClip();
+        SDL_FreeSurface(surface);
+        if (!ok)
+            handleError(0, display, dest, 0, BadAlloc, 0);
+        return ok;
+    }
+
+    /* A pixmap is already a texture of the renderer everything draws on, so it
+     * needs no readback, except to copy onto itself.
+     */
+    SDL_Renderer *destRenderer;
+    SDL_Texture *texture = NULL;
+    SDL_Rect textureRect = *srcRect;
+    Bool direct = IS_TYPE(src, PIXMAP) && src != dest;
+    if (direct) {
+        GET_RENDERER(dest, destRenderer);
+        direct = destRenderer == GET_WINDOW_STRUCT(SCREEN_WINDOW)->sdlRenderer;
+        texture = GET_PIXMAP_TEXTURE(src);
+    }
+    if (!direct) {
+        SDL_Renderer *srcRenderer;
+        GET_RENDERER_READONLY(src, srcRenderer);
+        if (!srcRenderer) {
+            handleError(0, display, src, 0, BadDrawable, 0);
+            return False;
+        }
+        SDL_Surface *surface = getRenderSurfaceRect(srcRenderer, srcRect);
+        if (!surface) {
+            handleError(0, display, src, 0, BadMatch, 0);
+            return False;
+        }
+        GET_RENDERER(dest, destRenderer);
+        texture = destRenderer
+                      ? SDL_CreateTextureFromSurface(destRenderer, surface)
+                      : NULL;
+        SDL_FreeSurface(surface);
+        textureRect.x = 0;
+        textureRect.y = 0;
+    }
+    if (!destRenderer) {
+        handleError(0, display, dest, 0, BadDrawable, 0);
+        return False;
+    }
+    if (!texture) {
+        LOG("No source texture in %s: %s\n", __func__, SDL_GetError());
+        handleError(0, display, src, 0, BadMatch, 0);
+        return False;
+    }
+
+    beginCopyClip(dest, gc, plan);
+    ShapeGuard sg;
+    shapeGuardBegin(&sg, dest, destRenderer, destRect);
+    Bool copied = copyTextureClipped(destRenderer, gc, dest, texture,
+                                     &textureRect, destRect);
+    Bool shapeOk = shapeGuardEnd(&sg);
+    endCopyClip();
+    if (!direct)
+        SDL_DestroyTexture(texture);
+    if (!copied) {
+        handleError(0, display, src, 0, BadMatch, 0);
+        return False;
+    }
+    if (shapeOk)
+        presentDrawableRectIfVisible(dest, destRect);
+    return True;
+}
+
+/* Cut the missing part of a copy to where gc draws, and give a window its
+ * background there. Skipped when that would be neither seen nor reported.
+ */
+static Bool settleMissing(Display *display,
+                          Drawable dest,
+                          GC gc,
+                          pixman_region32_t *missing)
+{
+    Bool paint = IS_TYPE(dest, WINDOW) && windowHasBackground(dest);
+    if (!pixman_region32_not_empty(missing) ||
+        (!paint && !gcWantsGraphicsExposures(gc)))
+        return True;
+    SDL_Renderer *renderer;
+    GET_RENDERER_READONLY(dest, renderer);
+    if (!renderer) {
+        handleError(0, display, dest, 0, BadDrawable, 0);
+        return False;
+    }
+    Bool ok = clipRegionToGc(renderer, dest, gc, missing);
+    if (ok && paint) {
+        /* Even with IncludeInferiors, X keeps this off children. */
+        pixman_region32_t area;
+        pixman_region32_init(&area);
+        pixman_region32_intersect(
+            &area, missing, (pixman_region32_t *) ensureUnobscuredRegion(dest));
+        ok = paintWindowBackground(renderer, dest, &area);
+        pixman_region32_fini(&area);
+    }
+    if (!ok)
+        handleError(0, display, dest, 0, BadAlloc, 0);
+    return ok;
+}
+
+/* The shared body of XCopyArea (plane 0) and XCopyPlane. */
+static int copyDrawable(Display *display,
+                        Drawable src,
+                        Drawable dest,
+                        GC gc,
+                        int srcX,
+                        int srcY,
+                        unsigned int width,
+                        unsigned int height,
+                        int destX,
+                        int destY,
+                        unsigned long plane)
+{
+    /* SDL_Rect math needs both rectangles to end within int. */
+    if ((int64_t) srcX + width > INT_MAX || (int64_t) srcY + height > INT_MAX ||
+        (int64_t) destX + width > INT_MAX ||
+        (int64_t) destY + height > INT_MAX) {
+        handleError(0, display, src, 0, BadValue, 0);
+        return 0;
+    }
+    CopyPlan plan;
+    if (!planCopy(display, src, dest, gc, srcX, srcY, (int) width, (int) height,
+                  destX, destY, &plan))
+        return 0;
+    Bool ok = plan.destRect.w == 0 ||
+              copyPlannedPixels(display, src, dest, gc, &plan, plane);
+    ok = ok && settleMissing(display, dest, gc, &plan.missing);
+    if (ok && gcWantsGraphicsExposures(gc)) {
+        int request = plane ? X_CopyPlane : X_CopyArea;
+        int count = 0;
+        const pixman_box32_t *boxes =
+            pixman_region32_rectangles(&plan.missing, &count);
+        for (int i = 0; i < count; i++) {
+            SDL_Rect area = boxRect(&boxes[i]);
+            postEvent(display, dest, GraphicsExpose, &area,
+                      (size_t) (count - i), request, 0);
+        }
+        if (count == 0)
+            postEvent(display, dest, NoExpose, request, 0);
+    }
+    pixman_region32_fini(&plan.copied);
+    pixman_region32_fini(&plan.missing);
+    return ok ? 1 : 0;
+}
+
 int XCopyPlane(Display *display,
                Drawable src,
                Drawable dest,
@@ -5341,46 +5577,8 @@ int XCopyPlane(Display *display,
     width = (uint16_t) width;
     height = (uint16_t) height;
 
-    SDL_Rect requestedSrc = {src_x, src_y, (int) width, (int) height};
-    SDL_Rect requestedDest = {dest_x, dest_y, (int) width, (int) height};
-    SDL_Rect srcRect, destRect;
-    if (!clipCopyAreaRects(src, dest, src_x, src_y, width, height, dest_x,
-                           dest_y, &srcRect, &destRect)) {
-        postCopyAreaExposure(display, src, dest, gc, &requestedSrc,
-                             &requestedDest, NULL, X_CopyPlane);
-        return 1;
-    }
-
-    /* Read the source before binding the destination: both can share one
-     * renderer.
-     */
-    SDL_Surface *copied = readDrawablePixels(src, &srcRect);
-    if (!copied) {
-        handleError(0, display, src, 0, BadAlloc, 0);
-        return 0;
-    }
-    GraphicContext *gContext = GET_GC(gc);
-    Uint32 foreground = drawablePixel(dest, gContext->foreground);
-    Uint32 background = drawablePixel(dest, gContext->background);
-    int srcDepth = drawableDepth(src);
-    Uint32 *pixels = copied->pixels;
-    size_t pixelCount = (size_t) srcRect.w * (size_t) srcRect.h;
-    for (size_t i = 0; i < pixelCount; i++)
-        pixels[i] = pixelFromStorage(srcDepth, pixels[i]) & plane ? foreground
-                                                                  : background;
-
-    SDL_Renderer *destRenderer;
-    GET_RENDERER(dest, destRenderer);
-    Bool ok =
-        destRenderer && drawPixels(destRenderer, gc, dest, pixels, &destRect);
-    SDL_FreeSurface(copied);
-    if (!ok) {
-        handleError(0, display, dest, 0, BadAlloc, 0);
-        return 0;
-    }
-    postCopyAreaExposure(display, src, dest, gc, &requestedSrc, &requestedDest,
-                         &destRect, X_CopyPlane);
-    return 1;
+    return copyDrawable(display, src, dest, gc, src_x, src_y, width, height,
+                        dest_x, dest_y, plane);
 }
 
 int XDrawPoint(Display *display, Drawable d, GC gc, int x, int y)
@@ -5877,44 +6075,6 @@ int XClearArea(register Display *dpy,
                                             exposures, None);
 }
 
-/* Clamp a 1:1 XCopyArea source rect to a source texture's pixel bounds,
- * shrinking the destination rect by the same trailing amount so the copy stays
- * pixel-exact. A pixmap whose backing texture is smaller than the requested
- * source region (e.g. an editor back-buffer snapped to a whole-cell grid while
- * the Expose event carries the full sub-cell window size) would otherwise have
- * its trailing row/column stretched or dropped by SDL_RenderCopy. Leading
- * offsets (src_x/src_y past the texture) collapse the rect to empty, matching
- * X11's "source region outside the drawable copies nothing" contract. No-op
- * when the texture query fails or the rect already fits.
- */
-static void clampCopyAreaSrcRect(SDL_Texture *srcTexture,
-                                 SDL_Rect *srcRect,
-                                 SDL_Rect *destRect)
-{
-    if (!srcTexture || !srcRect || !destRect)
-        return;
-    int texW = 0, texH = 0;
-    if (SDL_QueryTexture(srcTexture, NULL, NULL, &texW, &texH) != 0)
-        return;
-    if (srcRect->x >= texW || srcRect->y >= texH) {
-        srcRect->w = 0;
-        srcRect->h = 0;
-        destRect->w = 0;
-        destRect->h = 0;
-        return;
-    }
-    if (srcRect->x + srcRect->w > texW) {
-        int trim = srcRect->x + srcRect->w - texW;
-        srcRect->w -= trim;
-        destRect->w -= trim;
-    }
-    if (srcRect->y + srcRect->h > texH) {
-        int trim = srcRect->y + srcRect->h - texH;
-        srcRect->h -= trim;
-        destRect->h -= trim;
-    }
-}
-
 int XCopyArea(Display *display,
               Drawable src,
               Drawable dest,
@@ -5938,29 +6098,10 @@ int XCopyArea(Display *display,
         return 0;
     }
 
-    /* Reject anything whose extents would overflow signed int. Downstream
-     * SDL_Rect math uses int x/y/w/h and would wrap; capping width/height alone
-     * is not enough because src_x + width or dest_x + width can still overflow
-     * with a negative-leaning coordinate.
-     */
-    if (width > (unsigned int) INT_MAX || height > (unsigned int) INT_MAX ||
-        (int64_t) src_x + (int64_t) width > INT_MAX ||
-        (int64_t) src_y + (int64_t) height > INT_MAX ||
-        (int64_t) dest_x + (int64_t) width > INT_MAX ||
-        (int64_t) dest_y + (int64_t) height > INT_MAX) {
-        handleError(0, display, src, 0, BadValue, 0);
+    if (IS_TYPE(src, WINDOW) && IS_INPUT_ONLY(src)) {
+        LOG("BadMatch: Got input only window as the source in %s!\n", __func__);
+        handleError(0, display, src, 0, BadMatch, 0);
         return 0;
-    }
-    if (IS_TYPE(src, WINDOW)) {
-        if (IS_INPUT_ONLY(src)) {
-            LOG("BadMatch: Got input only window as the source in %s!\n",
-                __func__);
-            handleError(0, display, src, 0, BadMatch, 0);
-            return 0;
-        } else if (GET_WINDOW_STRUCT(src)->mapState == UnMapped &&
-                   !GET_WINDOW_STRUCT(src)->sdlTexture) {
-            return 0;
-        }
     }
     if (IS_TYPE(dest, WINDOW) && IS_INPUT_ONLY(dest)) {
         LOG("BadMatch: Got input only window as the destination in %s!\n",
@@ -5969,236 +6110,8 @@ int XCopyArea(Display *display,
         return 0;
     }
 
-    SDL_Rect requestedSrcRect = {src_x, src_y, (int) width, (int) height};
-    SDL_Rect requestedDestRect = {dest_x, dest_y, (int) width, (int) height};
-    SDL_Rect srcRect;
-    SDL_Rect destRect;
-    if (!clipCopyAreaRects(src, dest, src_x, src_y, width, height, dest_x,
-                           dest_y, &srcRect, &destRect)) {
-        int destWidth = 0, destHeight = 0;
-        SDL_Rect destBounds;
-        if (getDrawableSize(dest, &destWidth, &destHeight)) {
-            destBounds = (SDL_Rect) {0, 0, destWidth, destHeight};
-            if (SDL_IntersectRect(&requestedDestRect, &destBounds, &destRect)) {
-                postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                                     &requestedDestRect, NULL, X_CopyArea);
-                return 1;
-            }
-        }
-        if (gcWantsGraphicsExposures(gc))
-            postEvent(display, dest, NoExpose, X_CopyArea, 0);
-        return 1;
-    }
-    src_x = srcRect.x;
-    src_y = srcRect.y;
-    dest_x = destRect.x;
-    dest_y = destRect.y;
-    width = (unsigned int) destRect.w;
-    height = (unsigned int) destRect.h;
-
-    /* Non-GXcopy functions and partial plane masks need per-pixel arithmetic
-     * that SDL_RenderCopy cannot express. Read the source before the
-     * destination renderer is touched: both can share one renderer.
-     */
-    if (gc && !gcIsPlainCopy(GET_GC(gc), dest)) {
-        SDL_Surface *pixels = readDrawablePixels(src, &srcRect);
-        SDL_Renderer *destRenderer = NULL;
-        if (pixels)
-            GET_RENDERER(dest, destRenderer);
-        Bool ok = destRenderer &&
-                  drawPixels(destRenderer, gc, dest, pixels->pixels, &destRect);
-        SDL_FreeSurface(pixels);
-        if (!ok) {
-            handleError(0, display, dest, 0, BadAlloc, 0);
-            return 0;
-        }
-        postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                             &requestedDestRect, &destRect, X_CopyArea);
-        return 1;
-    }
-    if (IS_TYPE(dest, WINDOW)) {
-        SDL_Renderer *destRenderer = getWindowRenderer(dest);
-        if (!destRenderer) {
-            handleError(0, display, dest, 0, BadDrawable, 0);
-            return 0;
-        }
-
-        /* Fast path: source is a Pixmap (already an SDL_Texture) and the
-         * destination is drawing on the same renderer that owns the pixmap
-         * texture. Skip the readback-and-upload dance and let SDL_RenderCopy
-         * stay in renderer space.
-         */
-        if (IS_TYPE(src, PIXMAP)) {
-            SDL_Texture *pixmapTexture = GET_PIXMAP_TEXTURE(src);
-            SDL_Renderer *pixmapRenderer =
-                GET_WINDOW_STRUCT(SCREEN_WINDOW)->sdlRenderer;
-            if (pixmapTexture && destRenderer == pixmapRenderer) {
-                SDL_Rect fastSrc = srcRect;
-                SDL_Rect fastDest = destRect;
-
-                /* XCopyArea is a 1:1 blit: a source rect that runs past the
-                 * source pixmap must copy only the in-bounds portion (X11
-                 * leaves the rest untouched), not stretch the smaller region
-                 * over the whole dest. SDL_RenderCopy would otherwise scale or
-                 * clip per backend, dropping the trailing row/column. Clamp the
-                 * copy rect to the texture and shrink the dest by the same
-                 * amount so the copy stays pixel-exact; the exposure check
-                 * below still uses the original requested rectangle.
-                 */
-                clampCopyAreaSrcRect(pixmapTexture, &fastSrc, &fastDest);
-                if (fastSrc.w <= 0 || fastSrc.h <= 0) {
-                    postCopyAreaExposure(display, src, dest, gc,
-                                         &requestedSrcRect, &requestedDestRect,
-                                         NULL, X_CopyArea);
-                    return 1;
-                }
-                ShapeGuard fastSg;
-                shapeGuardBegin(&fastSg, dest, destRenderer, &fastDest);
-                Bool fastCopied = copyTextureClipped(
-                    destRenderer, gc, dest, pixmapTexture, &fastSrc, &fastDest);
-                Bool fastShapeOk = shapeGuardEnd(&fastSg);
-                if (!fastCopied) {
-                    handleError(0, display, src, 0, BadMatch, 0);
-                    return 0;
-                }
-                postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                                     &requestedDestRect, &fastDest, X_CopyArea);
-                if (fastShapeOk)
-                    presentDrawableRectIfVisible(dest, &fastDest);
-                return 1;
-            }
-        }
-        SDL_Renderer *srcRenderer;
-        GET_RENDERER_READONLY(src, srcRenderer);
-        if (!srcRenderer) {
-            handleError(0, display, src, 0, BadDrawable, 0);
-            return 0;
-        }
-
-        /* Same 1:1 clamp as the fast path: for a Pixmap source, restrict the
-         * copy to the pixmap texture so a src rect that runs off the pixmap
-         * leaves the trailing dest row/column untouched instead of painting the
-         * zero-padded (black) readback getRenderSurfaceRect would return. The
-         * exposure check below still uses the original requested rectangle.
-         */
-        if (IS_TYPE(src, PIXMAP)) {
-            clampCopyAreaSrcRect(GET_PIXMAP_TEXTURE(src), &srcRect, &destRect);
-            if (srcRect.w <= 0 || srcRect.h <= 0) {
-                postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                                     &requestedDestRect, NULL, X_CopyArea);
-                return 1;
-            }
-        }
-        SDL_Surface *srcSurface = getRenderSurfaceRect(srcRenderer, &srcRect);
-        if (!srcSurface) {
-            handleError(0, display, src, 0, BadMatch, 0);
-            return 0;
-        }
-        SDL_Texture *srcTexture =
-            SDL_CreateTextureFromSurface(destRenderer, srcSurface);
-        SDL_FreeSurface(srcSurface);
-        if (!srcTexture) {
-            LOG("SDL_CreateTextureFromSurface failed in %s: %s\n", __func__,
-                SDL_GetError());
-            handleError(0, display, src, 0, BadMatch, 0);
-            return 0;
-        }
-        destRenderer = getWindowRenderer(dest);
-        if (!destRenderer) {
-            SDL_DestroyTexture(srcTexture);
-            handleError(0, display, dest, 0, BadDrawable, 0);
-            return 0;
-        }
-
-        srcRect.x = 0;
-        srcRect.y = 0;
-        ShapeGuard sg;
-        shapeGuardBegin(&sg, dest, destRenderer, &destRect);
-        Bool copied = copyTextureClipped(destRenderer, gc, dest, srcTexture,
-                                         &srcRect, &destRect);
-        Bool slowShapeOk = shapeGuardEnd(&sg);
-        if (!copied) {
-            handleError(0, display, src, 0, BadMatch, 0);
-            SDL_DestroyTexture(srcTexture);
-            return 0;
-        }
-        SDL_DestroyTexture(srcTexture);
-        postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                             &requestedDestRect, &destRect, X_CopyArea);
-        if (slowShapeOk)
-            presentDrawableRectIfVisible(dest, &destRect);
-        return 1;
-    }
-
-    if (IS_TYPE(src, PIXMAP) && IS_TYPE(dest, PIXMAP) && src != dest) {
-        SDL_Texture *pixmapTexture = GET_PIXMAP_TEXTURE(src);
-        SDL_Renderer *sharedRenderer =
-            GET_WINDOW_STRUCT(SCREEN_WINDOW)->sdlRenderer;
-        SDL_Renderer *destRenderer = NULL;
-        GET_RENDERER(dest, destRenderer);
-        if (!destRenderer) {
-            handleError(0, display, dest, 0, BadDrawable, 0);
-            return 0;
-        }
-        if (pixmapTexture && destRenderer == sharedRenderer) {
-            if (!copyTextureClipped(destRenderer, gc, dest, pixmapTexture,
-                                    &srcRect, &destRect)) {
-                handleError(0, display, src, 0, BadMatch, 0);
-                return 0;
-            }
-            postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                                 &requestedDestRect, &destRect, X_CopyArea);
-            return 1;
-        }
-    }
-
-    SDL_Renderer *srcRenderer;
-    GET_RENDERER_READONLY(src, srcRenderer);
-    if (!srcRenderer) {
-        handleError(0, display, src, 0, BadDrawable, 0);
-        return 0;
-    }
-    SDL_Surface *srcSurface = getRenderSurfaceRect(srcRenderer, &srcRect);
-    if (!srcSurface) {
-        handleError(0, display, src, 0, BadMatch, 0);
-        return 0;
-    }
-
-    SDL_Renderer *destRenderer;
-    GET_RENDERER(dest, destRenderer);
-    if (!destRenderer) {
-        SDL_FreeSurface(srcSurface);
-        handleError(0, display, dest, 0, BadDrawable, 0);
-        return 0;
-    }
-    SDL_Texture *srcTexture =
-        SDL_CreateTextureFromSurface(destRenderer, srcSurface);
-    SDL_FreeSurface(srcSurface);
-    if (!srcTexture) {
-        LOG("SDL_CreateTextureFromSurface failed in %s pixmap path: %s\n",
-            __func__, SDL_GetError());
-        handleError(0, display, src, 0, BadMatch, 0);
-        return 0;
-    }
-
-    SDL_Rect copySrc = {
-        .x = 0,
-        .y = 0,
-        .w = (int) width,
-        .h = (int) height,
-    };
-    Bool copied = copyTextureClipped(destRenderer, gc, dest, srcTexture,
-                                     &copySrc, &destRect);
-    SDL_DestroyTexture(srcTexture);
-    if (!copied) {
-        handleError(0, display, src, 0, BadMatch, 0);
-        return 0;
-    }
-
-    postCopyAreaExposure(display, src, dest, gc, &requestedSrcRect,
-                         &requestedDestRect, &destRect, X_CopyArea);
-    presentDrawableRectIfVisible(dest, &destRect);
-    return 1;
+    return copyDrawable(display, src, dest, gc, src_x, src_y, width, height,
+                        dest_x, dest_y, 0);
 }
 
 /* Xorg's miPolyRectangle decomposes solid mitered outlines into independent
@@ -6667,6 +6580,61 @@ static Bool tileFill(SDL_Renderer *renderer,
     return ok;
 }
 
+/* Paint a region of a window with its background. The renderer must be bound to
+ * the window.
+ */
+static Bool paintWindowBackground(SDL_Renderer *renderer,
+                                  Window w,
+                                  pixman_region32_t *region)
+{
+    SDL_Point origin;
+    const WindowStruct *source = windowBackgroundSource(w, &origin);
+    PixmapStruct *tile = source->backgroundTile;
+    if (!pixman_region32_not_empty(region))
+        return True;
+    SDL_Rect bounds = boxRect(pixman_region32_extents(region));
+
+    /* The fill does not route through the present choke point that drops text
+     * stamps, so invalidate them here.
+     */
+    invalidateTextStampsForDrawableRect(w, &bounds);
+    TileFillCtx fill = {0};
+    if (tile) {
+        fill = (TileFillCtx) {.stamp = tile->texture,
+                              .stampW = (int) tile->width,
+                              .stampH = (int) tile->height,
+                              .tile = {.w = (int) tile->width,
+                                       .h = (int) tile->height,
+                                       .originX = origin.x,
+                                       .originY = origin.y}};
+        SDL_SetTextureBlendMode(tile->texture, SDL_BLENDMODE_NONE);
+    } else {
+        applySdlDrawState(renderer, w, NULL, source->backgroundColor);
+    }
+    ShapeGuard sg;
+    shapeGuardBegin(&sg, w, renderer, &bounds);
+    int boxCount = 0;
+    const pixman_box32_t *boxes = pixman_region32_rectangles(region, &boxCount);
+    Bool ok = True;
+    for (int i = 0; i < boxCount; i++) {
+        SDL_Rect area = boxRect(&boxes[i]);
+        if (!tile) {
+            ok = SDL_RenderFillRect(renderer, &area) == 0 && ok;
+            continue;
+        }
+        if (rendererDrawableClip.valid &&
+            rendererDrawableClip.renderer == renderer &&
+            !SDL_IntersectRect(&area, &rendererDrawableClip.clip, &area))
+            continue;
+        SDL_RenderSetClipRect(renderer, &area);
+        ok = tileStampRect(renderer, &area, &fill) && ok;
+    }
+    clearRendererClip(renderer);
+    if (shapeGuardEnd(&sg) && ok)
+        presentDrawableRectIfVisible(w, &bounds);
+    return ok;
+}
+
 /* Shared body of XClearArea, plus exceptChild for the moved-child cleanup path
  * (see the region comment in the body). exceptChild is None for a plain
  * XClearArea, so the ordinary clip-by-children behavior is unchanged. The
@@ -6727,30 +6695,6 @@ int compatClearWindowAreaExceptChild(Display *dpy,
         .h = clearHeight,
     };
 
-    /* The fill below overwrites these pixels, so any text stamp covering the
-     * cleared cell is now stale. XClearArea fills the backing without routing
-     * through the present choke point, so invalidate explicitly here.
-     */
-    invalidateTextStampsForDrawableRect(w, &clearRect);
-    SDL_Point origin;
-    const WindowStruct *source = windowBackgroundSource(w, &origin);
-    PixmapStruct *tile = source->backgroundTile;
-    TileFillCtx fill = {0};
-    if (tile) {
-        fill = (TileFillCtx) {.stamp = tile->texture,
-                              .stampW = (int) tile->width,
-                              .stampH = (int) tile->height,
-                              .tile = {.w = (int) tile->width,
-                                       .h = (int) tile->height,
-                                       .originX = origin.x,
-                                       .originY = origin.y}};
-        SDL_SetTextureBlendMode(tile->texture, SDL_BLENDMODE_NONE);
-    } else {
-        applySdlDrawState(renderer, w, NULL, source->backgroundColor);
-    }
-    ShapeGuard sg;
-    shapeGuardBegin(&sg, w, renderer, &clearRect);
-
     /* Keep off higher siblings and mapped children. A child that just moved is
      * excepted: protecting it at its new position would leave its old pixels
      * behind where the two footprints overlap, and the mover repaints the new
@@ -6770,39 +6714,19 @@ int compatClearWindowAreaExceptChild(Display *dpy,
             &region, (pixman_region32_t *) ensureUnobscuredRegion(w), clearX,
             clearY, (unsigned int) clearWidth, (unsigned int) clearHeight);
     }
-    int boxCount = 0;
-    const pixman_box32_t *boxes =
-        pixman_region32_rectangles(&region, &boxCount);
-    Bool ok = True;
-    for (int i = 0; i < boxCount; i++) {
-        SDL_Rect area = {boxes[i].x1, boxes[i].y1, boxes[i].x2 - boxes[i].x1,
-                         boxes[i].y2 - boxes[i].y1};
-        if (!tile) {
-            ok = SDL_RenderFillRect(renderer, &area) == 0 && ok;
-            continue;
-        }
-        if (rendererDrawableClip.valid &&
-            rendererDrawableClip.renderer == renderer &&
-            !SDL_IntersectRect(&area, &rendererDrawableClip.clip, &area))
-            continue;
-        SDL_RenderSetClipRect(renderer, &area);
-        ok = tileStampRect(renderer, &area, &fill) && ok;
-    }
-    clearRendererClip(renderer);
-    shapeGuardEnd(&sg);
-    if (!ok) {
+    if (!paintWindowBackground(renderer, w, &region)) {
         pixman_region32_fini(&region);
         LOG("Clearing failed in %s: %s\n", __func__, SDL_GetError());
         handleError(0, dpy, w, 0, BadDrawable, 0);
         return 0;
     }
-    presentDrawableRectIfVisible(w, &clearRect);
 
     if (exposures) {
+        int boxCount = 0;
+        const pixman_box32_t *boxes =
+            pixman_region32_rectangles(&region, &boxCount);
         for (int i = 0; i < boxCount; i++) {
-            SDL_Rect area = {boxes[i].x1, boxes[i].y1,
-                             boxes[i].x2 - boxes[i].x1,
-                             boxes[i].y2 - boxes[i].y1};
+            SDL_Rect area = boxRect(&boxes[i]);
             postEvent(dpy, w, Expose, &area, (size_t) (boxCount - 1 - i));
         }
     }

@@ -261,6 +261,11 @@ typedef struct {
     Colormap colormap;
     unsigned long backgroundColor;
     Pixmap background;
+
+    /* backgroundColor applies. False with no pixmap either means background
+     * None, which leaves exposed pixels alone.
+     */
+    Bool hasBackgroundPixel;
     /* The background pixmap itself, which outlives the client freeing it. */
     struct PixmapStruct *backgroundTile;
     int colormapWindowsCount;
