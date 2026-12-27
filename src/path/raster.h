@@ -12,11 +12,17 @@
 #include "path.h"
 #include "rasterize.h"
 
-/* Both paint under the GC's clip and the windows above drawable d. */
+/* All of these paint under the GC's clip and the windows above drawable d. */
 Bool rasterStrokePathOnRenderer(SDL_Renderer *renderer,
                                 Drawable d,
                                 GC gc,
                                 const Path *path);
+/* The arcs of one request with a wide line, solid or dashed. */
+Bool rasterWideArcs(SDL_Renderer *renderer,
+                    Drawable d,
+                    GC gc,
+                    const XArc *arcs,
+                    int count);
 Bool rasterThinLines(SDL_Renderer *renderer,
                      Drawable d,
                      GC gc,

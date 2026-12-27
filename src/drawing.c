@@ -3037,10 +3037,10 @@ Bool getDrawableSize(Drawable drawable, int *width, int *height)
 }
 
 /* Cap per-side stroke padding so the bbox arithmetic can't overflow signed int
- * when an X client passes an extreme lineWidth. SDL_Rect is signed int wide;
- * values larger than this practically can't draw anyway.
+ * when an X client passes an extreme lineWidth. This much covers every 16-bit
+ * coordinate from any other.
  */
-#define DAMAGE_PAD_CAP 16384
+#define DAMAGE_PAD_CAP 65536
 
 static int64_t arcStrokePad(GC gc)
 {
@@ -3094,6 +3094,17 @@ static SDL_Rect filledArcDamage(Drawable d,
     return arcDamageRect(x, y, w, h, 0);
 }
 
+/* The width of a square around an end point that holds the end of the line. The
+ * corners of a projecting cap reach further on a slanted line.
+ */
+static int lineEndWidth(const GraphicContext *gContext)
+{
+    int64_t width = gContext->lineWidth;
+    if (gContext->capStyle == CapProjecting)
+        width += (width + 1) / 2;
+    return (int) MIN(width, 2 * DAMAGE_PAD_CAP);
+}
+
 static SDL_Rect lineDamageRect(int x1, int y1, int x2, int y2, int lineWidth)
 {
     int64_t minX = x1 < x2 ? x1 : x2, minY = y1 < y2 ? y1 : y2;
@@ -3112,17 +3123,59 @@ static SDL_Rect lineDamageRect(int x1, int y1, int x2, int y2, int lineWidth)
     return rect;
 }
 
+/* Add the tip of the miter at a corner between two directions. */
+static void addMiterDamage(SDL_Rect *rect,
+                           SDL_Point corner,
+                           double ux,
+                           double uy,
+                           double vx,
+                           double vy,
+                           int lineWidth)
+{
+    double cosine = (ux * vx + uy * vy) / (hypot(ux, uy) * hypot(vx, vy));
+    double sine = sqrt(fmax(0.0, (1.0 + cosine) / 2.0));
+    /* Below 5.5 degrees, half the X miter limit, the corner is beveled. */
+    if (sine < 0.0958)
+        return;
+    int reach = (int) ceil(fmin(lineWidth / sine, 2.0 * DAMAGE_PAD_CAP));
+    SDL_Rect tip =
+        lineDamageRect(corner.x, corner.y, corner.x, corner.y, reach);
+    unionRect(rect, &tip, rect);
+}
+
 static SDL_Rect polylineDamageRect(const SDL_Point *points,
                                    int npoints,
-                                   int lineWidth)
+                                   const GraphicContext *gContext)
 {
+    int lineWidth = gContext->lineWidth, endWidth = lineEndWidth(gContext);
     SDL_Rect rect = lineDamageRect(points[0].x, points[0].y, points[1].x,
-                                   points[1].y, lineWidth);
+                                   points[1].y, endWidth);
     for (int i = 2; i < npoints; i++) {
         SDL_Rect segment = lineDamageRect(points[i - 1].x, points[i - 1].y,
-                                          points[i].x, points[i].y, lineWidth);
+                                          points[i].x, points[i].y, endWidth);
         unionRect(&rect, &segment, &rect);
     }
+    if (lineWidth < 1 || gContext->joinStyle != JoinMiter || npoints < 3)
+        return rect;
+    double firstX = 0, firstY = 0, lastX = 0, lastY = 0;
+    for (int i = 1; i < npoints; i++) {
+        double x = (double) points[i].x - points[i - 1].x;
+        double y = (double) points[i].y - points[i - 1].y;
+        if (x == 0 && y == 0)
+            continue;
+        if (lastX == 0 && lastY == 0) {
+            firstX = x;
+            firstY = y;
+        } else {
+            addMiterDamage(&rect, points[i - 1], lastX, lastY, x, y, lineWidth);
+        }
+        lastX = x;
+        lastY = y;
+    }
+    if ((lastX != 0 || lastY != 0) && points[0].x == points[npoints - 1].x &&
+        points[0].y == points[npoints - 1].y)
+        addMiterDamage(&rect, points[0], lastX, lastY, firstX, firstY,
+                       lineWidth);
     return rect;
 }
 
@@ -3299,19 +3352,10 @@ static Bool shouldUsePathArc(Drawable d,
                              unsigned int width,
                              unsigned int height)
 {
-    GraphicContext *gContext = GET_GC(gc);
-
-    if (!arcPointLoopCanPaint(gContext, d))
-        return True;
-    /* Stroke path handles wide lines and dashing; the legacy point-spray loop
-     * draws disconnected dots for wide arcs and ignores LineOnOffDash /
-     * LineDoubleDash entirely.
-     */
-    if (gContext->lineWidth > 1)
-        return True;
-    if (gContext->lineStyle != LineSolid)
-        return True;
-    return width >= 16 || height >= 16;
+    const GraphicContext *gContext = GET_GC(gc);
+    /* The legacy point loop paints one plain color and has no dashes. */
+    return !arcPointLoopCanPaint(gContext, d) ||
+           gContext->lineStyle != LineSolid || width >= 16 || height >= 16;
 }
 
 /* Stroke one primitive: a pixel its segments share is painted once, except that
@@ -4599,77 +4643,9 @@ static double flatArcPosition(int angle, Bool vertical, double radius)
     return negative ? -at : at;
 }
 
-/* Wide flattened arc: the stretch of the axis the sweep passes over, with the
- * GC's caps on the ends of a partial sweep. Rows run across the line; a pixel
- * is inside when its integer coordinate is in the half-open extent.
- */
-static Bool drawFlatWideArc(SDL_Renderer *renderer,
-                            Drawable d,
-                            GC gc,
-                            int x,
-                            int y,
-                            int size,
-                            Bool vertical,
-                            int first,
-                            int last,
-                            Bool clockwise)
-{
-    const int quadrant = 90 * 64;
-    GraphicContext *gContext = GET_GC(gc);
-    double radius = size / 2.0, half = gContext->lineWidth / 2.0;
-    double low = radius, high = -radius;
-    for (int angle = first;;) {
-        double at = flatArcPosition(angle, vertical, radius);
-        low = fmin(low, at);
-        high = fmax(high, at);
-        if (angle == last)
-            break;
-        int next = (angle / quadrant + 1) * quadrant;
-        angle = next < last ? next : last;
-    }
-
-    int cap = last - first < 4 * quadrant ? gContext->capStyle : CapButt;
-    double start = flatArcPosition(clockwise ? last : first, vertical, radius);
-    double end = flatArcPosition(clockwise ? first : last, vertical, radius);
-    double outward = end < start ? -1.0 : 1.0;
-    int row = (int) ceil(-half), rows = (int) ceil(half) - row;
-    if (cap != CapRound) {
-        if (cap == CapProjecting) {
-            start -= outward * half;
-            end += outward * half;
-            low = fmin(low, fmin(start, end));
-            high = fmax(high, fmax(start, end));
-        }
-        int from = (int) ceil(low + radius);
-        int length = (int) ceil(high + radius) - from;
-        SDL_Rect bar = vertical ? (SDL_Rect) {x + row, y + from, rows, length}
-                                : (SDL_Rect) {x + from, y + row, length, rows};
-        return length <= 0 || fillRectsWithStyle(renderer, gc, d, &bar, 1);
-    }
-
-    SDL_Rect *spans = malloc((size_t) rows * sizeof(*spans));
-    if (!spans)
-        return False;
-    int count = 0;
-    for (int i = 0; i < rows; i++) {
-        double across = row + i;
-        double reach = sqrt(fmax(0.0, half * half - across * across));
-        double tail = start - outward * reach, tip = end + outward * reach;
-        int from = (int) ceil(fmin(low, fmin(tail, tip)) + radius);
-        int length = (int) ceil(fmax(high, fmax(tail, tip)) + radius) - from;
-        if (length > 0)
-            spans[count++] =
-                vertical ? (SDL_Rect) {x + row + i, y + from, 1, length}
-                         : (SDL_Rect) {x + from, y + row + i, length, 1};
-    }
-    Bool ok = count == 0 || fillRectsWithStyle(renderer, gc, d, spans, count);
-    free(spans);
-    return ok;
-}
-
-/* Dashed flattened arc: stroke the axis as a polyline that follows the sweep,
- * so the dashes start at the arc's first angle and carry on where it doubles
- * back.
+/* Thin dashed flattened arc: stroke the axis as a polyline that follows the
+ * sweep, so the dashes start at the arc's first angle and carry on where it
+ * doubles back.
  */
 static Bool drawFlatDashedArc(SDL_Renderer *renderer,
                               Drawable d,
@@ -4703,7 +4679,7 @@ static Bool drawFlatDashedArc(SDL_Renderer *renderer,
     }
 
     const GraphicContext *gContext = GET_GC(gc);
-    if (gContext->lineWidth == 0 && gContext->lineStyle == LineOnOffDash) {
+    if (gContext->lineStyle == LineOnOffDash) {
         SDL_Point pixels[4];
         for (int i = 0; i < count; i++) {
             int at = (int) lround(points[i]);
@@ -4726,7 +4702,7 @@ static Bool drawFlatDashedArc(SDL_Renderer *renderer,
     return ok;
 }
 
-/* An arc with a zero width or height is a segment of its axis. */
+/* A thin arc with a zero width or height is a segment of its axis. */
 static Bool drawFlatArc(SDL_Renderer *renderer,
                         Drawable d,
                         GC gc,
@@ -4752,9 +4728,6 @@ static Bool drawFlatArc(SDL_Renderer *renderer,
         size > 0 && first != last)
         return drawFlatDashedArc(renderer, d, gc, x, y, size, vertical, first,
                                  last, angle2 < 0);
-    if (gContext->lineWidth > 0)
-        return drawFlatWideArc(renderer, d, gc, x, y, size, vertical, first,
-                               last, angle2 < 0);
 
     int low, high;
     if (size == 0 ||
@@ -4768,13 +4741,10 @@ static Bool drawFlatArc(SDL_Renderer *renderer,
 static int drawArcOnRenderer(SDL_Renderer *renderer,
                              Drawable d,
                              GC gc,
-                             int x,
-                             int y,
-                             unsigned int width,
-                             unsigned int height,
-                             int angle1,
-                             int angle2)
+                             const XArc *arc)
 {
+    int x = arc->x, y = arc->y, angle1 = arc->angle1, angle2 = arc->angle2;
+    unsigned int width = arc->width, height = arc->height;
     if (width == 0 || height == 0)
         return drawFlatArc(renderer, d, gc, x, y, width, height, angle1,
                            angle2);
@@ -4811,42 +4781,37 @@ static int drawArcOnRenderer(SDL_Renderer *renderer,
     return fillRectsWithPixel(renderer, gc, d, points, steps + 1, gContext);
 }
 
-int XDrawArc(Display *display,
-             Drawable d,
-             GC gc,
-             int x,
-             int y,
-             unsigned int width,
-             unsigned int height,
-             int angle1,
-             int angle2)
+static Bool drawThinArcs(SDL_Renderer *renderer,
+                         Drawable d,
+                         GC gc,
+                         const XArc *arcs,
+                         int n_arcs)
 {
-    // https://tronche.com/gui/x/xlib/graphics/drawing/XDrawArc.html
-    SET_X_SERVER_REQUEST(display, X_PolyArc);
-    TYPE_CHECK(d, DRAWABLE, display, 0);
-    if (!gc) {
-        handleError(0, display, None, 0, BadGC, 0);
-        return 0;
+    /* Separate arcs are independent primitives. In particular overlapping
+     * arcs must each apply a non-idempotent raster operation such as XOR. */
+    Bool canBatchPath = gcIsPlainCopy(GET_GC(gc), d);
+    for (int i = 0; canBatchPath && i < n_arcs; i++) {
+        canBatchPath = arcs[i].width && arcs[i].height &&
+                       shouldUsePathArc(d, gc, arcs[i].width, arcs[i].height);
     }
-    SDL_Renderer *renderer;
-    GET_RENDERER(d, renderer);
-    if (!renderer) {
-        handleError(0, display, d, 0, BadDrawable, 0);
-        return 0;
+    Path path;
+    if (canBatchPath && pathInit(&path)) {
+        Bool ok = True;
+        for (int i = 0; ok && i < n_arcs; i++) {
+            ok = appendXArcPath(&path, arcs[i].x, arcs[i].y, arcs[i].width,
+                                arcs[i].height, arcs[i].angle1, arcs[i].angle2,
+                                -1);
+        }
+        ok = ok && rasterStrokePathOnRenderer(renderer, d, gc, &path);
+        pathFree(&path);
+        if (ok)
+            return True;
     }
-    if (!tileFillUsable(display, d, gc))
-        return 0;
-    SDL_Rect arcBbox = arcDamageRect(x, y, width, height, arcStrokePad(gc));
-    ShapeGuard sg;
-    shapeGuardBegin(&sg, d, renderer, &arcBbox);
-    int result =
-        drawArcOnRenderer(renderer, d, gc, x, y, width, height, angle1, angle2);
-    shapeGuardEnd(&sg);
-    if (result)
-        presentDrawableRectIfVisible(d, &arcBbox);
-    else
-        handleError(0, display, d, 0, BadAlloc, 0);
-    return result;
+    for (int i = 0; i < n_arcs; i++) {
+        if (!drawArcOnRenderer(renderer, d, gc, &arcs[i]))
+            return False;
+    }
+    return True;
 }
 
 int XDrawArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
@@ -4868,50 +4833,47 @@ int XDrawArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
     }
     if (!tileFillUsable(display, d, gc))
         return 0;
-    SDL_Rect arcsBbox = arcsUnionBbox(arcs, n_arcs, arcStrokePad(gc));
-    ShapeGuard sg;
-    shapeGuardBegin(&sg, d, renderer, &arcsBbox);
-    /* Separate arcs are independent primitives. In particular overlapping
-     * arcs must each apply a non-idempotent raster operation such as XOR. */
-    Bool canBatchPath = gcIsPlainCopy(GET_GC(gc), d);
-    for (int i = 0; i < n_arcs; i++) {
-        if (arcs[i].width == 0 || arcs[i].height == 0 ||
-            !shouldUsePathArc(d, gc, arcs[i].width, arcs[i].height)) {
-            canBatchPath = False;
+    int64_t pad = arcStrokePad(gc);
+    /* Arcs that join can have a miter, 5.2 widths long at 11 degrees. */
+    for (int i = 0; i < n_arcs && n_arcs > 1; i++) {
+        if (GET_GC(gc)->lineWidth > 0 && GET_GC(gc)->joinStyle == JoinMiter &&
+            abs(arcs[i].angle2) < 360 * 64) {
+            pad *= 6;
             break;
         }
     }
-    if (canBatchPath) {
-        Path path;
-        if (pathInit(&path)) {
-            Bool ok = True;
-            for (int i = 0; ok && i < n_arcs; i++) {
-                ok = appendXArcPath(&path, arcs[i].x, arcs[i].y, arcs[i].width,
-                                    arcs[i].height, arcs[i].angle1,
-                                    arcs[i].angle2, -1);
-            }
-            if (ok)
-                ok = rasterStrokePathOnRenderer(renderer, d, gc, &path);
-            pathFree(&path);
-            if (ok) {
-                shapeGuardEnd(&sg);
-                presentDrawableRectIfVisible(d, &arcsBbox);
-                return 1;
-            }
-        }
-    }
-    for (int i = 0; i < n_arcs; i++) {
-        if (!drawArcOnRenderer(renderer, d, gc, arcs[i].x, arcs[i].y,
-                               arcs[i].width, arcs[i].height, arcs[i].angle1,
-                               arcs[i].angle2)) {
-            shapeGuardEnd(&sg);
-            handleError(0, display, d, 0, BadAlloc, 0);
-            return 0;
-        }
-    }
+    SDL_Rect arcsBbox = arcsUnionBbox(arcs, n_arcs, pad);
+    ShapeGuard sg;
+    shapeGuardBegin(&sg, d, renderer, &arcsBbox);
+    Bool ok = GET_GC(gc)->lineWidth > 0
+                  ? rasterWideArcs(renderer, d, gc, arcs, n_arcs)
+                  : drawThinArcs(renderer, d, gc, arcs, n_arcs);
     shapeGuardEnd(&sg);
     presentDrawableRectIfVisible(d, &arcsBbox);
-    return 1;
+    if (!ok)
+        handleError(0, display, d, 0, BadAlloc, 0);
+    return ok;
+}
+
+int XDrawArc(Display *display,
+             Drawable d,
+             GC gc,
+             int x,
+             int y,
+             unsigned int width,
+             unsigned int height,
+             int angle1,
+             int angle2)
+{
+    // https://tronche.com/gui/x/xlib/graphics/drawing/XDrawArc.html
+    /* The protocol has 16 bits for each of these. */
+    XArc arc = {(short) x,
+                (short) y,
+                (unsigned short) width,
+                (unsigned short) height,
+                (short) angle1,
+                (short) angle2};
+    return XDrawArcs(display, d, gc, &arc, 1);
 }
 
 int XFillArcs(Display *display, Drawable d, GC gc, XArc *arcs, int n_arcs)
@@ -5545,7 +5507,7 @@ int XDrawSegments(Display *display,
     if (!tileFillUsable(display, d, gc))
         return 0;
     SDL_Rect segUnion =
-        segmentsUnionBbox(segments, nsegments, gContext->lineWidth);
+        segmentsUnionBbox(segments, nsegments, lineEndWidth(gContext));
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &segUnion);
 
@@ -5570,7 +5532,7 @@ int XDrawSegments(Display *display,
     }
     free(points);
     shapeGuardEnd(&sg);
-    presentSegmentDamage(d, segments, nsegments, gContext->lineWidth);
+    presentSegmentDamage(d, segments, nsegments, lineEndWidth(gContext));
     if (!ok) {
         handleError(0, display, d, 0, BadAlloc, 0);
         return 0;
@@ -5598,7 +5560,7 @@ int XDrawLine(Display *display,
     GraphicContext *gContext = GET_GC(gc);
     if (!tileFillUsable(display, d, gc))
         return 0;
-    SDL_Rect damage = lineDamageRect(x1, y1, x2, y2, gContext->lineWidth);
+    SDL_Rect damage = lineDamageRect(x1, y1, x2, y2, lineEndWidth(gContext));
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &damage);
     SDL_Point pair[] = {{x1, y1}, {x2, y2}};
@@ -5680,8 +5642,28 @@ int XDrawLines(Display *display,
         free(heapPoints);
         return 0;
     }
-    SDL_Rect lineDamage =
-        polylineDamageRect(sdlPoints, npoints, gContext->lineWidth);
+    SDL_Rect lineDamage = polylineDamageRect(sdlPoints, npoints, gContext);
+
+    /* The start of a closed line that ends in a gap gets a projecting cap. If
+     * the first segment goes straight up, that cap reaches as far below it.
+     */
+    if (gContext->lineWidth > 0 && gContext->lineStyle == LineOnOffDash &&
+        gContext->capStyle == CapProjecting &&
+        sdlPoints[0].x == sdlPoints[npoints - 1].x &&
+        sdlPoints[0].y == sdlPoints[npoints - 1].y) {
+        SDL_Point start = sdlPoints[0];
+        int next = 1;
+        while (next < npoints - 1 && sdlPoints[next].x == start.x &&
+               sdlPoints[next].y == start.y)
+            next++;
+        if (sdlPoints[next].x == start.x && sdlPoints[next].y < start.y) {
+            int64_t below = 2 * (int64_t) start.y - sdlPoints[next].y;
+            SDL_Rect cap =
+                lineDamageRect(start.x, start.y, start.x, clampToInt(below),
+                               gContext->lineWidth);
+            unionRect(&lineDamage, &cap, &lineDamage);
+        }
+    }
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &lineDamage);
     Bool ok = strokePolyline(renderer, d, gc, sdlPoints, npoints, True);

@@ -114,12 +114,12 @@ check-tile-rops-reference: $(OUT)/tests/probe-tile-rops-system $(OUT)/tests/prob
 # Keep the system-Xlib and compat binaries separate. SDL diagnostics go to
 # stderr, so they cannot contaminate a reference run's pixel stream.
 define raster_reference
-$(OUT)/tests/probe-$(1)-system: tests/$(2).c | $(OUT)
+$(OUT)/tests/probe-$(1)-system: tests/$(2).c tests/probe-hash.h | $(OUT)
 	@mkdir -p $$(dir $$@)
 	@echo "  CC      $$< (system X11 $(1))"
 	$$(Q)$$(CC) $$(CFLAGS_EXTRA) $(3) $$< $$$$($$(PKG_CONFIG) --cflags --libs x11) -o $$@
 
-$(OUT)/tests/probe-$(1)-compat: tests/$(2).c $(TARGET)
+$(OUT)/tests/probe-$(1)-compat: tests/$(2).c tests/probe-hash.h $(TARGET)
 	@mkdir -p $$(dir $$@)
 	@echo "  CC      $$< (compat $(1))"
 	$$(Q)$$(CC) $$(CPPFLAGS) $$(FP_CFLAGS) $$(CFLAGS_EXTRA) $(3) $$< \
@@ -165,6 +165,9 @@ $(eval $(call raster_reference,bitmap,test-bitmap-file))
 $(eval $(call raster_reference,draw-gaps,probe-draw-gaps))
 $(eval $(call raster_reference,copy-source,probe-copy-source))
 $(eval $(call raster_reference,clip-mask,probe-clip-mask))
+$(eval $(call raster_reference,wide-dashes,probe-dash))
+$(eval $(call raster_reference,wide-arcs,probe-arc-dash))
+$(eval $(call raster_reference,wide-arc-joins,probe-arc-join))
 
 $(XCB_REFERENCE_BIN): tests/probe-system-xcb.c | $(OUT)
 	@mkdir -p $(dir $@)

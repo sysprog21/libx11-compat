@@ -192,30 +192,6 @@ static Bool appendJoin(Path *out,
     return pathLineTo(out, edgeToX, edgeToY);
 }
 
-/* Generate only the wedge between two butt-ended segments. The segment
- * spans already cover the inner side of the join. */
-Bool pathAppendStrokeJoin(Path *out,
-                          PathPoint a,
-                          PathPoint b,
-                          PathPoint c,
-                          double halfWidth,
-                          int joinStyle)
-{
-    double ax = b.x - a.x, ay = b.y - a.y;
-    double bx = c.x - b.x, by = c.y - b.y;
-    double cross = ax * by - ay * bx;
-    if (cross == 0.0)
-        return True;
-    double al = hypot(ax, ay), bl = hypot(bx, by);
-    double offset = cross < 0.0 ? halfWidth : -halfWidth;
-    double fx = b.x - offset * ay / al, fy = b.y + offset * ax / al;
-    double tx = b.x - offset * by / bl, ty = b.y + offset * bx / bl;
-    return pathMoveTo(out, b.x, b.y) && pathLineTo(out, fx, fy) &&
-           appendJoin(out, b.x, b.y, fx, fy, tx, ty, ax / al, ay / al, bx / bl,
-                      by / bl, halfWidth, joinStyle, True) &&
-           pathClose(out);
-}
-
 Bool pathStrokePolyline(Path *out,
                         const PathPoint *points,
                         size_t count,

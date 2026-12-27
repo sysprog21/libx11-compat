@@ -13462,9 +13462,43 @@ static int test_wake_filter_reinstall(Display *display)
     return 1;
 }
 
-/* A bitmap clip mask counts as it was when set, moves with the clip origin, and
- * goes along with XCopyGC. The pixels of long strokes overlap far beyond what a
- * cover holds apart, and the cap style does not shorten a thin arc.
+/* A flat ellipse at the protocol limit, less a slice too thin for any pixel. By
+ * the X server's arithmetic each half fills both rows, the center pixel of the
+ * first and all of the second, so with GXxor nothing stays. The server itself
+ * overruns a buffer here (see probe-arc-large.c), so it cannot be asked.
+ */
+static int test_extreme_pie(Display *display)
+{
+    enum { SIDE = 12 };
+    Pixmap pixmap =
+        XCreatePixmap(display, DefaultRootWindow(display), SIDE, SIDE, 24);
+    GC gc = XCreateGC(display, pixmap, 0, NULL);
+    XSetArcMode(display, gc, ArcPieSlice);
+    for (int twice = 0; twice < 2; twice++) {
+        XSetFunction(display, gc, GXcopy);
+        clear_drawable(display, pixmap, gc, 0, SIDE, SIDE);
+        XSetForeground(display, gc, 0x123456);
+        XSetFunction(display, gc, twice ? GXxor : GXcopy);
+        XFillArc(display, pixmap, gc, -32767, 2, 65534, 2, 17 * 64, 359 * 64);
+        XImage *image =
+            XGetImage(display, pixmap, 0, 0, SIDE, SIDE, AllPlanes, ZPixmap);
+        CHECK(image, "pie readback failed");
+        for (int y = 0; y < SIDE; y++)
+            for (int x = 0; x < SIDE; x++) {
+                Bool inside = (y == 2 && x == 0) || y == 3;
+                CHECK((XGetPixel(image, x, y) & 0xffffff) ==
+                          (inside && !twice ? 0x123456ul : 0ul),
+                      "an extreme pie slice has wrong pixels");
+            }
+        XDestroyImage(image);
+    }
+    XFreeGC(display, gc);
+    XFreePixmap(display, pixmap);
+    return 1;
+}
+
+/* The pixels of long strokes overlap far beyond what a cover holds apart, and
+ * the cap style does not shorten a thin arc.
  */
 static int test_long_strokes(Display *display)
 {
@@ -13593,6 +13627,9 @@ static int test_clip_keeps_pixels(Display *display)
     return 1;
 }
 
+/* A bitmap clip mask counts as it was when set, moves with the clip origin, and
+ * goes along with XCopyGC.
+ */
 static int test_clip_mask(Display *display)
 {
     Window root = DefaultRootWindow(display);
@@ -17470,6 +17507,98 @@ static int test_kept_pixels(Display *display)
     return 1;
 }
 
+/* What a line paints past its points, a miter tip or the long cap of a dash,
+ * must stay inside the shape of the window.
+ */
+static int test_shape_line_tips(Display *display)
+{
+    XSetWindowAttributes attributes = {.override_redirect = True};
+    Window parent =
+        XCreateWindow(display, DefaultRootWindow(display), 0, 0, 80, 80, 0,
+                      CopyFromParent, InputOutput, CopyFromParent,
+                      CWOverrideRedirect | CWBackPixel, &attributes);
+    Window window =
+        XCreateWindow(display, parent, 0, 0, 80, 80, 0, CopyFromParent,
+                      InputOutput, CopyFromParent, CWBackPixel, &attributes);
+    CHECK(parent != None && window != None, "shape line: no windows");
+    XMapWindow(display, window);
+    XMapWindow(display, parent);
+    GC gc = XCreateGC(display, window, 0, NULL);
+    CHECK(gc != NULL, "shape line: no GC");
+    XSetForeground(display, gc, 0xffffff);
+    XSetBackground(display, gc, 0xffffff);
+
+    static const struct {
+        XPoint points[4];
+        int count, width, line, cap, rows;
+        const char *failure;
+    } cases[] = {
+        {{{37, 5}, {45, 42}, {53, 5}},
+         3,
+         8,
+         LineSolid,
+         CapButt,
+         50,
+         "shape line: miter tip escaped the shape"},
+        {{{20, 10}, {22, 20}, {24, 10}},
+         3,
+         1,
+         LineSolid,
+         CapButt,
+         22,
+         "shape line: thin miter tip escaped the shape"},
+        {{{30, 30}, {20, 40}},
+         2,
+         10,
+         LineSolid,
+         CapProjecting,
+         46,
+         "shape line: projecting cap escaped the shape"},
+        {{{45, 42}, {37, 5}, {53, 5}, {45, 42}},
+         4,
+         8,
+         LineDoubleDash,
+         CapButt,
+         50,
+         "shape line: closing miter tip escaped the shape"},
+        {{{20, 25}, {20, 8}, {35, 12}, {20, 25}},
+         4,
+         4,
+         LineOnOffDash,
+         CapProjecting,
+         32,
+         "shape line: long cap escaped the shape"},
+    };
+    static const char dashes[] = {3, 2};
+    XSetDashes(display, gc, 0, dashes, 2);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        XRectangle shape = {0, 0, 80, (unsigned short) cases[i].rows};
+        XShapeCombineRectangles(display, window, ShapeBounding, 0, 0, &shape, 1,
+                                ShapeSet, Unsorted);
+        XClearWindow(display, parent);
+        XClearWindow(display, window);
+        XSetLineAttributes(display, gc, (unsigned) cases[i].width,
+                           cases[i].line, cases[i].cap, JoinMiter);
+        XDrawLines(display, window, gc, (XPoint *) cases[i].points,
+                   cases[i].count, CoordModeOrigin);
+        XSync(display, False);
+        XImage *image =
+            XGetImage(display, parent, 0, 0, 80, 80, AllPlanes, ZPixmap);
+        CHECK(image != NULL, "shape line: XGetImage failed");
+        int painted[2] = {0, 0}; /* inside the shape and outside */
+        for (int y = 0; y < 80; y++)
+            for (int x = 0; x < 80; x++)
+                painted[y >= cases[i].rows] +=
+                    (XGetPixel(image, x, y) & 0xffffff) != 0;
+        XDestroyImage(image);
+        CHECK(painted[0] > 0, "shape line: nothing drawn");
+        CHECK(painted[1] == 0, cases[i].failure);
+    }
+    XFreeGC(display, gc);
+    XDestroyWindow(display, parent);
+    return 1;
+}
+
 /* The X server takes no depth it does not offer, and none for InputOnly. */
 static int test_window_depths(Display *display)
 {
@@ -19192,6 +19321,7 @@ int main(void)
     run_test("wide_clip_mask", test_wide_clip_mask);
     run_test("clip_keeps_pixels", test_clip_keeps_pixels);
     run_test("long_strokes", test_long_strokes);
+    run_test("extreme_pie", test_extreme_pie);
     run_test("copy_source_region", test_copy_source_region);
     run_test("wake_pipe", test_wake_pipe);
     run_test("wake_filter_reinstall", test_wake_filter_reinstall);
@@ -19203,6 +19333,7 @@ int main(void)
     run_test("defaults", test_defaults);
     run_test("shape_mask", test_shape_mask);
     run_test("shape_mask_intersection", test_shape_mask_intersection);
+    run_test("shape_line_tips", test_shape_line_tips);
     run_test("kept_pixels", test_kept_pixels);
     run_test("window_depths", test_window_depths);
     run_test("shape_combine_ops", test_shape_combine_ops);
