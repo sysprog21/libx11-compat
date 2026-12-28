@@ -2317,8 +2317,8 @@ jobs:
   # Motif/xwpe clones, and the Emscripten port cache are cached, so only
   # first-party sources rebuild per run. check-wasm-* skip cleanly without emcc;
   # here emcc is present so they actually run. MOTIF_BUILD_PKGS supplies the host
-  # autotools (pixman autogen.sh) and bison/flex (Motif clone); node (the runtime
-  # compile smoke) is preinstalled on the runner.
+  # autotools (Motif and xwpe) and bison/flex (Motif); node (the runtime compile
+  # smoke) is preinstalled on the runner.
   wasm:
     name: wasm (${{ matrix.name }})
     runs-on: ubuntu-24.04
