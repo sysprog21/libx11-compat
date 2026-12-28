@@ -28,19 +28,17 @@ ifeq ($(WASM),1)
 # deterministic sysroot paths pinned in mk/config.mk, never host pkg-config, so
 # no host pixman can leak into a wasm compile or link line.
 #
-# Fetch-and-verify mirrors mk/font-data.mk: every source (the mirror or a local
+# Fetch-and-verify mirrors mk/font-data.mk: every source (a mirror or a local
 # PIXMAN_WASM_TARBALL) must match the pinned digest or it is rejected. The source
-# is pixman's freedesktop GitLab archive. 0.42.2 is the last pixman release with
-# an autotools build; 0.44+ is meson-only, which emconfigure does not drive. The
-# GitLab archive is the git tree, so it carries configure.ac but no generated
-# configure; the build recipe runs autogen.sh first, which needs host autotools
-# (autoconf/automake/libtool). The pinned digest is that archive's, not the
-# cairographics release tarball's (different bytes).
+# is the upstream release tarball, which ships a generated configure. 0.42.2 is
+# the last pixman release with an autotools build; 0.43+ is meson-only, which
+# emconfigure does not drive.
 WASM_DEP_DIR := $(OUT)/wasm-deps
-PIXMAN_WASM_SHA256 := 4191a5084bae000a61e3513b06027b6f8f559d17d61769ed9de27dfb0cec8699
+PIXMAN_WASM_SHA256 := ea1480efada2fd948bc75366f7c349e1c96d3297d09a3fe62626e38e234a625e
 PIXMAN_WASM_URLS ?= \
-    https://gitlab.freedesktop.org/pixman/pixman/-/archive/pixman-$(PIXMAN_VERSION)/pixman-pixman-$(PIXMAN_VERSION).tar.gz \
-    https://gitlab.com/freedesktop-sdk/mirrors/freedesktop/pixman/pixman/-/archive/pixman-$(PIXMAN_VERSION)/pixman-pixman-$(PIXMAN_VERSION).tar.gz
+    https://www.cairographics.org/releases/pixman-$(PIXMAN_VERSION).tar.gz \
+    https://www.x.org/releases/individual/lib/pixman-$(PIXMAN_VERSION).tar.gz \
+    https://mirrors.ircam.fr/pub/x.org/individual/lib/pixman-$(PIXMAN_VERSION).tar.gz
 # Offline or air-gapped build: pass PIXMAN_WASM_TARBALL=/path/to/pixman.tar.gz
 # to skip the network fetch. It is digest-checked like any mirror.
 PIXMAN_WASM_TARBALL ?=
@@ -84,10 +82,9 @@ $(PIXMAN_WASM_CACHE): mk/wasm-deps.mk | $(WASM_DEP_DIR)
 	@mv "$@.tmp" "$@"
 
 # Cross-build static pixman into the sysroot. strip-components=1 normalizes the
-# archive's top-level directory name into one source dir. autogen.sh with
-# NOCONFIGURE=1 generates configure from configure.ac; emconfigure then
-# cross-configures it. The SUBDIRS=pixman override builds and installs only the
-# library (plus the .pc), skipping pixman's test and demo programs.
+# archive's top-level directory name into one source dir. The SUBDIRS=pixman
+# override builds and installs only the library (plus the .pc), skipping pixman's
+# test and demo programs.
 # Depend on this fragment so a change to the version, digest, mirror, or
 # configure flags restages pixman instead of reporting nothing to do.
 $(WASM_PIXMAN_LIB): $(PIXMAN_WASM_CACHE) mk/wasm-deps.mk
@@ -95,16 +92,13 @@ $(WASM_PIXMAN_LIB): $(PIXMAN_WASM_CACHE) mk/wasm-deps.mk
 	$(Q)rm -rf $(PIXMAN_WASM_SRC) && mkdir -p $(PIXMAN_WASM_SRC)
 	$(Q)tar xzf $< -C $(PIXMAN_WASM_SRC) --strip-components=1
 	$(Q)cd $(PIXMAN_WASM_SRC) && \
-	    { NOCONFIGURE=1 ./autogen.sh >autogen.log 2>&1 || \
-	      { echo "  FAIL    pixman autogen.sh (need host autoconf/automake/libtool)" >&2; \
-	        tail -30 autogen.log >&2; exit 1; }; } && \
-	    { emconfigure ./configure \
+	    emconfigure ./configure \
 	    --host=wasm32-unknown-emscripten --prefix=$(WASM_SYSROOT) \
 	    --enable-static --disable-shared \
 	    --disable-mmx --disable-sse2 --disable-ssse3 --disable-vmx \
 	    --disable-arm-simd --disable-neon \
 	    --disable-gtk --disable-libpng --disable-openmp CFLAGS="-O2" >configure.log 2>&1 || \
-	      { echo "  FAIL    pixman configure" >&2; tail -30 configure.log >&2; exit 1; }; }
+	    { echo "  FAIL    pixman configure" >&2; tail -30 configure.log >&2; exit 1; }
 	$(Q)emmake make -C $(PIXMAN_WASM_SRC) SUBDIRS=pixman install \
 	    >$(PIXMAN_WASM_SRC)/build.log 2>&1 || \
 	    { echo "  FAIL    pixman build" >&2; tail -30 $(PIXMAN_WASM_SRC)/build.log >&2; exit 1; }
@@ -581,17 +575,26 @@ check-wasm-paint:
 	node scripts/wasm-paint-check.mjs $(OUT) $(WASM_PAINT_APPS)
 
 # Report the wasm toolchain prerequisites and pixman staging status, so a
-# missing tool (emcc/emar, host autotools for the pixman cross-build, node for
-# the runtime smoke) is an explicit diagnostic rather than a surprise failure
-# mid-build. Emscripten 3.1.45+ is the tested floor: older releases predate some
-# ASYNCIFY/-flto flag semantics the leg relies on.
+# missing tool (emcc/emar, node for the runtime smoke, host autotools for the
+# Motif and xwpe legs) is an explicit diagnostic rather than a surprise failure
+# mid-build. Homebrew installs libtoolize as glibtoolize. Emscripten 3.1.45+ is
+# the tested floor: older releases predate some ASYNCIFY/-flto flag semantics the
+# leg relies on.
 .PHONY: check-wasm-prereqs
 ## Report WebAssembly toolchain prerequisites and pixman staging status
 check-wasm-prereqs:
 	@echo "WebAssembly toolchain (tested emcc floor: 3.1.45):"
-	@for t in emcc emar node file curl autoreconf automake libtool; do \
+	@for t in emcc emar node file curl; do \
 	    if command -v $$t >/dev/null 2>&1; then \
 	        printf '  %-11s %s\n' "$$t" "`command -v $$t`"; \
+	    else \
+	        printf '  %-11s MISSING\n' "$$t"; \
+	    fi; \
+	done
+	@echo "Host autotools (Motif and xwpe legs only):"
+	@for t in autoreconf automake libtoolize; do \
+	    if p=`command -v $$t || command -v g$$t`; then \
+	        printf '  %-11s %s\n' "$$t" "$$p"; \
 	    else \
 	        printf '  %-11s MISSING\n' "$$t"; \
 	    fi; \
@@ -602,13 +605,13 @@ check-wasm-prereqs:
 	elif [ -n "$(PIXMAN_WASM_TARBALL)" ]; then \
 	    echo "  pixman:     offline tarball set (PIXMAN_WASM_TARBALL)"; \
 	else \
-	    echo "  pixman:     will fetch pixman-$(PIXMAN_VERSION) from the mirror"; \
+	    echo "  pixman:     will fetch pixman-$(PIXMAN_VERSION) from a mirror"; \
 	fi
 
 # One-command coverage of every wasm smoke. Each target skips cleanly without
 # emcc, so this stays green on a toolchain-free CI. Not folded into the default
-# `check`: the example smoke fetches/builds pixman (network plus host autotools),
-# which the base test gate must not require. check-wasm-motif (mk/wasm-motif.mk)
+# `check`: the example smoke fetches and builds pixman (network access), which
+# the base test gate must not require. check-wasm-motif (mk/wasm-motif.mk)
 # is a heavier separate build, so it stays out of the aggregate; run it alongside
 # in CI.
 #
