@@ -20,6 +20,34 @@
 #include "mac-live-resize.h"
 #include "path/raster.h"
 #include "timeline.h"
+#include "render-stats.h"
+
+/* Every read back from a renderer and every texture made from a surface in this
+ * file is counted, so that budgets can assert on them.
+ */
+static inline int countedRenderReadPixels(SDL_Renderer *renderer,
+                                          const SDL_Rect *rect,
+                                          Uint32 format,
+                                          void *pixels,
+                                          int pitch)
+{
+    renderStatsCountRead(renderer, rect, format);
+    return SDL_RenderReadPixels(renderer, rect, format, pixels, pitch);
+}
+
+static inline SDL_Texture *countedCreateTexture(SDL_Renderer *renderer,
+                                                SDL_Surface *surface)
+{
+    SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, surface);
+    if (texture)
+        renderStatsAdd(RENDER_STAT_TEXTURES, 1);
+    return texture;
+}
+
+#undef SDL_RenderReadPixels
+#undef SDL_CreateTextureFromSurface
+#define SDL_RenderReadPixels countedRenderReadPixels
+#define SDL_CreateTextureFromSurface countedCreateTexture
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -2429,6 +2457,8 @@ void markPixmapReadbackDirty(Drawable drawable)
         pixmap->readbackDirty = True;
         atomic_fetch_add_explicit(&pixmap->writeSerial, 1,
                                   memory_order_relaxed);
+        SDL_FreeSurface(pixmap->tileArgb);
+        pixmap->tileArgb = NULL;
 
         /* The stipple stamp is derived from this content; drop it so a later
          * fill rebuilds it from the changed pixels.
@@ -2439,7 +2469,11 @@ void markPixmapReadbackDirty(Drawable drawable)
 
 void freePixmapReadback(PixmapStruct *pixmap)
 {
-    if (!pixmap || !pixmap->readback)
+    if (!pixmap)
+        return;
+    SDL_FreeSurface(pixmap->tileArgb);
+    pixmap->tileArgb = NULL;
+    if (!pixmap->readback)
         return;
     SDL_FreeSurface(pixmap->readback);
     pixmap->readback = NULL;
@@ -3732,6 +3766,29 @@ static void rasterOpBufferRect(Uint32 *pixels,
     }
 }
 
+/* The bounding box of rects cut to limit, and how many pixels they cover, which
+ * is zero when none are inside it.
+ */
+static int64_t rasterOpBounds(const SDL_Rect *rects,
+                              int count,
+                              const SDL_Rect *limit,
+                              SDL_Rect *area)
+{
+    int64_t covered = 0;
+    *area = (SDL_Rect) {0};
+    for (int i = 0; i < count; i++) {
+        SDL_Rect r;
+        if (!SDL_IntersectRect(&rects[i], limit, &r))
+            continue;
+        if (covered == 0)
+            *area = r;
+        else
+            unionRect(area, &r, area);
+        covered += (int64_t) r.w * r.h;
+    }
+    return covered;
+}
+
 /* Combine rects, in order, with the target. Neighboring rects (the spans of a
  * glyph or a polygon) share one readback and one upload of their bounding box;
  * a list spread over mostly untouched pixels is split in half until it is not.
@@ -3742,7 +3799,7 @@ static Bool rasterOpRects(SDL_Renderer *renderer,
                           const RasterOp *op,
                           const TileSource *tile)
 {
-    enum { BATCH_SLACK = 16384 };
+    enum { BATCH_SLACK = 16384, BATCH_SMALL_BOX = 1 << 20 };
     if (!renderer || rasterOpIsNoop(op))
         return True;
     SDL_Rect limit, onTarget;
@@ -3751,24 +3808,30 @@ static Bool rasterOpRects(SDL_Renderer *renderer,
     SDL_Point shift = {onTarget.x - limit.x, onTarget.y - limit.y};
 
     SDL_Rect area = {0};
-    int64_t covered = 0;
-    for (int i = 0; i < count; i++) {
-        SDL_Rect r;
-        if (!SDL_IntersectRect(&rects[i], &limit, &r))
-            continue;
-        if (covered == 0)
-            area = r;
-        else
-            unionRect(&area, &r, &area);
-        covered += (int64_t) r.w * r.h;
-    }
+    int64_t covered = rasterOpBounds(rects, count, &limit, &area);
     if (covered == 0)
         return True;
-    if (count > 1 && (int64_t) area.w * area.h > 4 * covered + BATCH_SLACK) {
+
+    /* Sparse rects are read in two halves. In a small box that is skipped when
+     * the halves would read no less: the outline of a circle is sparse in its
+     * box, yet its halves are boxes about as large as the whole, and a second
+     * read would cost a call for nothing. A large box is always split, since
+     * rects in no spatial order only shrink after several halvings.
+     */
+    const int64_t boxPixels = (int64_t) area.w * area.h;
+    if (count > 1 && boxPixels > 4 * covered + BATCH_SLACK) {
         int half = count / 2;
-        Bool ok = rasterOpRects(renderer, rects, half, op, tile);
-        return rasterOpRects(renderer, rects + half, count - half, op, tile) &&
-               ok;
+        SDL_Rect first, second;
+        rasterOpBounds(rects, half, &limit, &first);
+        rasterOpBounds(rects + half, count - half, &limit, &second);
+        if (boxPixels > BATCH_SMALL_BOX ||
+            (int64_t) first.w * first.h + (int64_t) second.w * second.h <
+                boxPixels * 3 / 4) {
+            Bool ok = rasterOpRects(renderer, rects, half, op, tile);
+            return rasterOpRects(renderer, rects + half, count - half, op,
+                                 tile) &&
+                   ok;
+        }
     }
 
     /* Keep the pitch within SDL's int argument and the buffer within size_t. */
@@ -4401,16 +4464,16 @@ int XFillPolygon(Display *display,
      * allocate unbounded spans.
      */
     int dw = 0, dh = 0;
+    SpanList spans = {0};
+    int result = 1;
     Bool usable = tileFillUsable(display, d, gc);
     if (!usable || !getDrawableSize(d, &dw, &dh) || dw <= 0 || dh <= 0) {
-        shapeGuardEnd(&sg);
-        free(crossings);
-        free(heapPoints);
-        return usable;
+        result = usable;
+        goto done;
     }
     int scanMinY = minY < 0 ? 0 : minY;
     int scanMaxY = maxY > dh - 1 ? dh - 1 : maxY;
-    SpanList spans = {.clipX2 = dw - 1};
+    spans.clipX2 = dw - 1;
     for (int y = scanMinY; y <= scanMaxY; y++) {
         /* X's polygon scan conversion samples integer scanlines and uses the
          * upper-inclusive, lower-exclusive edge rule.
@@ -4476,21 +4539,23 @@ int XFillPolygon(Display *display,
     }
 
     /* A truncated span list must not be painted: it would be a partial polygon.
-     * Report the failure instead.
+     * Report the failure instead, once everything is released.
      */
-    Bool spanFailure =
-        spans.failed ||
+    if (spans.failed ||
         (spans.count > 0 &&
-         !fillRectsWithStyle(renderer, gc, d, spans.rects, (int) spans.count));
+         !fillRectsWithStyle(renderer, gc, d, spans.rects, (int) spans.count)))
+        result = -1;
+
+done:
     free(spans.rects);
     shapeGuardEnd(&sg);
     free(crossings);
     free(heapPoints);
-    if (spanFailure) {
+    if (result < 0) {
         handleError(0, display, d, 0, BadAlloc, 0);
         return 0;
     }
-    return 1;
+    return result;
 }
 
 static int fillArcOnRenderer(SDL_Renderer *renderer,
@@ -6406,36 +6471,67 @@ static TileResult renderTiledRectsImpl(SDL_Renderer *renderer,
         return TILE_PAINTED;
     SDL_Rect full = {0, 0, tw, th};
     Bool cached = (uint64_t) tw * th <= MAX_CACHED_PIXMAP_PIXELS;
-    SDL_Surface *raw =
-        cached ? ensurePixmapReadback(tp) : readPixmapRectUncached(tp, &full);
-    if (!raw)
-        return TILE_FAILED;
-    SDL_Surface *tileSurf =
-        SDL_CreateRGBSurfaceWithFormat(0, tw, th, 32, SDL_PIXELFORMAT_ARGB8888);
-    if (!tileSurf) {
-        if (!cached)
-            SDL_FreeSurface(raw);
-        return TILE_FAILED;
-    }
-    if (raw->w != tw || raw->h != th ||
-        xc_ConvertPixels(tw, th, XC_SURFACE_FMT_ENUM(raw), raw->pixels,
-                         raw->pitch, SDL_PIXELFORMAT_ARGB8888, tileSurf->pixels,
-                         tileSurf->pitch) != 0) {
-        if (!cached)
-            SDL_FreeSurface(raw);
-        SDL_FreeSurface(tileSurf);
-        return TILE_FAILED;
-    }
-    if (!cached)
-        SDL_FreeSurface(raw);
 
-    /* The upper byte is an X pixel plane only on depth-32 pixmaps. */
+    /* A tile that is not the destination and is small enough to be cached is
+     * converted once and kept on its pixmap. Any other tile is converted for
+     * this request alone: a destination tile is overwritten by the fill.
+     */
+    Bool keep = cached && tp != GET_PIXMAP_STRUCT(d);
+    SDL_Surface *tileSurf = NULL;
+    Bool owned = True;
+    if (keep && tp->tileArgb &&
+        tp->tileArgbSerial ==
+            atomic_load_explicit(&tp->writeSerial, memory_order_relaxed)) {
+        tileSurf = tp->tileArgb;
+        owned = False;
+    }
+    if (!tileSurf) {
+        /* The serial from before the read, so that a write that lands while
+         * this converts leaves the kept copy stale, not current.
+         */
+        uint64_t serialBefore =
+            atomic_load_explicit(&tp->writeSerial, memory_order_relaxed);
+        SDL_Surface *raw = cached ? ensurePixmapReadback(tp)
+                                  : readPixmapRectUncached(tp, &full);
+        if (!raw)
+            return TILE_FAILED;
+        tileSurf = SDL_CreateRGBSurfaceWithFormat(0, tw, th, 32,
+                                                  SDL_PIXELFORMAT_ARGB8888);
+        if (!tileSurf) {
+            if (!cached)
+                SDL_FreeSurface(raw);
+            return TILE_FAILED;
+        }
+        renderStatsAdd(RENDER_STAT_TILE_SNAPSHOTS, 1);
+        if (raw->w != tw || raw->h != th ||
+            xc_ConvertPixels(tw, th, XC_SURFACE_FMT_ENUM(raw), raw->pixels,
+                             raw->pitch, SDL_PIXELFORMAT_ARGB8888,
+                             tileSurf->pixels, tileSurf->pitch) != 0) {
+            if (!cached)
+                SDL_FreeSurface(raw);
+            SDL_FreeSurface(tileSurf);
+            return TILE_FAILED;
+        }
+        if (!cached)
+            SDL_FreeSurface(raw);
+
+        /* The upper byte is an X pixel plane only on depth-32 pixmaps. */
+        if (tp->depth != 32) {
+            int alphaPitch = tileSurf->pitch / 4;
+            Uint32 *alphaPixels = tileSurf->pixels;
+            for (int y = 0; y < th; y++)
+                for (int x = 0; x < tw; x++)
+                    alphaPixels[(size_t) y * alphaPitch + x] |= 0xff000000u;
+        }
+        if (keep) {
+            SDL_FreeSurface(tp->tileArgb);
+            tp->tileArgb = tileSurf;
+            tp->tileArgbSerial = serialBefore;
+            owned = False;
+        }
+    }
     int pitchPixels = tileSurf->pitch / 4;
     Uint32 *tpx = tileSurf->pixels;
-    if (tp->depth != 32)
-        for (int y = 0; y < th; y++)
-            for (int x = 0; x < tw; x++)
-                tpx[(size_t) y * pitchPixels + x] |= 0xff000000u;
 
     TileFillCtx ctx = {
         .op = rasterOpFor(gContext, d),
@@ -6489,7 +6585,8 @@ static TileResult renderTiledRectsImpl(SDL_Renderer *renderer,
     Bool ok = tileFill(renderer, gc, d, rects, count, &ctx);
     if (stamp)
         SDL_DestroyTexture(stamp);
-    SDL_FreeSurface(tileSurf);
+    if (owned)
+        SDL_FreeSurface(tileSurf);
     return ok ? TILE_PAINTED : TILE_FAILED;
 }
 

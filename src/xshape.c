@@ -379,9 +379,9 @@ Status XShapeQueryVersion(Display *dpy,
     return 1;
 }
 
-/* Either kind of shape changes what the window and its descendants may draw
- * in: their visible regions are stale, and so is any text recorded as drawn
- * where the shape hid it.
+/* Either kind of shape changes what the window and its descendants may draw in:
+ * their visible regions are stale, and so is any text recorded as drawn where
+ * the shape hid it.
  */
 static void invalidateShapeDependents(Window window)
 {

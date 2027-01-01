@@ -641,9 +641,9 @@ int XSetClipRectangles(register Display *dpy,
             if (!rectangles[i].width || !rectangles[i].height)
                 continue;
             boxes[used++] =
-                (pixman_box32_t){rectangles[i].x, rectangles[i].y,
-                                 rectangles[i].x + rectangles[i].width,
-                                 rectangles[i].y + rectangles[i].height};
+                (pixman_box32_t) {rectangles[i].x, rectangles[i].y,
+                                  rectangles[i].x + rectangles[i].width,
+                                  rectangles[i].y + rectangles[i].height};
         }
         Bool ok = pixman_region32_init_rects(&region, boxes, used);
         free(boxes);

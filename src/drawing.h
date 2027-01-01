@@ -40,6 +40,13 @@ typedef struct PixmapStruct {
     SDL_Surface *readback;
     Bool readbackDirty;
 
+    /* The readback as an ARGB8888 tile, kept by the tiled fill that uses this
+     * pixmap as a tile so that a run of fills converts it once. Good only while
+     * writeSerial still equals tileArgbSerial; dropped with the readback.
+     */
+    SDL_Surface *tileArgb;
+    uint64_t tileArgbSerial;
+
     /* Incremented when X binds this pixmap for drawing, including writes that
      * happen to leave the pixel values unchanged.
      */

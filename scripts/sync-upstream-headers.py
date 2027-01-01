@@ -781,8 +781,13 @@ def upstream_index() -> dict[str, tuple[str, bytes]]:
     return index
 
 
-def upstream_src_index() -> dict[tuple[str, str], tuple[str, bytes]]:
+def upstream_src_index(
+    only_subdir: str | None = None,
+) -> dict[tuple[str, str], tuple[str, bytes]]:
     """Return ``{(subdir, basename): (source_name, content)}`` for src/ files.
+
+    With ``only_subdir``, sources staged elsewhere are skipped before they are
+    downloaded, so restaging one library reads only its own archive.
 
     Iterates per-source so a file's whitelist entry only matches inside the
     tarball it was registered under. libX11 uses the SRC_WHITELIST set;
@@ -798,6 +803,8 @@ def upstream_src_index() -> dict[tuple[str, str], tuple[str, bytes]]:
         if not take_all and not whitelist:
             continue
         subdir = source.get("src_subdir", "src")
+        if only_subdir is not None and subdir != only_subdir:
+            continue
         tarball = download(source["url"], source["sha256"])
         seen: set[str] = set()
         with tarfile.open(tarball, "r:*") as tar:
@@ -972,11 +979,7 @@ def _restage_subdir(staging_root: Path, subdir: str) -> int:
             f"refusing to restage unknown or shared subdir {subdir!r}; "
             f"known per-library subdirs: {sorted(known - {'src'})}"
         )
-    entries = {
-        (sub, rel): payload
-        for (sub, rel), payload in upstream_src_index().items()
-        if sub == subdir
-    }
+    entries = upstream_src_index(subdir)
     if not entries:
         raise SystemExit(f"no staged sources found for subdir {subdir!r}")
     sub_dir = staging_root / subdir

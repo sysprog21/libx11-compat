@@ -32,8 +32,8 @@ typedef struct _GraphicContext {
 
     /* The clip from XSetClipMask, XSetClipRectangles or XSetRegion, in mask
      * coordinates, before the clip origin is applied. Kept as a region so that
-     * a request only intersects it with its own bounds. clipRectanglesSet
-     * tells an empty clip, which hides everything, from none.
+     * a request only intersects it with its own bounds. clipRectanglesSet tells
+     * an empty clip, which hides everything, from none.
      */
     Bool clipRectanglesSet;
     pixman_region32_t clipRegion;

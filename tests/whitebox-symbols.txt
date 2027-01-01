@@ -6,3 +6,4 @@
 # have to remain visible in the shared library. Keep this list minimal; the
 # linker fails those tests loudly if an entry goes missing.
 compatSelfScalingToolkitLoaded
+compatFontClampMetric

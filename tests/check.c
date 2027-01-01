@@ -29,6 +29,7 @@
 #include "display.h"
 #include "events.h"
 #include "font.h"
+#include "render-stats.h"
 #include "gc.h"
 #include "mac-live-resize.h"
 #include "image.h"
@@ -4177,6 +4178,48 @@ static int test_fill_tiled_strokes(Display *display)
     XSetFunction(display, gc, GXcopy);
     XSetFunction(display, refGc, GXcopy);
 
+    /* The tile is converted once for a run of fills, and again after it is
+     * drawn on, when the next fill must show the new pixels.
+     */
+    {
+        unsigned long changed[TILE_H][TILE_W];
+        RenderStatsSnapshot first, second, third;
+        clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST,
+                       STROKE_DEST);
+        XSetFillStyle(display, gc, FillTiled);
+        XSetTSOrigin(display, gc, 0, 0);
+        XSetFunction(display, gc, GXcopy);
+        renderStatsSetEnabled(True);
+        renderStatsSnapshot(&first);
+        XFillRectangle(display, dest, gc, 0, 0, TILE_W * 2, TILE_H * 2);
+        XSync(display, False);
+        renderStatsSnapshot(&second);
+        XFillRectangle(display, dest, gc, TILE_W * 2, 0, TILE_W * 2,
+                       TILE_H * 2);
+        XSync(display, False);
+        renderStatsSnapshot(&third);
+        renderStatsSetEnabled(False);
+        CHECK(renderStatsDelta(&first, &second, RENDER_STAT_TILE_SNAPSHOTS) <=
+                      1 &&
+                  renderStatsDelta(&second, &third,
+                                   RENDER_STAT_TILE_SNAPSHOTS) == 0,
+              "a warm tile was converted again for the next fill");
+
+        CHECK(make_tile(display, tile, tileGc, 90, changed),
+              "changed tile paint");
+        XFillRectangle(display, dest, gc, 0, 0, TILE_W * 2, TILE_H * 2);
+        cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST,
+                          AllPlanes, ZPixmap);
+        CHECK(cross != NULL, "changed tile readback");
+        CHECK((XGetPixel(cross, 1, 1) & 0xFFFFFFul) ==
+                      (tile_expect(changed, 1, 1, 0, 0) & 0xFFFFFFul) &&
+                  (XGetPixel(cross, 5, 4) & 0xFFFFFFul) ==
+                      (tile_expect(changed, 5, 4, 0, 0) & 0xFFFFFFul),
+              "a fill after the tile changed still used the old tile");
+        XDestroyImage(cross);
+        CHECK(make_tile(display, tile, tileGc, 0, tilePx), "tile restore");
+    }
+
     /* A solid wide XOR line applies the plane mask to its entire coverage. */
     clear_drawable(display, dest, gc, 0xFF203040ul, STROKE_DEST, STROKE_DEST);
     XSetFillStyle(display, gc, FillSolid);
@@ -5295,6 +5338,72 @@ static int test_gxxor_self_inverse(Display *display)
     return 1;
 }
 
+/* Sparse XOR rects in no spatial order are read in small batches: four points
+ * at the corners of a large pixmap are four reads of a pixel each, not one of
+ * the whole pixmap. The points are ordered so that neither half of the list is
+ * any smaller than the whole; the box is above the small-box limit, so it is
+ * split regardless. The small-box skip in rasterOpRects is not covered here.
+ */
+static int test_raster_op_sparse_batches(Display *display)
+{
+    enum { SIZE = 2048 };
+    Window root = RootWindow(display, DefaultScreen(display));
+    Pixmap pm = XCreatePixmap(display, root, SIZE, SIZE,
+                              (unsigned) DefaultDepth(display, 0));
+    CHECK(pm != None, "sparse batches: pixmap creation failed");
+    GC gc = XCreateGC(display, pm, 0, NULL);
+    XSetForeground(display, gc, 0xFFFFFFFF);
+    XFillRectangle(display, pm, gc, 0, 0, SIZE, SIZE);
+    XSetFunction(display, gc, GXxor);
+    XSetForeground(display, gc, 0x00FFFFFF);
+    XPoint corners[] = {
+        {0, 0}, {SIZE - 1, SIZE - 1}, {SIZE - 1, 0}, {0, SIZE - 1}};
+    XSync(display, False);
+
+    RenderStatsSnapshot before, after;
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&before);
+    XDrawPoints(display, pm, gc, corners, 4, CoordModeOrigin);
+    XSync(display, False);
+    renderStatsSnapshot(&after);
+    renderStatsSetEnabled(False);
+    CHECK(
+        renderStatsDelta(&before, &after, RENDER_STAT_READ_BYTES) < 1024 * 1024,
+        "sparse XOR points read back a large part of the pixmap");
+
+    /* White XOR 00FFFFFF leaves black. */
+    for (size_t i = 0; i < sizeof corners / sizeof corners[0]; i++) {
+        XImage *image = XGetImage(display, pm, corners[i].x, corners[i].y, 1, 1,
+                                  AllPlanes, ZPixmap);
+        CHECK(image != NULL, "sparse batches: readback failed");
+        CHECK((XGetPixel(image, 0, 0) & 0xFFFFFF) == 0,
+              "sparse XOR point was not drawn");
+        XDestroyImage(image);
+    }
+
+    /* The outline of a circle in a small box is one read of the box, not two
+     * halves that are as large as the whole.
+     */
+    XSetForeground(display, gc, 0xFFFFFFFF);
+    XSetFunction(display, gc, GXcopy);
+    XFillRectangle(display, pm, gc, 0, 0, SIZE, SIZE);
+    XSetFunction(display, gc, GXxor);
+    XSetForeground(display, gc, 0x00FFFFFF);
+    XSync(display, False);
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&before);
+    XDrawArc(display, pm, gc, 100, 100, 160, 160, 0, 360 * 64);
+    XSync(display, False);
+    renderStatsSnapshot(&after);
+    renderStatsSetEnabled(False);
+    CHECK(renderStatsDelta(&before, &after, RENDER_STAT_READ_CALLS) == 1,
+          "a circle outline in a small box was read in more than one call");
+
+    XFreeGC(display, gc);
+    XFreePixmap(display, pm);
+    return 1;
+}
+
 /* The lazy readback cache must collapse a run of XGetImage calls on an
  * unchanged Pixmap into a single SDL_RenderReadPixels, and a draw between reads
  * must invalidate the cache so the next read reflects the new pixels.
@@ -5314,6 +5423,9 @@ static int test_pixmap_readback_cache(Display *display)
 
     unsigned long before = x11compat_pixmap_readback_reads;
     unsigned long whiteVal = 0;
+    RenderStatsSnapshot setup, cold, warm;
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&setup);
     for (int i = 0; i < LOOPS; i++) {
         XImage *img =
             XGetImage(display, pm, 0, 0, TEST_W, TEST_H, AllPlanes, ZPixmap);
@@ -5323,7 +5435,24 @@ static int test_pixmap_readback_cache(Display *display)
             whiteVal = px;
         CHECK(px == whiteVal, "cached readback returned inconsistent pixels");
         XDestroyImage(img);
+        if (i == 0)
+            renderStatsSnapshot(&cold);
     }
+    renderStatsSnapshot(&warm);
+    renderStatsSetEnabled(False);
+
+    /* The cold read takes the whole pixmap once, in RGBA8888; the warm ones
+     * take nothing.
+     */
+    CHECK(renderStatsDelta(&setup, &cold, RENDER_STAT_READ_CALLS) == 1 &&
+              renderStatsDelta(&setup, &cold, RENDER_STAT_READ_PIXELS) ==
+                  TEST_W * TEST_H &&
+              renderStatsDelta(&setup, &cold, RENDER_STAT_READ_BYTES) ==
+                  TEST_W * TEST_H * 4,
+          "the cold pixmap read was not one read of every pixel");
+    CHECK(renderStatsDelta(&cold, &warm, RENDER_STAT_READ_CALLS) == 0 &&
+              renderStatsDelta(&cold, &warm, RENDER_STAT_READ_BYTES) == 0,
+          "warm pixmap reads still read from the renderer");
     unsigned long reads = x11compat_pixmap_readback_reads - before;
     CHECK(reads == 1,
           "N XGetImage calls on an unchanged Pixmap issued more than one "
@@ -20503,8 +20632,8 @@ static int test_sibling_occlusion_respects_shape(Display *display)
     return 1;
 }
 
-/* Whether a fill of window reaches the pixel (x, y): fills it with a color
- * and with another one, and sees if it changed.
+/* Whether a fill of window reaches the pixel (x, y): fills it with a color and
+ * with another one, and sees if it changed.
  */
 static Bool fill_reaches_pixel(Display *display,
                                Window window,
@@ -23267,6 +23396,7 @@ int main(void)
     run_test("drawing_coverage", test_drawing_coverage);
     run_test("gxxor_self_inverse", test_gxxor_self_inverse);
     run_test("pixmap_readback_cache", test_pixmap_readback_cache);
+    run_test("raster_op_sparse_batches", test_raster_op_sparse_batches);
     run_test("pixmap_readback_uncached", test_pixmap_readback_uncached);
     run_test("xgetimage_color_roundtrip", test_xgetimage_color_roundtrip);
     run_test("xshm_put_image", test_xshm_put_image);

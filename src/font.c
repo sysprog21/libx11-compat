@@ -25,6 +25,7 @@
 #include "gc.h"
 #include "util.h"
 #include "font.h"
+#include "render-stats.h"
 
 typedef struct {
     CompatFontFace face;
@@ -3628,6 +3629,7 @@ static Bool renderText(Display *display,
     }
 
     if (!blend) {
+        renderStatsAdd(RENDER_STAT_RASTERIZATIONS, 1);
         SDL_Surface *glyphs =
             TTF_RenderUTF8_Blended(GET_FONT(gContext->font), string, color);
         if (!glyphs)
@@ -3676,6 +3678,7 @@ static Bool renderText(Display *display,
         textureHeight = hit->height;
         textureAscent = hit->ascent;
     } else {
+        renderStatsAdd(RENDER_STAT_RASTERIZATIONS, 1);
         SDL_Surface *fontSurface =
             TTF_RenderUTF8_Blended(GET_FONT(gContext->font), string, color);
         if (!fontSurface) {
@@ -3698,6 +3701,8 @@ static Bool renderText(Display *display,
         textureWidth = cell.w;
         textureHeight = cell.h;
         fontTexture = SDL_CreateTextureFromSurface(renderer, fontSurface);
+        if (fontTexture)
+            renderStatsAdd(RENDER_STAT_TEXTURES, 1);
         SDL_FreeSurface(fontSurface);
         if (!fontTexture) {
             textCacheUnlock();

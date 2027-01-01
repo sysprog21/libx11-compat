@@ -18,7 +18,6 @@ allocXidResource
 applyShapeMaskOverDrawnRect
 captureShapeMaskBaseline
 compatFontFallbackSize
-compatFontClampMetric
 compatFontMaxAdvance
 compatFontMaxAdvanceForIndex
 compatFontDrawsBytes
@@ -47,3 +46,4 @@ setRendererDrawableClip
 compatFontRecallProbe
 compatFontRememberProbe
 compatSdlAtLeast
+renderStatsAdd

@@ -1,0 +1,59 @@
+#ifndef LIBX11_COMPAT_RENDER_STATS_H
+#define LIBX11_COMPAT_RENDER_STATS_H
+
+#include <stdint.h>
+#include <X11/Xlib.h>
+#include "sdl-compat.h"
+
+/* Counters of the costly work the render paths do: reads back from the
+ * renderer, textures made from surfaces and glyphs rasterized. They back the
+ * budgets that tests and replay runs assert, so that a change doing more of it
+ * fails even when it is not slower on the machine that ran it.
+ *
+ * Off until renderStatsSetEnabled(True), which costs a relaxed load and a
+ * branch per count. Safe to call from any thread. Exported because src/xft.c is
+ * also built into libXft-compat, which counts through it.
+ */
+typedef enum {
+    /* Counted where the work is done in src/drawing.c, src/font.c and
+     * src/xft.c; a texture made elsewhere (the move snapshot in
+     * src/window-internal.c) is not counted.
+     */
+    RENDER_STAT_READ_CALLS = 0, /* SDL_RenderReadPixels attempts */
+    RENDER_STAT_READ_PIXELS,    /* pixels those attempts asked for */
+    RENDER_STAT_READ_BYTES,     /* and their bytes */
+    RENDER_STAT_TEXTURES,       /* textures made from surfaces */
+    RENDER_STAT_RASTERIZATIONS, /* TTF_RenderUTF8_Blended attempts */
+    RENDER_STAT_XFT_TEXTURES,   /* the part of the above made for Xft */
+    RENDER_STAT_XFT_RASTERIZATIONS,
+    RENDER_STAT_TILE_SNAPSHOTS, /* tile pixmaps converted to ARGB for a fill */
+    RENDER_STAT_COUNT
+} RenderStat;
+
+typedef struct {
+    uint64_t counts[RENDER_STAT_COUNT];
+} RenderStatsSnapshot;
+
+void renderStatsSetEnabled(Bool enabled);
+void renderStatsAdd(RenderStat stat, uint64_t amount);
+
+/* Count one read of rect (the whole target when NULL) in format. */
+void renderStatsCountRead(SDL_Renderer *renderer,
+                          const SDL_Rect *rect,
+                          Uint32 format);
+
+/* The counts so far. Counts of a disabled period are not there, and the fields
+ * are read one by one, so take snapshots while the counted work is quiet. The
+ * Xft counters are part of the totals: a texture made for Xft adds to both.
+ */
+void renderStatsSnapshot(RenderStatsSnapshot *out);
+
+/* What happened between two snapshots, for one counter. */
+static inline uint64_t renderStatsDelta(const RenderStatsSnapshot *before,
+                                        const RenderStatsSnapshot *after,
+                                        RenderStat stat)
+{
+    return after->counts[stat] - before->counts[stat];
+}
+
+#endif

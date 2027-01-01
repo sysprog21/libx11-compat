@@ -16,6 +16,7 @@
 #include "font.h"
 #include "gc.h"
 #include "util.h"
+#include "render-stats.h"
 
 typedef struct {
     char *object;
@@ -2776,6 +2777,8 @@ static void drawXftInk(XftDraw *draw,
     GC gc = xftDrawGC(draw, color);
     if (!gc)
         return;
+    renderStatsAdd(RENDER_STAT_RASTERIZATIONS, 1);
+    renderStatsAdd(RENDER_STAT_XFT_RASTERIZATIONS, 1);
     SDL_Surface *glyphs =
         TTF_RenderUTF8_Blended(font, text, (SDL_Color) {0, 0, 0, 0xff});
     if (!glyphs)
@@ -2822,6 +2825,8 @@ static void drawUtf8String(XftDraw *draw,
         return;
     }
     SDL_Color sdlColor = sdlColorFromXft(color);
+    renderStatsAdd(RENDER_STAT_RASTERIZATIONS, 1);
+    renderStatsAdd(RENDER_STAT_XFT_RASTERIZATIONS, 1);
     SDL_Surface *glyphs = TTF_RenderUTF8_Blended(compat->ttf, text, sdlColor);
     if (!glyphs)
         return;
@@ -2846,6 +2851,10 @@ static void drawUtf8String(XftDraw *draw,
         return;
     }
     SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, glyphs);
+    if (texture) {
+        renderStatsAdd(RENDER_STAT_TEXTURES, 1);
+        renderStatsAdd(RENDER_STAT_XFT_TEXTURES, 1);
+    }
     SDL_FreeSurface(glyphs);
     if (!texture)
         return;

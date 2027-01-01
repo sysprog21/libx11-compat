@@ -1846,7 +1846,22 @@ void inputMethodDiscardQueuedPreedit(void)
 #endif
 }
 
-static int drainSdlEventsToPutBack(Display *display)
+/* What a drain does with the events it converts. */
+typedef enum {
+    DRAIN_KEEP,            /* Queue them all for the client. */
+    DRAIN_DISCARD_WINDOW,  /* Drop those addressed to one window. */
+    DRAIN_DISCARD_DISPLAY, /* Drop those addressed to one display. */
+} DrainMode;
+
+/* Drain the SDL queue through convertEvent into the put-back queue, and return
+ * the put-back count of display, or -1 when the batch could not be allocated;
+ * the caller reports that, so it does so with its own locks released. Events
+ * the mode drops release the IM commit they carry, so it does not linger until
+ * eviction, and are dropped before a put-back node is allocated for them. A
+ * window discard neither runs deferred dispatch nor advances the serial: it is
+ * teardown, not event delivery.
+ */
+static int drainConvertedEvents(Display *display, DrainMode mode, Window window)
 {
     /* Serialize this compound drain-convert-refill-and-wake-accounting against
      * the same sequence in checkTypedEvent/checkIfEvent, which run under
@@ -1871,24 +1886,35 @@ static int drainSdlEventsToPutBack(Display *display)
     /* Run any dispatch commands parked while a handoff was pending; the handoff
      * may have cleared since the last drain even if no new event arrived.
      */
-    mainDispatchRunDeferred();
+    const Bool delivering = mode != DRAIN_DISCARD_WINDOW;
+    if (delivering)
+        mainDispatchRunDeferred();
     SDL_Event *events;
     int qlen = takeAllSdlEvents(&events);
     if (qlen < 0) {
         UnlockDisplay(display);
-        handleOutOfMemory(0, display, 0, 0);
-        return countPutBackEvents(display);
+        return -1;
     }
 
     for (int i = 0; i < qlen; i++) {
         XEvent converted;
-        while (nextEventOfDrained(display, events, qlen, i, &converted))
+        while (nextEventOfDrained(display, events, qlen, i, &converted)) {
+            if ((mode == DRAIN_DISCARD_WINDOW &&
+                 converted.xany.window == window) ||
+                (mode == DRAIN_DISCARD_DISPLAY &&
+                 converted.xany.display == display)) {
+                releaseDiscardedImCommit(&converted);
+                continue;
+            }
 
             /* convertEvent already ran its terminal timelineTapXEvent for these
              * events; mark them so popPutBackEvent does not tap a second time
              * when they are eventually consumed.
              */
             appendPutBackEventWithTap(display, &converted, True);
+        }
+        if (!delivering)
+            continue;
 
         /* Advance the serial per SDL event, exactly as the XNextEvent loop
          * does, including for events convertEvent swallowed. This is the path
@@ -1906,6 +1932,15 @@ static int drainSdlEventsToPutBack(Display *display)
     int result = countPutBackEvents(display);
     UnlockDisplay(display);
     return result;
+}
+
+static int drainSdlEventsToPutBack(Display *display)
+{
+    int result = drainConvertedEvents(display, DRAIN_KEEP, None);
+    if (result >= 0)
+        return result;
+    handleOutOfMemory(0, display, 0, 0);
+    return countPutBackEvents(display);
 }
 
 static Bool enqueuePutBackExpose(Display *display, Window window)
@@ -2629,39 +2664,17 @@ void discardQueuedEventsForWindow(Display *display, Window window)
      * thread (holding LockDisplay) could drain an SDL event for this window and
      * append it to the put-back list in the gap after the sweep, so the event
      * would survive teardown. Holding it throughout makes the discard atomic
-     * against every consumer. It also serializes the drain's
-     * SDL_PeepEvents(GETEVENT) and wake accounting against
-     * drainSdlEventsToPutBack/checkTypedEvent, which run under the same lock.
-     * Recursive and XInitThreads-gated, so a single-threaded caller pays
-     * nothing, and putBackEventsLock nests inside (display-then-fine-grained).
+     * against every consumer. Recursive and XInitThreads-gated, so a
+     * single-threaded caller pays nothing, and putBackEventsLock nests inside
+     * (display-then-fine-grained).
      */
     LockDisplay(display);
     discardPutBackEvents(display, window);
-
-    SDL_Event *events;
-    int qlen = takeAllSdlEvents(&events);
-    if (qlen < 0) {
-        UnlockDisplay(display);
-        handleOutOfMemory(0, display, 0, 0);
-        return;
-    }
-
-    for (int i = 0; i < qlen; i++) {
-        XEvent converted;
-        while (nextEventOfDrained(display, events, qlen, i, &converted)) {
-            if (converted.xany.window == window) {
-                /* Discarded with the window: release any IM commit it carried
-                 * so its entry does not linger until eviction.
-                 */
-                releaseDiscardedImCommit(&converted);
-                continue;
-            }
-            appendPutBackEventWithTap(display, &converted, True);
-        }
-    }
-    reconcileEventWakeups();
-    free(events);
+    Bool failed =
+        drainConvertedEvents(display, DRAIN_DISCARD_WINDOW, window) < 0;
     UnlockDisplay(display);
+    if (failed)
+        handleOutOfMemory(0, display, 0, 0);
 }
 
 static Bool isTrackedDisplay(Display *display)
@@ -5900,7 +5913,8 @@ void discardAllQueuedEvents(Display *display)
      * source that posts continuously.
      */
     for (int round = 0; round < 4; round++) {
-        drainSdlEventsToPutBack(display);
+        if (drainConvertedEvents(display, DRAIN_DISCARD_DISPLAY, None) < 0)
+            handleOutOfMemory(0, display, 0, 0);
         int queued = 0;
         if (!getEventQueueLength(&queued) || queued <= 0)
             break;

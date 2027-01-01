@@ -59,7 +59,7 @@ else
   endif
 endif
 
-.PHONY: check check-unit check-differential check-link-xaw symbol-coverage api-symbol-coverage bench bench-paths check-xcb-reference update-xcb-reference
+.PHONY: check-upstream-header-restage check check-unit check-differential check-link-xaw symbol-coverage api-symbol-coverage bench bench-paths check-xcb-reference update-xcb-reference
 
 XCB_REFERENCE_BIN := $(OUT)/tests/probe-system-xcb
 XCB_REFERENCE_OUT := tests/data/xcb-reference.txt
@@ -86,30 +86,9 @@ check-polygon-reference: $(OUT)/tests/probe-polygon-system $(OUT)/tests/probe-po
 	        echo "  OK      tiled polygons ($$driver)"; \
 	    done
 
-$(OUT)/tests/probe-tile-rops-system: tests/probe-polygon-reference.c | $(OUT)
-	@mkdir -p $(dir $@)
-	@echo "  CC      $< (system X11 tiled raster ops)"
-	$(Q)$(CC) $(CFLAGS_EXTRA) -DPROBE_TILE_ROPS $< $$($(PKG_CONFIG) --cflags --libs x11) -o $@
-
-$(OUT)/tests/probe-tile-rops-compat: tests/probe-polygon-reference.c $(TARGET)
-	@mkdir -p $(dir $@)
-	@echo "  CC      $< (compat tiled raster ops)"
-	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) -DPROBE_TILE_ROPS $< \
-	    $(TARGET) $(LDLIBS) $(TEST_LDFLAGS) -o $@
-
-.PHONY: check-tile-rops-reference
-check-tile-rops-reference: $(OUT)/tests/probe-tile-rops-system $(OUT)/tests/probe-tile-rops-compat
-	@command -v xvfb-run >/dev/null || { echo "Error: xvfb-run is required" >&2; exit 1; }
-	$(Q)set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	    xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
-	        env -u LD_LIBRARY_PATH $(OUT)/tests/probe-tile-rops-system >"$$tmp/reference"; \
-	    for driver in $(POLYGON_REFERENCE_DRIVERS); do \
-	        xvfb-run -a -s '-screen 0 320x240x24 -nolisten tcp' \
-	            sh -c 'exec "$$@" 2>&3' sh env SDL_VIDEODRIVER=$$driver $(TEST_RUNTIME_ENV) \
-	            $(OUT)/tests/probe-tile-rops-compat >"$$tmp/actual" 3>&2; \
-	        diff -u "$$tmp/reference" "$$tmp/actual" || exit $$?; \
-	        echo "  OK      tiled raster ops ($$driver)"; \
-	    done
+## Restaging one library reads only that library's source archive.
+check-upstream-header-restage:
+	$(Q)$(PYTHON) -I tests/test-sync-upstream-headers.py
 
 # Keep the system-Xlib and compat binaries separate. SDL diagnostics go to
 # stderr, so they cannot contaminate a reference run's pixel stream.
@@ -162,6 +141,7 @@ $(eval $(call raster_reference,wide-patterns,probe-polygon-reference,-DPROBE_STR
 $(eval $(call raster_reference,wide-dashed-groups,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_PATTERNS -DPROBE_WIDE_DASHED_GROUPS))
 $(eval $(call raster_reference,wide-joins,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_JOINS))
 $(eval $(call raster_reference,bitmap,test-bitmap-file))
+$(eval $(call raster_reference,tile-rops,probe-polygon-reference,-DPROBE_TILE_ROPS))
 $(eval $(call raster_reference,draw-gaps,probe-draw-gaps))
 $(eval $(call raster_reference,copy-source,probe-copy-source,,-lXext))
 $(eval $(call raster_reference,clip-mask,probe-clip-mask))
@@ -219,6 +199,8 @@ check-unit: $(CHECK_BINS)
 	$(Q)$(PYTHON) tests/test-assert-image-content.py
 	@printf "$(BLUE)RUN$(RESET) tests/test-assert-checkerboard.py\n"
 	$(Q)$(PYTHON) tests/test-assert-checkerboard.py
+	@printf "$(BLUE)RUN$(RESET) tests/test-sync-upstream-headers.py\n"
+	$(Q)$(PYTHON) -I tests/test-sync-upstream-headers.py
 ifeq ($(XCB),1)
 	@printf "$(BLUE)RUN$(RESET) tests/test-check-xcb-symbols.py\n"
 	$(Q)$(PYTHON) tests/test-check-xcb-symbols.py
@@ -454,7 +436,8 @@ $(OUT)/tests/test-glx-init-fail: tests/test-glx-init-fail.c $(TARGET) $(FAKE_EGL
 	$(Q)$(CC) $(CPPFLAGS) -DFAKE_EGL_PATH=\"$(abspath $(FAKE_EGL_LIB))\" \
 	    $(FP_CFLAGS) $(CFLAGS_EXTRA) $< $(TARGET) $(LDLIBS) $(TEST_LDFLAGS) -o $@
 
-# check and test-xtest are whitebox tests: they call core internals directly.
+# check, test-xtest and bench-paths are whitebox tests: they call core internals
+# directly.
 # Linking them against the fat test twin (libX11-compat-test.so) instead of the
 # pinned .so keeps those ~50 internals out of the shipped library's export list.
 # The twin, not the bare objects, because on Linux the whitebox binary shares a
@@ -467,7 +450,7 @@ $(OUT)/tests/test-glx-init-fail: tests/test-glx-init-fail.c $(TARGET) $(FAKE_EGL
 # there (no export pinning, no system libX11 to interpose) exactly as the
 # generic rule linked these before this change.
 X11_WHITEBOX_LIB := $(if $(X11_TEST_LIB),$(X11_TEST_LIB),$(TARGET))
-$(OUT)/tests/check $(OUT)/tests/test-xtest: $(OUT)/tests/%: tests/%.c $(X11_WHITEBOX_LIB)
+$(OUT)/tests/check $(OUT)/tests/test-xtest $(OUT)/tests/bench-paths: $(OUT)/tests/%: tests/%.c $(X11_WHITEBOX_LIB)
 	@mkdir -p $(dir $@)
 	@echo "  CC      $<"
 	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) $< $(X11_WHITEBOX_LIB) \

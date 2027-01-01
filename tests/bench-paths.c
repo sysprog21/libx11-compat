@@ -5,6 +5,7 @@
 #include <string.h>
 #include <sys/time.h>
 #include "window.h"
+#include "render-stats.h"
 
 static double now_seconds(void)
 {
@@ -277,6 +278,87 @@ static void bench_shaped_window_copy(Display *display, Window root)
     XDestroyWindow(display, window);
 }
 
+/* What one request costs in reads of its destination, counted after the setup
+ * and before anything reads the pixmap back to check it.
+ */
+static void report_reads(const char *name,
+                         const RenderStatsSnapshot *before,
+                         const RenderStatsSnapshot *after,
+                         const SDL_Rect *clipped,
+                         double elapsed)
+{
+    uint64_t calls = renderStatsDelta(before, after, RENDER_STAT_READ_CALLS);
+    uint64_t bytes = renderStatsDelta(before, after, RENDER_STAT_READ_BYTES);
+    uint64_t budget = 4ull * (uint64_t) clipped->w * (uint64_t) clipped->h * 4;
+    printf(
+        "%s %.3f usec/op, %llu reads, %llu bytes (budget: 1 read, %llu "
+        "bytes) %s\n",
+        name, elapsed * 1000000.0, (unsigned long long) calls,
+        (unsigned long long) bytes, (unsigned long long) budget,
+        calls <= 1 && bytes <= budget ? "within" : "OVER");
+}
+
+/* A software XOR circle of about 500 pixels and a steep tiled XOR line, each
+ * one request on a pixmap under a small fixed clip. Both have to read the
+ * destination to combine with it, and should do that once.
+ */
+static void bench_software_xor_reads(Display *display, Window root)
+{
+    enum { SIZE = 256 };
+    Pixmap target =
+        XCreatePixmap(display, root, SIZE, SIZE, DefaultDepth(display, 0));
+    Pixmap tile = XCreatePixmap(display, root, 8, 8, DefaultDepth(display, 0));
+    GC tileGc = XCreateGC(display, tile, 0, NULL);
+    XSetForeground(display, tileGc, 0xFF204080);
+    XFillRectangle(display, tile, tileGc, 0, 0, 8, 8);
+    XSetForeground(display, tileGc, 0xFFC0A040);
+    XFillRectangle(display, tile, tileGc, 0, 0, 4, 4);
+    GC gc = XCreateGC(display, target, 0, NULL);
+    XRectangle clip = {16, 16, 224, 224};
+    XSetClipRectangles(display, gc, 0, 0, &clip, 1, Unsorted);
+    XSetFunction(display, gc, GXxor);
+    XSetForeground(display, gc, 0xFF606060);
+    XSetTile(display, gc, tile);
+
+    /* Warm the tile and the target's own cache before counting. */
+    XSetFillStyle(display, gc, FillTiled);
+    XDrawLine(display, target, gc, 30, 20, 40, 230);
+    XSetFillStyle(display, gc, FillSolid);
+    XDrawArc(display, target, gc, 40, 40, 160, 160, 0, 360 * 64);
+    XSync(display, False);
+
+    RenderStatsSnapshot before, after;
+    renderStatsSetEnabled(True);
+
+    renderStatsSnapshot(&before);
+    double start = now_seconds();
+    XDrawArc(display, target, gc, 48, 48, 160, 160, 0, 360 * 64);
+    XSync(display, False);
+    double elapsed = now_seconds() - start;
+    renderStatsSnapshot(&after);
+    SDL_Rect circle = {48, 48, 161, 161};
+    report_reads("software-xor-circle", &before, &after, &circle, elapsed);
+
+    XSetFillStyle(display, gc, FillTiled);
+    renderStatsSnapshot(&before);
+    start = now_seconds();
+    XDrawLine(display, target, gc, 60, 20, 72, 230);
+    XSync(display, False);
+    elapsed = now_seconds() - start;
+    renderStatsSnapshot(&after);
+    SDL_Rect line = {60, 20, 13, 211};
+    report_reads("tiled-xor-steep-line", &before, &after, &line, elapsed);
+    printf("tiled-xor-steep-line tile conversions %llu (warm: 0)\n",
+           (unsigned long long) renderStatsDelta(&before, &after,
+                                                 RENDER_STAT_TILE_SNAPSHOTS));
+
+    renderStatsSetEnabled(False);
+    XFreeGC(display, gc);
+    XFreeGC(display, tileGc);
+    XFreePixmap(display, tile);
+    XFreePixmap(display, target);
+}
+
 int main(void)
 {
     Display *display = XOpenDisplay(NULL);
@@ -300,6 +382,7 @@ int main(void)
     bench_next_event_with_queued_motion(display, root);
     bench_checkerboard_clip_draw_point(display, root);
     bench_shaped_window_copy(display, root);
+    bench_software_xor_reads(display, root);
     XFreeGC(display, gc);
     XFreePixmap(display, pixmap);
     XCloseDisplay(display);

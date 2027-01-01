@@ -296,6 +296,7 @@ typedef struct {
     long doNotPropagateMask;
     Bool overrideRedirect;
     Bool internal;
+
     /* Each shape mask and its active pixels as a region in mask coordinates,
      * built when the mask is installed. The offsets place both in the window.
      */

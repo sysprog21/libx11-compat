@@ -143,6 +143,8 @@ Pixmap libx11CompatCreatePixmapWithId(Display *display,
     atomic_init(&pixmapStruct->refs, 1);
     pixmapStruct->readback = NULL;
     pixmapStruct->readbackDirty = True;
+    pixmapStruct->tileArgb = NULL;
+    pixmapStruct->tileArgbSerial = 0;
     atomic_init(&pixmapStruct->writeSerial, 0);
     pixmapStruct->stippleStamp = NULL;
     pixmapStruct->stampRenderer = NULL;

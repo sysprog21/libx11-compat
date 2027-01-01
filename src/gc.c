@@ -495,8 +495,9 @@ static Bool bitmapToRegion(Pixmap bitmap, pixman_region32_t *out)
                 }
                 boxes = grown;
             }
-            boxes[count++] = (pixman_box32_t){start, y, x, y + 1};
+            boxes[count++] = (pixman_box32_t) {start, y, x, y + 1};
         }
+
         /* A row with the same runs as the one above only makes it taller. Done
          * here and not left to pixman, so that a tall mask with few runs does
          * not hold a box for every row while it is read.
