@@ -14,7 +14,7 @@
 #      the in-tree Motif + compat headers via --with-extra-incpath.
 #   2. GRACE_LIB_ALIASES: soname farm (libXm/libXt/libXext/libX11/libXpm/libXmu)
 #      wired in first via --with-extra-ldpath so -lXm and friends resolve to the
-#      shim before any host /usr/lib copies (critical on node11).
+#      shim before any host /usr/lib copies (critical on Linux).
 #
 # Optional drivers and helpers that would pull new deps are disabled up front:
 # netCDF, JPEG, PNG, PDF, FFTW, the Fortran wrapper, editres (-lXmu path),
@@ -235,13 +235,13 @@ check-grace-export: $(GRACE_BIN) $(GRACE_RUNTIME_STAMP)
 	    echo "  FAIL    grace export is not a PostScript file" >&2; exit 1; }
 	@echo "  OK      grace export: $(GRACE_EXPORT_OUT)/plot.ps"
 
-# Differential: build Grace on the node11 host against native OpenMotif
+# Differential: build Grace on the remote host against native OpenMotif
 # 2.3.8 (the baseline) and against libx11-compat, capture the startup screenshot
 # on two Xvfb servers, and diff them with scripts/compare-motif-reference.py.
 # Set GRACE_DIFF_LOCAL=1 to run the whole pipeline on the current host instead of
 # SSHing to the remote.
 #
-# Calibrated on node11 (OpenMotif 2.3.8 baseline): the startup capture measures
+# Calibrated remotely (OpenMotif 2.3.8 baseline): the startup capture measures
 # MAE 0.038 and changed-pixel 0.123 against the libx11-compat stack. Grace mixes
 # Motif chrome with a custom-drawn plot canvas rendered through two different X
 # stacks (native X11 vs SDL), so the residual is mostly scrollbar and antialiased

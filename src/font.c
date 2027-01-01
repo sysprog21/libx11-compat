@@ -1382,9 +1382,9 @@ static Bool coreFontMetricsForNameRaw(const char *name,
      * / "-HELVETICA-" must take the same override path as the lowercase form.
      * These pin Helvetica ascent/descent to the native-X baseline so layout
      * stays identical across hosts whose TTF Helvetica substitute differs
-     * (macOS Helvetica vs node11 DejaVu Sans). Enforced by check.c and the
-     * Motif layout differential, so this is metric normalization, not the
-     * times-14 monospace trap that was removed.
+     * (macOS Helvetica vs Linux DejaVu Sans). Enforced by check.c and the Motif
+     * layout differential, so this is metric normalization, not the times-14
+     * monospace trap that was removed.
      */
     if (containsIgnoreCase(name, "-helvetica-")) {
         int size = requestedFontSize(name);

@@ -143,7 +143,7 @@ xfig_smoke_args = --app-arg=-geometry --app-arg=$(XFIG_SMOKE_GEOMETRY) \
 ## Run replay-based xfig smoke checks against libx11-compat
 ## (startup paint + line-draw rubber-band). Opt-in for now: TODO.md
 ## "Athena widget stack" Tier 3 requires 20 consecutive runs across
-## local + node11 before promotion into the main check-smoke flow.
+## local + remote before promotion into the main check-smoke flow.
 check-smoke-xfig: $(XFIG_SMOKE_STAMPS)
 
 $(XFIG_SMOKE_STAMPS): $(UI_SMOKE_OUT_ROOT)/xfig-%/.stamp: FORCE $(XFIG_BIN)

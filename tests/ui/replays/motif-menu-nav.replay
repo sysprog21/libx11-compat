@@ -7,7 +7,7 @@
 #
 # xdotool backend ONLY: the Down/Escape codes below map to xdotool keysym names
 # in scripts/run-ui-replay.py (replay_keysym), not to the internal replay engine
-# which reads the arg as an X keycode. Run each side on node11 (needs Xvfb,
+# which reads the arg as an X keycode. Run each side remotely (needs Xvfb,
 # xdotool, ImageMagick import, and Motif); the system-libX11 build is the ground
 # truth and the libx11-compat build must reach the same PASS:
 #
@@ -19,7 +19,7 @@
 #
 # CALIBRATION: motif-menu-nav-posted.json compares the whole frame, so it is
 # position independent, but its min_changed_ratio is a first estimate. On the
-# first node11 run read screens/posted.png vs screens/after-down.png and set the
+# first remote run read screens/posted.png vs screens/after-down.png and set the
 # threshold to sit between "pulldown present" and "pulldown gone".
 delay 2000
 wait-window "MenuNav" 8000

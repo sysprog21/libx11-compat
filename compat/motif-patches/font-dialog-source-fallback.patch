@@ -1,0 +1,25 @@
+Fall back to the other font source when one offers nothing.
+
+XmFontDialog builds its font tree from one source, and Initialize then
+indexes the first family, style and size unconditionally. The core-font
+source skips outline fonts and fonts without FOUNDRY, FAMILY_NAME and
+POINT_SIZE, so a server offering only scalable fonts leaves the tree
+empty and the dialog crashes at creation. Load from the other source
+when the chosen one yields no family, as the comment above the loads
+already intends.
+
+--- a/lib/Xm/FontDialog.c
++++ b/lib/Xm/FontDialog.c
+@@ -377,6 +377,12 @@
+ 
+ 	if (fd->fontdlg.source == XmFONT_SOURCE_X)
+ 		load_corefonts(new, info, sz);
++
++	/* A source can offer no usable font: fall back to the other one. */
++	if (!info->cnt && fd->fontdlg.source == XmFONT_SOURCE_X)
++		load_fontconfig(new, info, sz);
++	else if (!info->cnt)
++		load_corefonts(new, info, sz);
+ 	fd->fontdlg.info = info;
+ 
+ 	/**

@@ -29,8 +29,10 @@ MOTIF_WASM_HOST_MAKESTRS := $(MOTIF_WASM_BUILD_DIR)/config/makestrs
 MOTIF_WASM_LIBXM := $(OUT)/libXm.a
 MOTIF_WASM_LIBMRM := $(OUT)/libMrm.a
 
-# Wasm toolkit archives the .pc set and the link smoke resolve against. Xext is
-# absent by design: its XShape symbols already live in the core archive.
+# Wasm toolkit archives the .pc set and the link smoke resolve against. Xext,
+# Xrender, Xft and fontconfig are absent by design: their symbols already live
+# in the core archive (XShape, the Xrender stubs, src/xft.c), so their .pc files
+# only pull in x11.
 MOTIF_WASM_ARCHIVES_IN := $(TARGET) $(LIBXT_TARGET) $(LIBXPM_TARGET) \
     $(XMU_COMPAT_TARGET)
 
@@ -53,6 +55,9 @@ define motif_wasm_pc
 	} > $(MOTIF_WASM_PC_DIR)/$(1).pc
 endef
 
+# Emscripten ships sys/shm.h without shmget/shmat, so ImageCache's XShm path is
+# configured out: it would link against symbols the runtime does not provide.
+#
 # Reconfigure when the recipe or any fragment that feeds the .pc set changes:
 # OPTFLAGS (wasm.mk), the pixman flags (config.mk), and SDL_PORT_FLAGS (sdl.mk)
 # are all baked into the generated .pc content and the configure environment.
@@ -68,13 +73,17 @@ $(MOTIF_WASM_CONFIG_STAMP): $(MOTIF_AUTOGEN_STAMP) $(MOTIF_WASM_ARCHIVES_IN) \
 	$(call motif_wasm_pc,xpm,3.5.19,x11,,-L$(MOTIF_WASM_WL) -lXpm-compat)
 	$(call motif_wasm_pc,xmu,1.0,x11,-I$(abspath include/libxt-build),-L$(MOTIF_WASM_WL) -lXmu-compat)
 	$(call motif_wasm_pc,xext,1.0,x11,,)
+	$(call motif_wasm_pc,xrender,0.9.10,x11,,)
+	$(call motif_wasm_pc,xft,2.3.99,x11,,)
+	$(call motif_wasm_pc,fontconfig,2.13.99,x11,,)
 	$(Q)cd $(MOTIF_WASM_BUILD_DIR) && \
 	    emconfigure $(abspath $(MOTIF_SRC_DIR))/configure \
 	    --host=wasm32-unknown-emscripten \
 	    --enable-static --disable-shared \
 	    --disable-glw --disable-demos --disable-tests \
-	    --without-xft --with-jpeg=no --with-png=no \
-	    --with-xrandr=no --with-xrender=no --with-xcursor=no --with-xinerama=no \
+	    --with-jpeg=no --with-png=no \
+	    --with-xrandr=no --with-xcursor=no --with-xinerama=no \
+	    ac_cv_header_sys_shm_h=no \
 	    PKG_CONFIG_PATH=$(abspath $(MOTIF_WASM_PC_DIR)) \
 	    CPP="$(CC) -E" CPPFLAGS="-include stdlib.h" CFLAGS="$(MOTIF_WASM_CFLAGS)" \
 	    $(call motif_log_redirect,$(abspath $(MOTIF_WASM_BUILD_DIR))/configure.log)

@@ -3,7 +3,6 @@ import argparse
 import csv
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -166,6 +165,8 @@ def capture_remote(args):
     remote_out = f"{remote_root}/out"
     remote_script_dir = f"{remote_root}/scripts"
 
+    if not args.remote:
+        raise SystemExit("set DIFF_REMOTE or --remote, or pass --skip-remote")
     run(["ssh", args.remote, "mkdir", "-p", remote_root, remote_script_dir])
     rsync(str(ROOT / "build/upstream/motif") + "/", f"{args.remote}:{remote_src}")
     rsync(
@@ -183,14 +184,6 @@ set -eu
 mkdir -p '{remote_build}' '{remote_out}'
 cd '{remote_build}'
 if [ ! -f .configure-stamp ]; then
-  # Building the reference Motif --with-xft needs the system Xft/fontconfig dev
-  # packages. This script runs on a pre-provisioned host and does not apt-get,
-  # so fail loudly if they are missing rather than let configure silently
-  # disable Xft and skew the both-sides-Xft differential baseline.
-  pkg-config --exists 'xft >= 2' fontconfig || {{
-    echo "reference host missing Xft/fontconfig dev packages (libxft-dev libfontconfig1-dev) needed for --with-xft" >&2
-    exit 1
-  }}
   PKG_CONFIG_PATH="${{PKG_CONFIG_PATH:-}}" \\
   CPP="gcc -E" \\
   CPPFLAGS="-include stdlib.h" \\
@@ -198,9 +191,9 @@ if [ ! -f .configure-stamp ]; then
   YACC="yacc" \\
   '{remote_src}/configure' \\
     --prefix='{remote_out}/motif-install' \\
-    --disable-glw --disable-tests --with-xft \\
+    --disable-glw --disable-tests \\
     --with-jpeg=no --with-png=no --with-xrandr=no \\
-    --with-xrender=no --with-xcursor=no --with-xinerama=no \\
+    --with-xcursor=no --with-xinerama=no \\
     --enable-demos
   touch .configure-stamp
 fi
@@ -446,7 +439,7 @@ def write_junit(path, rows):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--remote", default="node11")
+    parser.add_argument("--remote", default=os.environ.get("DIFF_REMOTE", ""))
     parser.add_argument("--remote-root", default="/tmp/libx11-compat-motif-ref")
     parser.add_argument("--display", default="119")
     parser.add_argument("--filter", help="regex passed to screenshot capture")

@@ -90,19 +90,21 @@ endef
 
 # $(call git_checkout_pin,URL,DIR,REVISION,CLONE_FLAGS)
 # Clone URL into DIR once, then force DIR to exactly REVISION with no stray
-# files. The pinned sha is fetched first because a reused clone will not have
-# a newly bumped pin; servers that refuse a bare-sha fetch fall back to a full
-# fetch, and the checkout still names REVISION so an unreachable pin fails
-# loudly instead of building upstream HEAD.
+# files. The origin is reset to URL and the pinned sha is fetched first because
+# a reused clone may predate a moved repository or a newly bumped pin; servers
+# that refuse a bare-sha fetch fall back to a full fetch, and the checkout still
+# names REVISION so an unreachable pin fails loudly instead of building upstream
+# HEAD.
 define git_checkout_pin
 @echo "  GIT     $(1)"
 $(Q)mkdir -p $(dir $(2))
 $(Q)test -d $(2)/.git || \
     git clone $(GIT_Q) $(4) $(1) $(2)
-$(Q)cd $(2) && { git fetch $(GIT_Q) origin $(3) || \
+$(Q)cd $(2) && git remote set-url origin $(1) && \
+    { git fetch $(GIT_Q) origin $(3) || \
     git fetch $(GIT_Q) origin; }
 $(Q)cd $(2) && \
-    git checkout $(GIT_Q) --detach $(3) && \
+    git checkout -f $(GIT_Q) --detach $(3) && \
     git reset --hard $(GIT_Q) $(3) >/dev/null && \
     git clean $(GIT_Q) -ffdx >/dev/null
 endef
@@ -253,22 +255,22 @@ endef
 # variables (capture region, replay, duration) passed to the script verbatim;
 # SCRIPT_ARGS are extra command-line arguments for it.
 # PREFIX_DIFF_LOCAL=1 runs the pipeline on this host (the CI path); otherwise
-# the script SSHes to PREFIX_DIFF_REMOTE. Every knob stays overridable from the
-# command line or the environment.
+# the script SSHes to PREFIX_DIFF_REMOTE, which defaults to DIFF_REMOTE (there
+# is no built-in host). Every knob stays overridable from the command line or
+# the environment.
 define app_differential_defaults
-$(1)_DIFF_REMOTE ?= node11
+$(1)_DIFF_REMOTE ?= $$(DIFF_REMOTE)
 $(1)_DIFF_REMOTE_ROOT ?= /tmp/libx11-compat-$(2)-differential
 $(1)_DIFF_JOBS ?= 1
 $(1)_DIFF_INSTALL_DEPS ?= 0
 $(1)_DIFF_LOCAL ?= 0
 $(1)_DIFF_GEOMETRY ?= 1280x1024x24
 $(1)_DIFF_TOP ?= 12
-$(1)_DIFF_COMPARE_LOCATION ?= $$(if $$(filter 1 yes true,$$($(1)_DIFF_LOCAL)),local,remote)
 $(1)_DIFF_OUT_ROOT ?= $$(OUT)/$(2)-differential
 endef
 
 differential_knobs := REMOTE REMOTE_ROOT DISPLAY JOBS MAE_THRESHOLD \
-    CHANGED_THRESHOLD GEOMETRY TOP COMPARE_LOCATION
+    CHANGED_THRESHOLD GEOMETRY TOP
 
 define run_differential
 $(Q)$(foreach k,$(differential_knobs),$(1)_DIFF_$(k)='$($(1)_DIFF_$(k))') \

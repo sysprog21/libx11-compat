@@ -1,5 +1,5 @@
 XCIRCUIT_URL := https://github.com/RTimothyEdwards/XCircuit
-XCIRCUIT_REVISION := 30032514f600e5c2901479cf455fcb2952f0278f
+XCIRCUIT_REVISION := 4a93881abb451c4f386c8e256ba5dc57601be9ea
 XCIRCUIT_CLONE_FLAGS ?= --filter=blob:none --no-checkout
 XCIRCUIT_SRC_DIR := $(OUT)/upstream/xcircuit-src
 XCIRCUIT_SOURCE_STAMP := $(XCIRCUIT_SRC_DIR)/.source-stamp

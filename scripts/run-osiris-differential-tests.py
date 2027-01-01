@@ -1,26 +1,16 @@
 #!/usr/bin/env python3
-import argparse
-import os
-import re
-import subprocess
-import sys
 from pathlib import Path
+import differential
 from differential import (
-    NEED_SH,
-    run_logged_sh,
-    compare,
+    WAIT_FOR_DISPLAY_SH,
+    CAPTURE_FINISH_SH,
     compiler_setup_sh,
-    check_local_paths,
-    execute,
-    fetch_results,
-    parse_env_bool,
-    parse_env_default,
+    NEED_SH,
     q,
-    sync_repo,
+    run_logged_sh,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OUT_ROOT = ROOT / "build" / "osiris-differential"
 DEFAULT_REFERENCE_DIR = ROOT / "build" / "osiris-reference-screens"
 
 
@@ -31,8 +21,7 @@ def remote_script(args, remote_repo):
             f"rm -rf {q(args.remote_root + '/system-build')} "
             f"{q(args.remote_root + '/system-out')} "
             f"{q(args.remote_root + '/screens')} "
-            f"{q(args.remote_root + '/logs')} "
-            f"{q(args.remote_root + '/diff')}\n"
+            f"{q(args.remote_root + '/logs')}\n"
         )
 
     install_deps = ""
@@ -137,8 +126,7 @@ capture_osiris() {{
 }}
 
 {clean_remote}
-rm -rf "$remote_root/screens" "$remote_root/logs" "$remote_root/diff" \\
-    "$remote_root/report.tsv" "$remote_root/junit.xml" "$remote_root"/replay-*
+rm -rf "$remote_root/screens" "$remote_root/logs" "$remote_root"/replay-*
 mkdir -p "$system_build" "$system_out" "$system_logs" "$compat_logs" \\
     "$system_screens" "$compat_screens" "$remote_root/logs"
 
@@ -244,27 +232,7 @@ compat_xvfb_pid=$!
 trap 'exit' INT TERM HUP
 trap 'kill "$xvfb_pid" "$compat_xvfb_pid" >/dev/null 2>&1 || true' EXIT
 
-wait_for_display() {{
-    target=$1
-    server_pid=$2
-    waited=0
-    while [ "$waited" -lt 100 ]; do
-        if ! kill -0 "$server_pid" 2>/dev/null; then
-            echo "Xvfb for $target exited before accepting connections" >&2
-            return 1
-        fi
-        if DISPLAY="$target" xdotool getdisplaygeometry >/dev/null 2>&1; then
-            return 0
-        fi
-        # Sub-second poll assumes GNU coreutils sleep (the CI
-        # runner); switch to integer sleep if a POSIX-only sleep is ever
-        # targeted.
-        sleep 0.1
-        waited=$((waited + 1))
-    done
-    echo "Xvfb for $target did not become ready within 10s" >&2
-    return 1
-}}
+{WAIT_FOR_DISPLAY_SH}
 wait_for_display "$display" "$xvfb_pid"
 wait_for_display "$compat_display" "$compat_xvfb_pid"
 
@@ -378,229 +346,30 @@ system_cap_pid=$!
 ) >"$compat_cap_log" 2>&1 &
 compat_cap_pid=$!
 
-system_cap_status=0
-wait "$system_cap_pid" || system_cap_status=$?
-compat_cap_status=0
-wait "$compat_cap_pid" || compat_cap_status=$?
-
-# Stage Xvfb logs and any partial replay traces into $remote_root/logs
-# so the artifact upload picks them up regardless of capture success.
-for replay_dir in "$remote_root"/replay-*; do
-    [ -d "$replay_dir" ] || continue
-    cp -r "$replay_dir" "$remote_root/logs/$(basename "$replay_dir")" 2>/dev/null || true
-done
-cp "$remote_root"/xvfb-*.log "$remote_root/logs/" 2>/dev/null || true
-
-if [ "$system_cap_status" -ne 0 ]; then
-    echo "system screenshot capture failed (exit $system_cap_status); see $system_cap_log" >&2
-    tail -60 "$system_cap_log" >&2 || true
-fi
-if [ "$compat_cap_status" -ne 0 ]; then
-    echo "compat screenshot capture failed (exit $compat_cap_status); see $compat_cap_log" >&2
-    tail -60 "$compat_cap_log" >&2 || true
-fi
-[ "$system_cap_status" -eq 0 ] || exit "$system_cap_status"
-[ "$compat_cap_status" -eq 0 ] || exit "$compat_cap_status"
-"""
+{CAPTURE_FINISH_SH}"""
 
 
-def remote_compare_script(args):
-    return f"""
-set -eu
-remote_root={q(args.remote_root)}
-repo="$remote_root/repo"
-python3 "$repo/scripts/compare-motif-reference.py" \\
-    --skip-local \\
-    --skip-remote \\
-    --local-dir "$remote_root/screens/compat" \\
-    --ref-dir "$remote_root/screens/system" \\
-    --diff-dir "$remote_root/diff" \\
-    --report "$remote_root/report.tsv" \\
-    --junit "$remote_root/junit.xml" \\
-    --local-results "$remote_root/logs/compat/results.tsv" \\
-    --ref-results "$remote_root/logs/system/results.tsv" \\
-    --mae-threshold {q(args.mae_threshold)} \\
-    --changed-threshold {q(args.changed_threshold)} \\
-    --top {q(args.top)}
-"""
-
-
-def main():
-    parser = argparse.ArgumentParser(
-        description=(
-            "Build Osiris on a Linux SSH host against system libX11 and "
-            "libx11-compat, capture representative Qt2 screenshots, and "
-            "compare output."
-        )
-    )
-    parser.add_argument(
-        "--remote",
-        default=parse_env_default("OSIRIS_DIFF_REMOTE", "node11"),
-    )
-    parser.add_argument(
-        "--remote-root",
-        default=None,
-        help=(
-            "staging directory. Precedence: CLI flag > OSIRIS_DIFF_REMOTE_ROOT "
-            "env > local-mode default (out_root/_work) > SSH default "
-            "(/tmp/libx11-compat-osiris-differential)."
-        ),
-    )
-    parser.add_argument(
-        "--display",
-        default=parse_env_default("OSIRIS_DIFF_DISPLAY", "106"),
-    )
-    parser.add_argument(
-        "--geometry",
-        default=parse_env_default("OSIRIS_DIFF_GEOMETRY", "1280x1024x24"),
-    )
-    parser.add_argument(
-        "--jobs",
-        default=parse_env_default("OSIRIS_DIFF_JOBS", os.environ.get("JOBS", "1")),
-    )
-    parser.add_argument(
-        "--screenshot-region",
-        default=parse_env_default("OSIRIS_DIFF_SCREENSHOT_REGION", "0,0,360,180"),
-    )
-    parser.add_argument("--clean", action="store_true")
-    parser.add_argument(
-        "--install-deps",
-        action="store_true",
-        help="install minimal Ubuntu packages on the remote via sudo apt-get",
-    )
-    parser.add_argument(
-        "--local",
-        action="store_true",
-        default=parse_env_bool("OSIRIS_DIFF_LOCAL"),
-        help=(
-            "run the build / capture / compare pipeline on the local host "
-            "instead of SSHing to --remote. Used by the GitHub Actions "
-            "differential workflow."
-        ),
-    )
-    parser.add_argument(
-        "--mae-threshold",
-        type=float,
-        default=float(parse_env_default("OSIRIS_DIFF_MAE_THRESHOLD", "0.16")),
-    )
-    parser.add_argument(
-        "--changed-threshold",
-        type=float,
-        default=float(parse_env_default("OSIRIS_DIFF_CHANGED_THRESHOLD", "0.55")),
-    )
-    parser.add_argument(
-        "--top",
-        type=int,
-        default=int(parse_env_default("OSIRIS_DIFF_TOP", "12")),
-    )
-    parser.add_argument(
-        "--out-root",
-        type=Path,
-        default=Path(parse_env_default("OSIRIS_DIFF_OUT_ROOT", DEFAULT_OUT_ROOT)),
-        help="local artifact directory for synced screenshots, diffs, TSV, and JUnit",
-    )
+def add_arguments(parser):
     parser.add_argument(
         "--reference-dir",
         type=Path,
         default=Path(
-            parse_env_default("OSIRIS_REFERENCE_SCREEN_DIR", DEFAULT_REFERENCE_DIR)
+            differential.parse_env_default(
+                "OSIRIS_REFERENCE_SCREEN_DIR", DEFAULT_REFERENCE_DIR
+            )
         ),
         help="local directory for native Osiris reference screenshots",
     )
-    parser.add_argument(
-        "--compare-location",
-        choices=("remote", "local"),
-        default=None,
-    )
-    args = parser.parse_args()
-
-    if not re.fullmatch(r"\d+", args.display):
-        parser.error("--display must be a numeric X display index")
-    if not re.fullmatch(r"\d+", str(args.jobs)):
-        parser.error("--jobs must be a positive integer")
-    if int(args.jobs) <= 0:
-        parser.error("--jobs must be a positive integer")
-    if not re.fullmatch(r"\d+,\d+,\d+,\d+", args.screenshot_region):
-        parser.error("--screenshot-region must use x,y,width,height")
-
-    # Resolve --remote-root precedence: explicit CLI flag wins, then
-    # the OSIRIS_DIFF_REMOTE_ROOT env var, then the local-mode default
-    # (out_root/_work) or the SSH default.
-    if args.remote_root is None:
-        env_remote_root = os.environ.get("OSIRIS_DIFF_REMOTE_ROOT")
-        if env_remote_root:
-            args.remote_root = env_remote_root
-        elif args.local:
-            args.remote_root = str(args.out_root / "_work")
-        else:
-            args.remote_root = "/tmp/libx11-compat-osiris-differential"
-
-    # Resolve --compare-location precedence: explicit CLI flag wins,
-    # then the OSIRIS_DIFF_COMPARE_LOCATION env var, then the local-mode
-    # default (local) or the SSH default (remote).
-    if args.compare_location is None:
-        env_compare_location = os.environ.get("OSIRIS_DIFF_COMPARE_LOCATION")
-        if env_compare_location:
-            if env_compare_location not in ("remote", "local"):
-                parser.error("OSIRIS_DIFF_COMPARE_LOCATION must be 'remote' or 'local'")
-            args.compare_location = env_compare_location
-        elif args.local:
-            args.compare_location = "local"
-        else:
-            args.compare_location = "remote"
-
-    if args.local:
-        try:
-            check_local_paths(
-                args.out_root,
-                Path(args.remote_root),
-                reference_dir=args.reference_dir,
-            )
-        except ValueError as error:
-            parser.error(str(error))
-
-    remote_repo = sync_repo(args)
-    remote_status = 0
-    compare_status = 0
-    fetch_status = 0
-    try:
-        execute(args, remote_script(args, remote_repo))
-    except subprocess.CalledProcessError as error:
-        remote_status = error.returncode
-
-    if args.compare_location == "remote" and not remote_status:
-        try:
-            execute(args, remote_compare_script(args))
-        except subprocess.CalledProcessError as error:
-            compare_status = error.returncode
-
-    try:
-        system_dir, compat_dir, out_root = fetch_results(
-            args,
-            fetch_remote_compare=args.compare_location == "remote"
-            and not remote_status,
-        )
-    except subprocess.CalledProcessError as error:
-        fetch_status = error.returncode
-        system_dir = compat_dir = out_root = None
-        print(
-            f"warning: result fetch failed (exit {fetch_status})",
-            file=sys.stderr,
-        )
-
-    if args.compare_location == "local" and system_dir is not None:
-        try:
-            compare(args, system_dir, compat_dir, out_root)
-        except subprocess.CalledProcessError as error:
-            compare_status = error.returncode
-
-    if remote_status:
-        sys.exit(remote_status)
-    if compare_status:
-        sys.exit(compare_status)
-    if fetch_status:
-        sys.exit(fetch_status)
 
 
 if __name__ == "__main__":
-    main()
+    differential.main(
+        "osiris",
+        (
+            "Build Osiris on a Linux SSH host against system libX11 and "
+            "libx11-compat, capture representative Qt2 screenshots, and "
+            "compare output."
+        ),
+        remote_script,
+        add_arguments=add_arguments,
+    )

@@ -1,0 +1,17 @@
+Drop the nonstandard <malloc.h> from the spice parser.
+
+macOS ships no <malloc.h>, and nothing in spiceparser needs more than the
+allocator <stdlib.h> already declares.
+
+diff --git a/spiceparser/debug.h b/spiceparser/debug.h
+index 746b2d5..ae28c92 100644
+--- a/spiceparser/debug.h
++++ b/spiceparser/debug.h
+@@ -25,7 +25,6 @@
+ 
+ 
+ #include <stdlib.h>
+-#include <malloc.h>
+ #include <string.h>
+ #include <memory.h>
+ 

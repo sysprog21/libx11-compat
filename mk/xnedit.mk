@@ -1,5 +1,5 @@
 XNEDIT_URL := https://github.com/unixwork/xnedit
-XNEDIT_REVISION := 7f775fce45a24cb2fa910063bd8c0efb727e1668
+XNEDIT_REVISION := e8d3ceedf97fdd7931aa52e05174d7bf301e8711
 XNEDIT_CLONE_FLAGS ?= --filter=blob:none --no-checkout
 XNEDIT_SRC_DIR := $(OUT)/upstream/xnedit
 XNEDIT_SOURCE_STAMP := $(XNEDIT_SRC_DIR)/.source-stamp

@@ -2,9 +2,9 @@
  * A FONT_IS_XFT render table must load a usable font. Before the fix libXm was
  * built --without-xft, so an XmFONT_IS_XFT rendition fell through to the
  * INVALID_TYPE path and loaded no font; text then measured to a degenerate
- * near-zero size, the "tiny crushed block" in the report. With libXm built
- * --with-xft against the in-tree Xft the rendition resolves and measures at a
- * legible height.
+ * near-zero size, the "tiny crushed block" in the report. With libXm built with
+ * Xft against the in-tree Xft the rendition resolves and measures at a legible
+ * height.
  */
 #include <Xm/Xm.h>
 #include <stdio.h>

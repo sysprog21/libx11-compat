@@ -1,28 +1,16 @@
 #!/usr/bin/env python3
-import argparse
-import os
-import re
-import subprocess
-import sys
-from pathlib import Path
 
+import differential
 from differential import (
-    NEED_SH,
-    run_logged_sh,
-    compare,
+    MERGE_REPLAY_RESULTS_PY,
+    CAPTURE_FINISH_SH,
     compiler_setup_sh,
-    check_local_paths,
-    execute,
-    fetch_results,
-    parse_env_bool,
-    parse_env_default,
+    NEED_SH,
     q,
-    sync_repo,
+    run_logged_sh,
     WAIT_FOR_DISPLAY_SH,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OUT_ROOT = ROOT / "build" / "grace-differential"
 # Kept in sync with GRACE_VERSION in mk/grace.mk; the tarball extracts to
 # build/upstream/grace-<version> on both the compat pre-stage and the system
 # untar below.
@@ -35,8 +23,7 @@ def remote_script(args, remote_repo):
         clean_remote = (
             f"rm -rf {q(args.remote_root + '/system-grace')} "
             f"{q(args.remote_root + '/screens')} "
-            f"{q(args.remote_root + '/logs')} "
-            f"{q(args.remote_root + '/diff')}\n"
+            f"{q(args.remote_root + '/logs')}\n"
         )
 
     install_deps = ""
@@ -136,48 +123,18 @@ capture_grace() {{
         --env LD_LIBRARY_PATH="$lib_env"
     python3 - "$replay_out/results.tsv" "$log_dir/results.tsv" "$replay" \\
         "$screen_dir" <<'PY'
-import csv
-import shutil
-import sys
-from pathlib import Path
-
-src_results = Path(sys.argv[1])
-dest_results = Path(sys.argv[2])
-prefix = sys.argv[3]
-screen_dir = Path(sys.argv[4])
-
-with src_results.open(newline="") as f:
-    rows = list(csv.DictReader(f, delimiter="\\t"))
-
-for row in rows:
-    screenshot = row.get("screenshot") or ""
-    if not screenshot:
-        continue
-    src = Path(screenshot)
-    dest = screen_dir / f"{{prefix}}-{{src.name}}"
-    shutil.copy2(src, dest)
-    row["screenshot"] = str(dest)
-
-write_header = not dest_results.exists()
-with dest_results.open("a", newline="") as f:
-    fields = ["status", "relative_path", "screenshot", "detail"]
-    writer = csv.DictWriter(f, fieldnames=fields, delimiter="\\t")
-    if write_header:
-        writer.writeheader()
-    for row in rows:
-        writer.writerow({{field: row.get(field, "") for field in fields}})
+{MERGE_REPLAY_RESULTS_PY}
 PY
     cp "$replay_out"/junit.xml "$log_dir/junit.xml"
     cp "$replay_out"/logs/* "$log_dir"/ 2>/dev/null || true
 }}
 
 {clean_remote}
-rm -rf "$remote_root/screens" "$remote_root/logs" "$remote_root/diff" \\
-    "$remote_root/report.tsv" "$remote_root/junit.xml" "$remote_root"/replay-*
+rm -rf "$remote_root/screens" "$remote_root/logs" "$remote_root"/replay-*
 mkdir -p "$system_build" "$system_logs" "$compat_logs" \\
     "$system_screens" "$compat_screens" "$remote_root/logs"
 
-{compiler_setup_sh()}
+{compiler_setup_sh(legacy=True)}
 
 # Extract the pinned Grace tarball once before the parallel builds. Both the
 # compat-side make grace and the system-side untar below read from this
@@ -329,208 +286,16 @@ system_cap_pid=$!
 ) >"$compat_cap_log" 2>&1 &
 compat_cap_pid=$!
 
-system_cap_status=0
-wait "$system_cap_pid" || system_cap_status=$?
-compat_cap_status=0
-wait "$compat_cap_pid" || compat_cap_status=$?
-
-for replay_dir in "$remote_root"/replay-*; do
-    [ -d "$replay_dir" ] || continue
-    cp -r "$replay_dir" "$remote_root/logs/$(basename "$replay_dir")" 2>/dev/null || true
-done
-cp "$remote_root"/xvfb-*.log "$remote_root/logs/" 2>/dev/null || true
-
-if [ "$system_cap_status" -ne 0 ]; then
-    echo "system screenshot capture failed (exit $system_cap_status); see $system_cap_log" >&2
-    tail -60 "$system_cap_log" >&2 || true
-fi
-if [ "$compat_cap_status" -ne 0 ]; then
-    echo "compat screenshot capture failed (exit $compat_cap_status); see $compat_cap_log" >&2
-    tail -60 "$compat_cap_log" >&2 || true
-fi
-[ "$system_cap_status" -eq 0 ] || exit "$system_cap_status"
-[ "$compat_cap_status" -eq 0 ] || exit "$compat_cap_status"
-"""
-
-
-def remote_compare_script(args):
-    repo = str(ROOT) if args.local else f"{args.remote_root}/repo"
-    return f"""
-set -eu
-remote_root={q(args.remote_root)}
-repo={q(repo)}
-python3 "$repo/scripts/compare-motif-reference.py" \\
-    --skip-local \\
-    --skip-remote \\
-    --local-dir "$remote_root/screens/compat" \\
-    --ref-dir "$remote_root/screens/system" \\
-    --diff-dir "$remote_root/diff" \\
-    --report "$remote_root/report.tsv" \\
-    --junit "$remote_root/junit.xml" \\
-    --local-results "$remote_root/logs/compat/results.tsv" \\
-    --ref-results "$remote_root/logs/system/results.tsv" \\
-    --mae-threshold {q(args.mae_threshold)} \\
-    --changed-threshold {q(args.changed_threshold)} \\
-    --top {q(args.top)}
-"""
-
-
-def main():
-    parser = argparse.ArgumentParser(
-        description=(
-            "Build Grace (xmgrace) on a Linux SSH host against system OpenMotif "
-            "and libx11-compat, capture the startup screenshot, and compare."
-        )
-    )
-    parser.add_argument(
-        "--remote",
-        default=parse_env_default("GRACE_DIFF_REMOTE", "node11"),
-    )
-    parser.add_argument(
-        "--remote-root",
-        default=None,
-        help=(
-            "staging directory. Precedence: CLI flag > GRACE_DIFF_REMOTE_ROOT "
-            "env > local-mode default (out_root/_work) > SSH default "
-            "(/tmp/libx11-compat-grace-differential)."
-        ),
-    )
-    parser.add_argument(
-        "--display",
-        default=parse_env_default("GRACE_DIFF_DISPLAY", "120"),
-    )
-    parser.add_argument(
-        "--geometry",
-        default=parse_env_default("GRACE_DIFF_GEOMETRY", "1280x1024x24"),
-    )
-    parser.add_argument(
-        "--jobs",
-        default=parse_env_default("GRACE_DIFF_JOBS", os.environ.get("JOBS", "1")),
-    )
-    parser.add_argument(
-        "--screenshot-region",
-        default=parse_env_default("GRACE_DIFF_SCREENSHOT_REGION", "0,0,680,700"),
-    )
-    parser.add_argument("--clean", action="store_true")
-    parser.add_argument(
-        "--install-deps",
-        action="store_true",
-        help="install minimal Ubuntu packages on the remote via sudo apt-get",
-    )
-    parser.add_argument(
-        "--local",
-        action="store_true",
-        default=parse_env_bool("GRACE_DIFF_LOCAL"),
-        help=(
-            "run the build / capture / compare pipeline on the local host "
-            "instead of SSHing to --remote."
-        ),
-    )
-    parser.add_argument(
-        "--mae-threshold",
-        type=float,
-        default=float(parse_env_default("GRACE_DIFF_MAE_THRESHOLD", "0.10")),
-    )
-    parser.add_argument(
-        "--changed-threshold",
-        type=float,
-        default=float(parse_env_default("GRACE_DIFF_CHANGED_THRESHOLD", "0.25")),
-    )
-    parser.add_argument(
-        "--top",
-        type=int,
-        default=int(parse_env_default("GRACE_DIFF_TOP", "12")),
-    )
-    parser.add_argument(
-        "--out-root",
-        type=Path,
-        default=Path(parse_env_default("GRACE_DIFF_OUT_ROOT", DEFAULT_OUT_ROOT)),
-        help="local artifact directory for synced screenshots, diffs, TSV, and JUnit",
-    )
-    parser.add_argument(
-        "--compare-location",
-        choices=("remote", "local"),
-        default=None,
-    )
-    args = parser.parse_args()
-
-    if not re.fullmatch(r"\d+", args.display):
-        parser.error("--display must be a numeric X display index")
-    if not re.fullmatch(r"\d+", str(args.jobs)):
-        parser.error("--jobs must be a positive integer")
-    if int(args.jobs) <= 0:
-        parser.error("--jobs must be a positive integer")
-    if not re.fullmatch(r"\d+,\d+,\d+,\d+", args.screenshot_region):
-        parser.error("--screenshot-region must use x,y,width,height")
-
-    if args.remote_root is None:
-        env_remote_root = os.environ.get("GRACE_DIFF_REMOTE_ROOT")
-        if env_remote_root:
-            args.remote_root = env_remote_root
-        elif args.local:
-            args.remote_root = str(args.out_root / "_work")
-        else:
-            args.remote_root = "/tmp/libx11-compat-grace-differential"
-
-    if args.compare_location is None:
-        env_compare_location = os.environ.get("GRACE_DIFF_COMPARE_LOCATION")
-        if env_compare_location:
-            if env_compare_location not in ("remote", "local"):
-                parser.error("GRACE_DIFF_COMPARE_LOCATION must be 'remote' or 'local'")
-            args.compare_location = env_compare_location
-        elif args.local:
-            args.compare_location = "local"
-        else:
-            args.compare_location = "remote"
-
-    if args.local:
-        try:
-            check_local_paths(args.out_root, Path(args.remote_root))
-        except ValueError as error:
-            parser.error(str(error))
-
-    remote_repo = sync_repo(args, extra_excludes=["/.git/", "/externals/"])
-    remote_status = 0
-    compare_status = 0
-    fetch_status = 0
-    try:
-        execute(args, remote_script(args, remote_repo))
-    except subprocess.CalledProcessError as error:
-        remote_status = error.returncode
-
-    if args.compare_location == "remote" and not remote_status:
-        try:
-            execute(args, remote_compare_script(args))
-        except subprocess.CalledProcessError as error:
-            compare_status = error.returncode
-
-    try:
-        system_dir, compat_dir, out_root = fetch_results(
-            args,
-            fetch_remote_compare=args.compare_location == "remote"
-            and not remote_status,
-        )
-    except subprocess.CalledProcessError as error:
-        fetch_status = error.returncode
-        system_dir = compat_dir = out_root = None
-        print(
-            f"warning: result fetch failed (exit {fetch_status})",
-            file=sys.stderr,
-        )
-
-    if args.compare_location == "local" and system_dir is not None:
-        try:
-            compare(args, system_dir, compat_dir, out_root)
-        except subprocess.CalledProcessError as error:
-            compare_status = error.returncode
-
-    if remote_status:
-        sys.exit(remote_status)
-    if compare_status:
-        sys.exit(compare_status)
-    if fetch_status:
-        sys.exit(fetch_status)
+{CAPTURE_FINISH_SH}"""
 
 
 if __name__ == "__main__":
-    main()
+    differential.main(
+        "grace",
+        (
+            "Build Grace (xmgrace) on a Linux SSH host against system OpenMotif "
+            "and libx11-compat, capture the startup screenshot, and compare."
+        ),
+        remote_script,
+        sync_excludes=["/.git/", "/externals/"],
+    )

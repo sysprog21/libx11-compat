@@ -70,7 +70,9 @@ env:
   # bitmap the TTF path cannot match at any width - so those two stay
   # allow-listed in mk/motif.mk.)
   DIFFERENTIAL_PKGS: "imagemagick python3-pil rsync xauth xvfb xdotool xfonts-base xfonts-100dpi xfonts-75dpi xfonts-scalable fonts-urw-base35"
-  MOTIF_BUILD_PKGS: "autoconf automake libtool bison flex gawk m4"
+  # Motif requires Xft, Xrender and fontconfig; libxft-dev pulls in
+  # libxrender-dev.
+  MOTIF_BUILD_PKGS: "autoconf automake libtool bison flex gawk m4 libfontconfig1-dev libxft-dev"
   OSIRIS_BUILD_PKGS: "meson ninja-build libjpeg-dev libpng-dev libfreetype-dev"
 
 jobs:
@@ -162,7 +164,6 @@ jobs:
       - name: Run Motif differential
         env:
           MOTIF_DIFF_LOCAL: "1"
-          MOTIF_DIFF_COMPARE_LOCATION: local
           MOTIF_DIFF_JOBS: "2"
         run: make check-differential-motif
 
@@ -191,22 +192,16 @@ jobs:
     timeout-minutes: 12
     env:
       MOTIF_YACC: "bison -y"
-      # ViolaWWW startup is slower than Motif demos but 2s is sufficient
-      # for the home-page render to settle under Xvfb.
-      VIOLAWWW_DIFF_SECONDS: "2"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
       - name: Install build + system X11 dependencies
-        # libxrender-dev covers the ViolaWWW build paths the base
-        # SYSTEM_X11_DEV_PKGS list doesn't include.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ${{ env.COMMON_BUILD_PKGS }} ${{ env.MOTIF_BUILD_PKGS }} \
-            ${{ env.SYSTEM_X11_DEV_PKGS }} ${{ env.DIFFERENTIAL_PKGS }} \
-            libxrender-dev
+            ${{ env.SYSTEM_X11_DEV_PKGS }} ${{ env.DIFFERENTIAL_PKGS }}
 
       - name: Cache upstream tarballs and extracted source/headers
         uses: actions/cache@v6
@@ -252,7 +247,6 @@ jobs:
       - name: Run ViolaWWW differential
         env:
           VIOLAWWW_DIFF_LOCAL: "1"
-          VIOLAWWW_DIFF_COMPARE_LOCATION: local
           VIOLAWWW_DIFF_JOBS: "2"
         run: make check-differential-violawww
 
@@ -342,7 +336,6 @@ jobs:
       - name: Run Mosaic differential
         env:
           MOSAIC_DIFF_LOCAL: "1"
-          MOSAIC_DIFF_COMPARE_LOCATION: local
           MOSAIC_DIFF_JOBS: "2"
         run: make check-differential-mosaic
 
@@ -437,7 +430,6 @@ jobs:
       - name: Run Osiris differential
         env:
           OSIRIS_DIFF_LOCAL: "1"
-          OSIRIS_DIFF_COMPARE_LOCATION: local
           OSIRIS_DIFF_JOBS: "2"
         run: make check-differential-osiris
 
@@ -520,7 +512,6 @@ jobs:
       - name: Run Xfig differential
         env:
           XFIG_DIFF_LOCAL: "1"
-          XFIG_DIFF_COMPARE_LOCATION: local
           XFIG_DIFF_JOBS: "2"
         run: make check-differential-xfig
 
@@ -600,7 +591,6 @@ jobs:
       - name: Run XCircuit differential
         env:
           XCIRCUIT_DIFF_LOCAL: "1"
-          XCIRCUIT_DIFF_COMPARE_LOCATION: local
           XCIRCUIT_DIFF_JOBS: "2"
         run: make check-differential-xcircuit
 
@@ -630,7 +620,7 @@ jobs:
   # the same 2.3.x toolkit the balooii patch set targets) and once
   # against libx11-compat + the bundled thentenaar/motif. Both render
   # the Motif toolbox under Xvfb and the startup screen is compared.
-  # Validated on node11 (OpenMotif 2.3.8): MAE 0.072, changed 0.194 for
+  # Validated remotely (OpenMotif 2.3.8): MAE 0.072, changed 0.194 for
   # the toolbox screen, comfortably under the 0.16 / 0.42 thresholds.
   # The compat side builds the bundled Motif, so this job carries the
   # MOTIF_BUILD_PKGS autoreconf chain and the MOTIF_YACC override.
@@ -704,7 +694,6 @@ jobs:
       - name: Run GIMP differential
         env:
           GIMP_DIFF_LOCAL: "1"
-          GIMP_DIFF_COMPARE_LOCATION: local
           GIMP_DIFF_JOBS: "2"
         run: make check-differential-gimp-motif
 
@@ -735,7 +724,7 @@ jobs:
   # (libmotif-dev) + libXft, and once against libx11-compat + the bundled
   # thentenaar/motif + the SDL_ttf-backed libXft-compat. Both render the
   # editor under Xvfb and the startup + opened-fixture screens are compared.
-  # Validated on node11 (OpenMotif 2.3.8 + system Xft); the GitHub-runner
+  # Validated remotely (OpenMotif 2.3.8 + system Xft); the GitHub-runner
   # path is the local counterpart and shares the script with the SSH route.
   # The compat side builds the bundled Motif, so this job carries the
   # MOTIF_BUILD_PKGS autoreconf chain and the MOTIF_YACC override.
@@ -749,17 +738,16 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install build + system X11 dependencies
-        # libmotif-dev supplies the system OpenMotif baseline; libxft-dev /
-        # libfontconfig1-dev / libxrender-dev back the system-side Xft text
-        # path. fonts-dejavu-core gives fontconfig a scalable family so the
-        # system side renders real glyphs rather than tofu under Xvfb.
+        # libmotif-dev supplies the system OpenMotif baseline; the Xft dev set
+        # in MOTIF_BUILD_PKGS backs the system-side Xft text path.
+        # fonts-dejavu-core gives fontconfig a scalable family so the system
+        # side renders real glyphs rather than tofu under Xvfb.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ${{ env.COMMON_BUILD_PKGS }} ${{ env.SYSTEM_X11_DEV_PKGS }} \
             ${{ env.DIFFERENTIAL_PKGS }} ${{ env.MOTIF_BUILD_PKGS }} \
-            libmotif-dev libfontconfig1-dev libxft-dev libxrender-dev \
-            fonts-dejavu-core
+            libmotif-dev fonts-dejavu-core
 
       - name: Cache upstream tarballs and extracted source/headers
         # Exclude the XNEdit clone so its dedicated cache below owns it,
@@ -816,7 +804,6 @@ jobs:
       - name: Run XNEdit differential
         env:
           XNEDIT_DIFF_LOCAL: "1"
-          XNEDIT_DIFF_COMPARE_LOCATION: local
           XNEDIT_DIFF_JOBS: "2"
         run: make check-differential-xnedit
 
@@ -911,7 +898,6 @@ jobs:
       - name: Run xwpe differential
         env:
           XWPE_DIFF_LOCAL: "1"
-          XWPE_DIFF_COMPARE_LOCATION: local
           XWPE_DIFF_JOBS: "2"
         run: make check-differential-xwpe
 
@@ -1019,7 +1005,6 @@ jobs:
       - name: Run XEphem differential
         env:
           XEPHEM_DIFF_LOCAL: "1"
-          XEPHEM_DIFF_COMPARE_LOCATION: local
           XEPHEM_DIFF_JOBS: "2"
         run: make check-differential-xephem
 
@@ -1051,7 +1036,7 @@ jobs:
   # plot under Xvfb and the screen is compared. Because the canvas is mostly
   # white background, the replay also asserts region_non_background over the plot
   # rect on both sides so the axes/curve cannot silently blank while the whole-
-  # frame diff stays under threshold. Validated on node11 (OpenMotif 2.3.8): the
+  # frame diff stays under threshold. Validated remotely (OpenMotif 2.3.8): the
   # startup capture measures MAE 0.038, changed 0.123, under the 0.10 / 0.25
   # thresholds. The compat side builds the bundled Motif, so this job carries the
   # MOTIF_BUILD_PKGS autoreconf chain and the MOTIF_YACC override.
@@ -1133,7 +1118,6 @@ jobs:
       - name: Run Grace differential
         env:
           GRACE_DIFF_LOCAL: "1"
-          GRACE_DIFF_COMPARE_LOCATION: local
           GRACE_DIFF_JOBS: "2"
         run: make check-differential-grace
 
@@ -1232,7 +1216,6 @@ jobs:
       - name: Run XMMS differential
         env:
           XMMS_DIFF_LOCAL: "1"
-          XMMS_DIFF_COMPARE_LOCATION: local
           XMMS_DIFF_JOBS: "2"
         run: make check-differential-xmms
 

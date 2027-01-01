@@ -1,5 +1,5 @@
 XEPHEM_URL := https://github.com/XEphem/XEphem
-XEPHEM_REVISION := c8a0157284aa898c5308d4dfa8de9e2ff1660c89
+XEPHEM_REVISION := f88018d53439edf75b8d92710b8282513ac21a6f
 XEPHEM_CLONE_FLAGS ?= --filter=blob:none --no-checkout
 XEPHEM_SRC_DIR := $(OUT)/upstream/xephem-src
 XEPHEM_SOURCE_STAMP := $(XEPHEM_SRC_DIR)/.source-stamp
@@ -88,7 +88,7 @@ $(UI_SMOKE_OUT_ROOT)/xephem-startup/.stamp: FORCE $(XEPHEM_BIN)
 	$(Q)touch $@
 
 XEPHEM_DIFF_DISPLAY ?= 118
-# Calibrated on node11 (OpenMotif 2.3.8): the startup control window
+# Calibrated remotely (OpenMotif 2.3.8): the startup control window
 # measures MAE 0.140, changed-pixel 0.387 against the libx11-compat
 # stack. XEphem mixes Motif chrome with a custom-drawn sky canvas and
 # the two sides render text through different font engines (system core

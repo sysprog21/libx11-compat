@@ -160,6 +160,10 @@ extern Picture XRenderCreatePicture(Display *dpy,
                                     unsigned long valuemask,
                                     _Xconst void *attributes);
 extern void XRenderFreePicture(Display *dpy, Picture picture);
+extern Cursor XRenderCreateCursor(Display *dpy,
+                                  Picture source,
+                                  unsigned int x,
+                                  unsigned int y);
 extern void XRenderComposite(Display *dpy,
                              int op,
                              Picture src,

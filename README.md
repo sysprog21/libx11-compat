@@ -125,7 +125,7 @@ but each exercises behavior that small examples do not reach.
   build/mosaic/source/src/Mosaic         # launch the browser
   ```
 
-- [Osiris](https://centre.libranext.com/libranext/osiris): a maintained Qt 2.3.2 fork builds against `libX11-compat`, `libXext-compat`, `libXmu-compat`, and the link-only `libICE-compat` / `libSM-compat` shims.
+- [Osiris](https://github.com/habaneropep2019/osiris): a maintained Qt 2.3.2 fork builds against `libX11-compat`, `libXext-compat`, `libXmu-compat`, and the link-only `libICE-compat` / `libSM-compat` shims.
   This is the Qt2 validation target and exercises widget stacking, popup/menu placement, font metrics, timer delivery, expose handling, event-loop responsiveness, and Qt Designer behavior.
   The in-tree build disables Osiris Xft, OpenGL, SM, MNG, and GIF feature probes so the default dependency boundary stays SDL2, SDL2_ttf, and pixman.
   Building this workload requires Meson, Ninja, libjpeg, libpng, and freetype; override the Meson and Ninja paths with `OSIRIS_MESON=/path/to/meson` and `OSIRIS_NINJA=/path/to/ninja` if needed.

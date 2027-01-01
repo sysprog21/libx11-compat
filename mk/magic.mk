@@ -13,7 +13,7 @@
 # the one that exercises TkX11 through libx11-compat.
 
 MAGIC_URL := https://github.com/RTimothyEdwards/magic
-MAGIC_REVISION := 17ac06a24a952380ade3a7d33cd2f0c3943dfc12
+MAGIC_REVISION := c0c9c8f4e1b47137ecb867df328c3bf1b181902c
 MAGIC_SRC_DIR := $(OUT)/upstream/magic-src
 MAGIC_SOURCE_STAMP := $(MAGIC_SRC_DIR)/.source-stamp
 MAGIC_PATCHES := $(sort $(wildcard compat/magic-patches/*.patch))

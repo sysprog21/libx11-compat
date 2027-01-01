@@ -200,6 +200,7 @@ int main(void)
     REF(XRenderFindVisualFormat);
     REF(XRenderCreatePicture);
     REF(XRenderFreePicture);
+    REF(XRenderCreateCursor);
     REF(XRenderComposite);
     REF(XRenderFillRectangle);
     REF(XRenderFillRectangles);
@@ -260,8 +261,12 @@ int main(void)
     REF(FcCharSetDestroy);
     REF(FcObjectSetCreate);
     REF(FcObjectSetAdd);
+    REF(FcObjectSetBuild);
     REF(FcObjectSetDestroy);
     REF(FcPatternAdd);
+    REF(FcPatternBuild);
+    REF(FcPatternFilter);
+    REF(FcPatternEqualSubset);
     REF(FcPatternAddString);
     REF(FcPatternAddInteger);
     REF(FcPatternAddCharSet);

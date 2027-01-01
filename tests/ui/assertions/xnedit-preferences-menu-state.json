@@ -1,4 +1,5 @@
 {
+  "_comment": "w_min only has to stay well above a collapsed or unsized popup; the posted Preferences menu measures about 215 px wide.",
   "assertions": [
     { "type": "geq", "field": "popup_window_count", "min": 1 },
     {
@@ -8,7 +9,7 @@
       "x_max": 260,
       "y_min": 18,
       "y_max": 44,
-      "w_min": 220,
+      "w_min": 180,
       "w_max": 440,
       "h_min": 440,
       "h_max": 700

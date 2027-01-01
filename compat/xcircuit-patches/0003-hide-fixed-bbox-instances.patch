@@ -1,6 +1,8 @@
---- a/functions.c
-+++ b/functions.c
-@@ -2777,7 +2777,7 @@ void UDrawObject(objinstptr theinstance, short level, int passcolor,
+diff --git a/cairo.c b/cairo.c
+index 7c7f7f1..2b54e48 100644
+--- a/cairo.c
++++ b/cairo.c
+@@ -426,7 +426,7 @@ void UDrawObject(objinstptr theinstance, short level, int passcolor,
  
         switch(ELEMENTTYPE(*areagen)) {
  	  case(POLYGON):
@@ -8,10 +10,12 @@
 +	     if (level == 0 || !((TOPOLY(areagen))->style & (BBOX | FIXEDBBOX)))
                  UDrawPolygon(TOPOLY(areagen), passwidth);
  	     break;
- 
---- a/cairo.c
-+++ b/cairo.c
-@@ -426,7 +426,7 @@ void UDrawObject(objinstptr theinstance, short level, int passcolor,
+    
+diff --git a/functions.c b/functions.c
+index 6559e63..23bdaf0 100644
+--- a/functions.c
++++ b/functions.c
+@@ -2828,7 +2828,7 @@ void UDrawObject(objinstptr theinstance, short level, int passcolor,
  
         switch(ELEMENTTYPE(*areagen)) {
  	  case(POLYGON):

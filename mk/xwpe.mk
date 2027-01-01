@@ -1,5 +1,5 @@
 XWPE_URL := https://github.com/vejeta/xwpe
-XWPE_REVISION := 88290d5bb17098c2071408d5a090eecf8f3aba02
+XWPE_REVISION := 8a74c9b69ae5e648db9201a0c771defb710d3494
 XWPE_CLONE_FLAGS ?= --filter=blob:none --no-checkout
 XWPE_SRC_DIR := $(OUT)/upstream/xwpe
 XWPE_SOURCE_STAMP := $(XWPE_SRC_DIR)/.source-stamp
@@ -103,7 +103,7 @@ XWPE_DIFF_DISPLAY ?= 114
 # heights, so the File-Manager dialog centers a bit differently and every
 # text row carries an antialiasing fringe. That puts the baseline mean
 # error near 0.14 and the changed-pixel ratio near 0.24 (measured on
-# node11); the thresholds leave headroom for that structural gap plus
+# remote); the thresholds leave headroom for that structural gap plus
 # runner-to-runner font variance while still failing on a gross regression
 # (a blank pane, an unpainted background, or inverted colors all push the
 # error well past these).

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""GLX differential on a Linux SSH host (node11): render fixed GLES2 cases
+"""GLX differential on a Linux SSH host (DIFF_REMOTE): render fixed GLES2 cases
 through our GLX layer and through direct EGL on the same system Mesa driver, and
 assert the readbacks are identical. Any difference is our GLX->EGL translation.
 
 Unlike the Motif/Xfig differentials this needs no screenshot capture: the compare
 runs on the remote and this script just exits nonzero if the two dumps diverge.
 
-Env/flags: GLX_DIFF_REMOTE (default node11), GLX_DIFF_REMOTE_ROOT, GLX_DIFF_CC
+Env/flags: GLX_DIFF_REMOTE (default $DIFF_REMOTE), GLX_DIFF_REMOTE_ROOT, GLX_DIFF_CC
 (default gcc), GLX_DIFF_JOBS (default 1; the from-scratch lib build can race the
 upstream-header staging under -j, so 1 is the safe default).
 """
@@ -15,6 +15,7 @@ import argparse
 import sys
 
 from differential import (
+    default_remote,
     execute,
     parse_env_default,
     q,
@@ -67,9 +68,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Run the GLX-vs-direct-EGL differential on a Linux SSH host."
     )
-    parser.add_argument(
-        "--remote", default=parse_env_default("GLX_DIFF_REMOTE", "node11")
-    )
+    parser.add_argument("--remote", default=default_remote("GLX_DIFF_REMOTE"))
     parser.add_argument(
         "--remote-root",
         default=parse_env_default(

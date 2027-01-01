@@ -115,7 +115,6 @@ endif
 VIOLAWWW_DIFF_DISPLAY ?= 102
 VIOLAWWW_DIFF_MAE_THRESHOLD ?= 0.12
 VIOLAWWW_DIFF_CHANGED_THRESHOLD ?= 0.35
-VIOLAWWW_DIFF_SECONDS ?= 5
 VIOLAWWW_SMOKE_DEPS ?= violawww
 $(eval $(call app_differential_defaults,VIOLAWWW,violawww))
 
@@ -124,7 +123,7 @@ $(eval $(call app_differential_defaults,VIOLAWWW,violawww))
 ## by the GitHub Actions differential workflow); otherwise the script
 ## SSHes to VIOLAWWW_DIFF_REMOTE.
 check-differential-violawww:
-	$(call run_differential,VIOLAWWW,violawww,VIOLAWWW_DIFF_SECONDS)
+	$(call run_differential,VIOLAWWW,violawww)
 
 # Pin vw's window at a known origin/size so screenshot crops capture
 # the X client's pixels instead of whatever the host desktop happens to
@@ -158,7 +157,7 @@ $(UI_SMOKE_OUT_ROOT)/violawww-help/.stamp: FORCE $(VIOLAWWW_SMOKE_DEPS)
 	$(call ui_replay,violawww-help,$(abspath $(VIOLAWWW_VW)),$(abspath $(VIOLAWWW_WORK_DIR)),$(VIOLAWWW_HELP_SMOKE_REGION),$(call violawww_smoke_args,violawww-help))
 	$(Q)touch $@
 
-## Run local replay-only UI smoke checks that do not require node11
+## Run local replay-only UI smoke checks that do not require a remote host
 check-smoke: check-smoke-violawww check-smoke-motif
 
 violawww-clean:

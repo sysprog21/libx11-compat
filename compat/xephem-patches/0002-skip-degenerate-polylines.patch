@@ -1,9 +1,10 @@
-diff -uNr a/GUI/xephem/ps.c b/GUI/xephem/ps.c
+diff --git a/GUI/xephem/ps.c b/GUI/xephem/ps.c
+index 9286a01..2107d6f 100644
 --- a/GUI/xephem/ps.c
 +++ b/GUI/xephem/ps.c
-@@ -743,8 +743,10 @@
- int nxp;
- int mode;
+@@ -708,8 +708,10 @@ XPSDrawLine (Display * dsp, Drawable win, GC gc, int x1, int y1, int x2, int y2)
+ void
+ XPSDrawLines (Display * dsp, Drawable win, GC gc, XPoint xp[], int nxp, int mode)
  {
 +	if (nxp < 2)
 +	    return;
@@ -13,7 +14,7 @@ diff -uNr a/GUI/xephem/ps.c b/GUI/xephem/ps.c
  	    return;
  
  	setColor (dsp, gc);
-@@ -1440,7 +1442,7 @@
+@@ -1322,7 +1324,7 @@ doEllipse (int fill, Display * dsp, Drawable win, GC gc, int x, int y, int a0, u
  	}
  	if (fill)
  	    XFillPolygon (dsp, win, gc, xpt, nxpt, Convex, CoordModeOrigin);
