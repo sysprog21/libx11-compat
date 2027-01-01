@@ -25,7 +25,10 @@ ALL_DEPS += $(OUT)/xext-compat.d \
             $(OUT)/xi-compat.d \
             $(OUT)/ice-compat.d \
             $(OUT)/sm-compat.d \
-            $(OUT)/xft-compat.d
+            $(OUT)/xft-compat.d \
+            $(OUT)/xcb-compat.d \
+            $(OUT)/xcb-requests.d \
+            $(OUT)/xlib-xcb-compat.d
 ALL_DEPS += $(GL4ES_OBJS:.o=.d)
 ifdef XMU_UPSTREAM_OBJS
   ALL_DEPS += $(XMU_UPSTREAM_OBJS:.o=.d)
