@@ -19381,6 +19381,71 @@ static int test_present_dirty_rect_coalescing(Display *display)
     return 1;
 }
 
+/* A present of known damage reads back exactly its area: the counters that the
+ * per-window rows of the render-stats file are made from.
+ */
+static int test_present_read_accounting(Display *display)
+{
+    enum { W = 64, H = 48 };
+    Window root = DefaultRootWindow(display);
+    Window window = XCreateSimpleWindow(display, root, 40, 40, W, H, 0, 0, 0);
+    CHECK(window != None, "present accounting: window creation failed");
+    CHECK(XMapWindow(display, window), "present accounting: map failed");
+    GC gc = XCreateGC(display, window, 0, NULL);
+    CHECK(gc, "present accounting: GC creation failed");
+    XSetForeground(display, gc, 0xFF00FF00);
+    CHECK(XFillRectangle(display, window, gc, 0, 0, W, H),
+          "present accounting: fill failed");
+    XFlush(display);
+    drawWindowDataToScreen();
+
+    WindowStruct *top = GET_WINDOW_STRUCT(window);
+    CHECK(top->sdlWindow != NULL, "present accounting: window not realized");
+
+    /* Settled: the next present carries only what is marked below. */
+    SDL_Rect damage = {2, 3, 4, 5};
+    markWindowNeedsPresentRect(window, &damage);
+    RenderStatsSnapshot before, after;
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&before);
+    drawWindowDataToScreen();
+    renderStatsSnapshot(&after);
+    renderStatsSetEnabled(False);
+    CHECK(!top->needsPresent, "present accounting: the damage was not shown");
+    CHECK(renderStatsDelta(&before, &after, RENDER_STAT_READ_CALLS) == 1,
+          "present accounting: a 4x5 damage took other than one read");
+    CHECK(renderStatsDelta(&before, &after, RENDER_STAT_READ_PIXELS) == 20,
+          "present accounting: a 4x5 damage did not read 20 pixels");
+    CHECK(renderStatsDelta(&before, &after, RENDER_STAT_READ_BYTES) == 80,
+          "present accounting: a 4x5 damage did not read 80 bytes");
+
+    /* Nothing marked, nothing read. */
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&before);
+    drawWindowDataToScreen();
+    renderStatsSnapshot(&after);
+    renderStatsSetEnabled(False);
+    CHECK(renderStatsDelta(&before, &after, RENDER_STAT_READ_CALLS) == 0,
+          "present accounting: an idle present read pixels back");
+
+    /* Marking the whole window reads every pixel of it. */
+    markWindowNeedsPresentRect(window, NULL);
+    SDL_Rect whole = {0, 0, W, H};
+    markWindowNeedsPresentRect(window, &whole);
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&before);
+    drawWindowDataToScreen();
+    renderStatsSnapshot(&after);
+    renderStatsSetEnabled(False);
+    CHECK(renderStatsDelta(&before, &after, RENDER_STAT_READ_PIXELS) ==
+              (uint64_t) W * H,
+          "present accounting: a whole-window present missed pixels");
+
+    XFreeGC(display, gc);
+    XDestroyWindow(display, window);
+    return 1;
+}
+
 /* Child windows share the top-level backing, so a child's pixels linger there
  * after it moves. When the old and new footprints overlap, clearing the vacated
  * area must not be clipped by the child at its new position, or stale pixels in
@@ -23496,6 +23561,7 @@ int main(void)
     run_test("windows", test_windows);
     run_test("present_dirty_rect_coalescing",
              test_present_dirty_rect_coalescing);
+    run_test("present_read_accounting", test_present_read_accounting);
     run_test("suppressed_show_echo_reports_no_event",
              test_suppressed_show_echo_reports_no_event);
     run_test("fonts", test_fonts);

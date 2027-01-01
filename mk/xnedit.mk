@@ -108,7 +108,6 @@ XNEDIT_SMOKE_GEOMETRY ?= 120x45+0+0
 # xnedit-<scenario>-latency-<os>-<backend>.json is used when there is one, else
 # the unkeyed file. The two spans a menu open must produce are required, and
 # timing is advisory until comparable history says otherwise.
-XNEDIT_BASELINE_KEY = $(shell uname -s | tr '[:upper:]' '[:lower:]')-$(SDL_BACKEND)
 XNEDIT_LATENCY_ARGS ?= --require-span menu_open_ms --require-span scroll_settle_ms --advisory
 XNEDIT_SMOKE_REGION ?= 0,0,900,650
 XNEDIT_FIXTURE := $(abspath tests/ui/fixtures/xnedit-fixture.txt)
@@ -175,7 +174,7 @@ $$(UI_SMOKE_OUT_ROOT)/xnedit-$(1)/.stamp: FORCE $$(XNEDIT_BIN) $(2)
 $(if $(4),	$$(Q)$$(PYTHON) scripts/mine-timeline-latency.py \
 	    $$(abspath $$(UI_SMOKE_OUT_ROOT))/xnedit-$(1)/timeline.jsonl \
 	    --out $$(abspath $$(UI_SMOKE_OUT_ROOT))/xnedit-$(1)/latency.json \
-	    --baseline $$(or $$(wildcard tests/ui/baselines/xnedit-$(1)-latency-$$(XNEDIT_BASELINE_KEY).json),tests/ui/baselines/xnedit-$(1)-latency.json) \
+	    --baseline $$(or $$(wildcard tests/ui/baselines/xnedit-$(1)-latency-$$(UI_BASELINE_KEY).json),tests/ui/baselines/xnedit-$(1)-latency.json) \
 	    $$(XNEDIT_LATENCY_ARGS))
 	$$(Q)touch $$@
 endef

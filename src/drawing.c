@@ -304,13 +304,8 @@ static Bool presentWasmOverlayToHost(Window overlay,
 #else
         SDL_BlitScaled(staging, &stagingSrc, hostSurface, &dst);
 #endif
-#ifdef LIBX11_COMPAT_SDL3
-        presented =
-            SDL_UpdateWindowSurfaceRects(hostStruct->sdlWindow, &dst, 1);
-#else
         presented =
             SDL_UpdateWindowSurfaceRects(hostStruct->sdlWindow, &dst, 1) == 0;
-#endif
     }
     SDL_FreeSurface(staging);
 
@@ -615,7 +610,9 @@ static FILE *renderStatsFile(void)
                 setvbuf(file, NULL, _IOLBF, 0);
                 fprintf(file,
                         "event\telapsed_ms\treadback_ms\tupdate_"
-                        "ms\twindows\tpixels\n");
+                        "ms\twindows\tpixels\tread_calls\tread_pixels\t"
+                        "read_bytes\tupdate_rects\tupdate_bytes\twindow\t"
+                        "path\n");
             }
         }
     }
@@ -978,12 +975,48 @@ static void demoteWindowToSoftwarePresent(WindowStruct *child)
     softwareDemotionCountForTest++;
 }
 
+/* What presenting one window did, for its row in the render-stats file. Reads
+ * are the counters' difference, so a failed accelerated attempt and the
+ * software fallback after it are counted together in one row.
+ */
+typedef struct {
+    uint64_t readNs, updateNs, pixels;
+    uint64_t updateRects, updateBytes;
+    const char *path;
+    Bool fellBack; /* an accelerated attempt failed and software took over */
+    Bool ok; /* the frame reached the window: every update call succeeded */
+} PresentTally;
+
+/* Count rects handed to a software surface update, and their bytes. */
+static void countSurfaceUpdate(PresentTally *tally,
+                               const SDL_Surface *surface,
+                               const SDL_Rect *rects,
+                               int count)
+{
+    for (int i = 0; i < count; i++) {
+        tally->updateRects++;
+        tally->updateBytes += rectPixels(&rects[i]) *
+                              (uint64_t) XC_SURFACE_BYTESPERPIXEL(surface);
+    }
+}
+
+/* SDL2 has no result for a present; it counts as submitted if the stages before
+ * it succeeded. SDL3 reports it through xc_RenderPresent.
+ */
+static Bool submitRenderPresent(SDL_Renderer *renderer)
+{
+#ifdef LIBX11_COMPAT_SDL3
+    return SDL_RenderPresent(renderer) == 0;
+#else
+    SDL_RenderPresent(renderer);
+    return True;
+#endif
+}
+
 static Bool presentWindowAccelerated(Window win,
                                      WindowStruct *child,
                                      SDL_Renderer *screen,
-                                     uint64_t *readbackNs,
-                                     uint64_t *updateNs,
-                                     uint64_t *presentedPixels)
+                                     PresentTally *tally)
 {
     int w, h;
     GET_WINDOW_DIMS(win, w, h);
@@ -1136,7 +1169,7 @@ static Bool presentWindowAccelerated(Window win,
         }
         framePixels += rectPixels(&rects[r]);
     }
-    *readbackNs += monotonicNowNs() - readStart;
+    tally->readNs += monotonicNowNs() - readStart;
 
     uint64_t updateStart = monotonicNowNs();
 #if defined(__APPLE__)
@@ -1210,16 +1243,17 @@ static Bool presentWindowAccelerated(Window win,
         LOG("SDL_RenderCopy failed in %s: %s\n", __func__, SDL_GetError());
         goto fail;
     }
-    SDL_RenderPresent(child->presentRenderer);
-    *updateNs += monotonicNowNs() - updateStart;
+    Bool submitted = submitRenderPresent(child->presentRenderer);
+    tally->updateNs += monotonicNowNs() - updateStart;
 
     child->needsPresent = False;
     child->hasPresentRect = False;
     pixman_region32_clear(&child->dirty);
     child->fullyDirty = False;
     child->hasPresented = True;
-    *presentedPixels += framePixels;
+    tally->pixels += framePixels;
     timelineTapPresent(win, (size_t) nrects, framePixels);
+    tally->ok = submitted;
     return True;
 
 fail:
@@ -1261,14 +1295,15 @@ fail:
  * flight) clampW/clampH equal the surface, the condition is false, and nothing
  * runs - a no-op in steady state.
  */
-static void fillPresentMargin(Window window,
+static Bool fillPresentMargin(Window window,
                               SDL_Window *sdlWindow,
                               SDL_Surface *winSurface,
                               int clampW,
-                              int clampH)
+                              int clampH,
+                              PresentTally *tally)
 {
     if (winSurface->w <= clampW && winSurface->h <= clampH)
-        return;
+        return True;
 
     unsigned long bg = resolvedWindowBackgroundColor(window);
     Uint32 fill = mapColorToPixel(XC_SURFACE_FORMAT(winSurface), bg);
@@ -1287,7 +1322,348 @@ static void fillPresentMargin(Window window,
         SDL_FillRect(winSurface, &bottom, fill);
         marginRects[marginCount++] = bottom;
     }
-    SDL_UpdateWindowSurfaceRects(sdlWindow, marginRects, marginCount);
+    countSurfaceUpdate(tally, winSurface, marginRects, marginCount);
+    return SDL_UpdateWindowSurfaceRects(sdlWindow, marginRects, marginCount) ==
+           0;
+}
+
+/* The totals of one drawWindowDataToScreen pass, which its batch row reports.
+ */
+typedef struct {
+    size_t attempted, presented;
+    uint64_t readNs, updateNs, pixels;
+    uint64_t readCalls, readPixels, readBytes;
+    uint64_t updateRects, updateBytes;
+} PresentBatch;
+
+/* Add one window's tally to the batch and give it a row of its own. The reads
+ * are the counters' difference since before, so they hold every attempt made
+ * for the window.
+ */
+static void recordWindowPresent(PresentBatch *batch,
+                                Window win,
+                                const PresentTally *tally,
+                                const RenderStatsSnapshot *before,
+                                uint64_t startNs)
+{
+    RenderStatsSnapshot after;
+    renderStatsSnapshot(&after);
+    uint64_t calls = renderStatsDelta(before, &after, RENDER_STAT_READ_CALLS);
+    uint64_t pixels = renderStatsDelta(before, &after, RENDER_STAT_READ_PIXELS);
+    uint64_t bytes = renderStatsDelta(before, &after, RENDER_STAT_READ_BYTES);
+    batch->attempted++;
+    batch->presented += tally->ok ? 1 : 0;
+    batch->readNs += tally->readNs;
+    batch->updateNs += tally->updateNs;
+    batch->pixels += tally->pixels;
+    batch->readCalls += calls;
+    batch->readPixels += pixels;
+    batch->readBytes += bytes;
+    batch->updateRects += tally->updateRects;
+    batch->updateBytes += tally->updateBytes;
+    FILE *stats = renderStatsFile();
+    if (!stats)
+        return;
+    fprintf(stats,
+            "window\t%.3f\t%.3f\t%.3f\t%d\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64
+            "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%lu\t%s\n",
+            nsToMs(monotonicNowNs() - startNs), nsToMs(tally->readNs),
+            nsToMs(tally->updateNs), tally->ok ? 1 : 0, tally->pixels, calls,
+            pixels, bytes, tally->updateRects, tally->updateBytes,
+            (unsigned long) win, tally->fellBack ? "fallback" : tally->path);
+}
+
+/* Present one window that needs it: the accelerated path, else the software
+ * one, which an accelerated failure falls through to. Tally says what it did.
+ */
+static void presentOneWindow(Window win,
+                             WindowStruct *child,
+                             SDL_Renderer *screen,
+                             PresentTally *tally,
+                             Bool *screenTargetMutated)
+{
+    /* Accelerated windows never touch SDL_GetWindowSurface (mutually exclusive
+     * with the per-window renderer). The helper mutates the SCREEN render
+     * target for its readback, so flag the shared restore below.
+     */
+    if (!child->presentUsesSoftware && child->presentRenderer) {
+        tally->path = "accelerated";
+        *screenTargetMutated = True;
+        if (presentWindowAccelerated(win, child, screen, tally)) {
+            return;
+        }
+
+        /* Accelerated present failed mid-run. Rather than leave the frame dirty
+         * for a retry that will likely fail the same way, demote this window to
+         * the software path and present the same frame through it below.
+         * presentWindowAccelerated already restored the SCREEN target on its
+         * failure path, so the software path starts clean.
+         */
+        demoteWindowToSoftwarePresent(child);
+        tally->fellBack = True;
+        /* fall through to the software present path */
+    }
+
+    SDL_Surface *winSurface = SDL_GetWindowSurface(child->sdlWindow);
+    if (!winSurface) {
+        LOG("SDL_GetWindowSurface failed in %s: %s\n", __func__,
+            SDL_GetError());
+        return;
+    }
+
+    int w, h;
+    GET_WINDOW_DIMS(win, w, h);
+
+    /* Build the read rect list. fullyDirty (sentinel set by unionPresentRect on
+     * a NULL mark or rect-count overflow), or a window that has never presented
+     * before, falls back to a single full-window rect; otherwise walk the
+     * cached dirty region and pre-clamp each box against the X11 logical size,
+     * the backing texture size, and the SDL window surface size. Window surface
+     * and X11 logical w/h can diverge during resize and on high-DPI setups; an
+     * unclamped read overflows winSurface->pixels.
+     */
+    int texW = 0, texH = 0;
+    SDL_QueryTexture(child->sdlTexture, NULL, NULL, &texW, &texH);
+    int clampW = w;
+    if (texW < clampW)
+        clampW = texW;
+    int clampH = h;
+    if (texH < clampH)
+        clampH = texH;
+    if (clampW <= 0 || clampH <= 0)
+        return;
+    if (!child->hiDpiPromoted &&
+        (winSurface->w != clampW || winSurface->h != clampH)) {
+        tally->path = "scaled";
+        SDL_Rect source = {0, 0, clampW, clampH};
+        if (SDL_SetRenderTarget(screen, child->sdlTexture) != 0) {
+            LOG("SDL_SetRenderTarget(backing) failed in %s: %s\n", __func__,
+                SDL_GetError());
+            return;
+        }
+        SDL_RenderSetViewport(screen, NULL);
+        SDL_RenderSetClipRect(screen, NULL);
+        *screenTargetMutated = True;
+        SDL_Surface *staging = SDL_CreateRGBSurfaceWithFormat(
+            0, source.w, source.h, 32, SDL_PIXELFORMAT_RGBA8888);
+        if (!staging)
+            return;
+        SDL_SetSurfaceBlendMode(staging, SDL_BLENDMODE_NONE);
+        uint64_t readStart = monotonicNowNs();
+        int readRc =
+            SDL_RenderReadPixels(screen, &source, SDL_PIXELFORMAT_RGBA8888,
+                                 staging->pixels, staging->pitch);
+        tally->readNs += monotonicNowNs() - readStart;
+        if (readRc == 0) {
+            uint64_t updateStart = monotonicNowNs();
+            unsigned long bg = resolvedWindowBackgroundColor(win);
+            Uint32 bgPixel = mapColorToPixel(XC_SURFACE_FORMAT(winSurface), bg);
+            SDL_FillRect(winSurface, NULL, bgPixel);
+            double sx = child->hiDpiScaleX > 0.0 ? child->hiDpiScaleX : 1.0;
+            double sy = child->hiDpiScaleY > 0.0 ? child->hiDpiScaleY : 1.0;
+            SDL_Rect dst = {0, 0, (int) lround((double) source.w * sx),
+                            (int) lround((double) source.h * sy)};
+            if (dst.w > winSurface->w)
+                dst.w = winSurface->w;
+            if (dst.h > winSurface->h)
+                dst.h = winSurface->h;
+
+            /* Match the accelerated present's policy so a window looks the same
+             * whether it takes the accelerated or the software path: exact
+             * integer magnification of the whole backing covers the surface
+             * edge to edge and samples nearest for crisp pixels; everything
+             * else keeps the plain linear scaled blit.
+             */
+            Bool integerScalePresent =
+                presentUsesIntegerScale(sx, sy, source.w == w && source.h == h);
+            if (integerScalePresent) {
+                dst.w = winSurface->w;
+                dst.h = winSurface->h;
+            }
+#if defined(LIBX11_COMPAT_SDL3) || SDL_VERSION_ATLEAST(2, 0, 12)
+            xc_BlitScaledMode(staging, NULL, winSurface, &dst,
+                              integerScalePresent ? XC_SCALEMODE_NEAREST
+                                                  : XC_SCALEMODE_LINEAR);
+#else
+            SDL_BlitScaled(staging, NULL, winSurface, &dst);
+#endif
+            SDL_Rect whole = {0, 0, winSurface->w, winSurface->h};
+            Bool updated = SDL_UpdateWindowSurface(child->sdlWindow) == 0;
+            countSurfaceUpdate(tally, winSurface, &whole, 1);
+            tally->updateNs += monotonicNowNs() - updateStart;
+            child->needsPresent = False;
+            child->hasPresentRect = False;
+            pixman_region32_clear(&child->dirty);
+            child->fullyDirty = False;
+            child->hasPresented = True;
+            tally->ok = updated;
+            tally->pixels += (uint64_t) source.w * (uint64_t) source.h;
+            timelineTapPresent(win, 1,
+                               (uint64_t) source.w * (uint64_t) source.h);
+        }
+        SDL_FreeSurface(staging);
+        return;
+    }
+
+    /* Option 1b keeps the X11 backing at physical pixels, so the backing
+     * texture and the host window surface are the same size in steady state and
+     * the present is a 1:1 blit. During a live host resize SDL updates the
+     * window surface before the app repaints the backing at the new size, so
+     * winSurface can momentarily be larger (or smaller) than the backing. Never
+     * bilinearly upscale that transient mismatch: it turns one out-of-date
+     * frame into visibly blurred glyphs for the whole drag. Instead present 1:1
+     * into the overlapping region and leave any margin as background; the app's
+     * imminent repaint (resizeWindowTexture already recreated the backing at
+     * the new size and marked it fully dirty) delivers the sharp full frame.
+     * Clamp to the smaller of the backing and the live surface so the readback
+     * and blit stay in bounds either way.
+     */
+    if (winSurface->w < clampW)
+        clampW = winSurface->w;
+    if (winSurface->h < clampH)
+        clampH = winSurface->h;
+    if (clampW <= 0 || clampH <= 0)
+        return;
+
+    SDL_Rect bounds = {0, 0, clampW, clampH};
+
+    /* One-time per-window log recording the backing vs surface sizes. Under
+     * Option 1b the X11 backing is physical, so in steady state winSurface and
+     * the backing texture match and the present is 1:1.
+     */
+    if (!child->loggedPresentScale) {
+        int rendererOutputW = 0, rendererOutputH = 0;
+        SDL_GetRendererOutputSize(screen, &rendererOutputW, &rendererOutputH);
+        LOG("present-scale: window=%lu x11=(%dx%d) tex=(%dx%d) "
+            "winSurface=(%dx%d) rendererOutput=(%dx%d)\n",
+            win, w, h, texW, texH, winSurface->w, winSurface->h,
+            rendererOutputW, rendererOutputH);
+        child->loggedPresentScale = True;
+    }
+
+    SDL_Rect rects[DIRTY_RECT_BUDGET];
+    int nrects = buildPresentDirtyRects(child, &bounds, rects);
+    if (nrects == 0)
+        return;
+    if (SDL_SetRenderTarget(screen, child->sdlTexture) != 0) {
+        LOG("SDL_SetRenderTarget(backing) failed in %s: %s\n", __func__,
+            SDL_GetError());
+        return;
+    }
+    if (SDL_RenderSetViewport(screen, NULL) != 0) {
+        LOG("SDL_RenderSetViewport(NULL) failed in %s: %s\n", __func__,
+            SDL_GetError());
+        return;
+    }
+    if (SDL_RenderSetClipRect(screen, NULL) != 0) {
+        LOG("SDL_RenderSetClipRect(NULL) failed in %s: %s\n", __func__,
+            SDL_GetError());
+        return;
+    }
+    *screenTargetMutated = True;
+    Uint32 winFmt = XC_SURFACE_FMT_ENUM(winSurface);
+    Uint32 readFmt = SDL_PIXELFORMAT_RGBA8888;
+    int readRc = 0;
+
+    /* The surface-update list is built in rects[] itself: the direct branch
+     * submits exactly what it read, and the staging branch submits the blit
+     * destination, which SDL may have clipped. Nothing reads the original rect
+     * after its own iteration, so the pixel count is taken as each is read
+     * rather than from a second pass over the overwritten array.
+     */
+    uint64_t windowPixels = 0;
+    uint64_t readStart = monotonicNowNs();
+    if (winFmt == readFmt) {
+        /* Direct readback into the window's framebuffer. Saves one full-image
+         * memcpy on every present. SDL_RenderReadPixels accepts repeated writes
+         * into a single locked surface, so locking once across the per-rect
+         * loop amortizes the lock cost (which rebinds GL state on some
+         * backends).
+         */
+        if (SDL_LockSurface(winSurface) == 0) {
+            for (int r = 0; r < nrects; r++) {
+                Uint8 *pixels =
+                    (Uint8 *) winSurface->pixels +
+                    (size_t) rects[r].y * (size_t) winSurface->pitch +
+                    (size_t) rects[r].x *
+                        (size_t) XC_SURFACE_BYTESPERPIXEL(winSurface);
+                int rc = SDL_RenderReadPixels(screen, &rects[r], readFmt,
+                                              pixels, winSurface->pitch);
+                if (rc != 0) {
+                    readRc = rc;
+                    break;
+                }
+                windowPixels += rectPixels(&rects[r]);
+            }
+            SDL_UnlockSurface(winSurface);
+        } else {
+            readRc = -1;
+        }
+    } else {
+        for (int r = 0; r < nrects; r++) {
+            SDL_Surface *staging = SDL_CreateRGBSurfaceWithFormat(
+                0, rects[r].w, rects[r].h, 32, readFmt);
+            if (!staging) {
+                readRc = -1;
+                break;
+            }
+            SDL_SetSurfaceBlendMode(staging, SDL_BLENDMODE_NONE);
+            int rc = SDL_RenderReadPixels(screen, &rects[r], readFmt,
+                                          staging->pixels, staging->pitch);
+            if (rc == 0) {
+                SDL_Rect dst = rects[r];
+                windowPixels += rectPixels(&rects[r]);
+                SDL_BlitSurface(staging, NULL, winSurface, &dst);
+                rects[r] = dst;
+            } else {
+                readRc = rc;
+            }
+            SDL_FreeSurface(staging);
+            if (readRc != 0)
+                break;
+        }
+    }
+    tally->readNs += monotonicNowNs() - readStart;
+    if (readRc == 0) {
+        uint64_t updateStart = monotonicNowNs();
+#if defined(__APPLE__)
+
+        /* During the modal live-resize loop the observer drives this present
+         * re-entrantly. By default AppKit stretches the last drawable to the
+         * animating window bounds (contentsGravity = kCAGravityResize),
+         * blurring glyphs until the next real frame. Configure SDL's
+         * CAMetalLayer once with topLeft gravity + the backing scale so AppKit
+         * pins the stale drawable top-left instead of stretching it; contents
+         * is left untouched so SDL's normal present keeps rendering real frames
+         * via nextDrawable (no CGImage upload, no black window, no stuck resize
+         * cursor). Idempotent, so calling it on each live-resize frame is
+         * cheap. No-op if the handle is not a Cocoa window.
+         */
+        if (libx11CompatInLiveResizePresent()) {
+            void *nsWindow = sdlCocoaWindowHandle(child->sdlWindow);
+            if (nsWindow)
+                libx11CompatConfigureLiveResizeLayer(nsWindow);
+        }
+#endif
+        Bool updated =
+            SDL_UpdateWindowSurfaceRects(child->sdlWindow, rects, nrects) == 0;
+        countSurfaceUpdate(tally, winSurface, rects, nrects);
+        updated = fillPresentMargin(win, child->sdlWindow, winSurface, clampW,
+                                    clampH, tally) &&
+                  updated;
+        tally->updateNs += monotonicNowNs() - updateStart;
+        child->needsPresent = False;
+        child->hasPresentRect = False;
+        pixman_region32_clear(&child->dirty);
+        child->fullyDirty = False;
+        child->hasPresented = True;
+        tally->ok = updated;
+        tally->pixels += windowPixels;
+        timelineTapPresent(win, (size_t) nrects, windowPixels);
+    } else {
+        LOG("SDL_RenderReadPixels failed in %s: %s\n", __func__,
+            SDL_GetError());
+    }
 }
 
 void drawWindowDataToScreen()
@@ -1319,10 +1695,12 @@ void drawWindowDataToScreen()
         return;
 
     uint64_t totalStart = monotonicNowNs();
-    uint64_t readbackNs = 0;
-    uint64_t updateNs = 0;
-    uint64_t presentedPixels = 0;
-    size_t presentedWindows = 0;
+    PresentBatch batch = {0};
+
+    /* Open the stats file first: that turns on the counters the rows read. */
+    FILE *stats = renderStatsFile();
+    if (stats)
+        renderStatsSetEnabled(True);
     Window *children = GET_CHILDREN(SCREEN_WINDOW);
     SDL_Texture *prevTarget = SDL_GetRenderTarget(screen);
     Bool screenTargetMutated = False;
@@ -1387,12 +1765,21 @@ void drawWindowDataToScreen()
          * this child never falls through to the SDL-window present path.
          */
         if (wasmHost != None && children[i] != wasmHost) {
-            if ((child->needsPresent || wasmHostPresented) &&
-                presentWasmOverlayToHost(children[i], child, wasmHost,
-                                         screen)) {
-                screenTargetMutated = True;
-                presentedWindows++;
-                presentedPixels += (uint64_t) child->w * (uint64_t) child->h;
+            if (child->needsPresent || wasmHostPresented) {
+                RenderStatsSnapshot before;
+                renderStatsSnapshot(&before);
+                uint64_t overlayStart = monotonicNowNs();
+
+                /* Its surface update is not counted, only what it reads. */
+                PresentTally tally = {.path = "overlay"};
+                if (presentWasmOverlayToHost(children[i], child, wasmHost,
+                                             screen)) {
+                    screenTargetMutated = True;
+                    tally.ok = True;
+                    tally.pixels = (uint64_t) child->w * (uint64_t) child->h;
+                }
+                recordWindowPresent(&batch, children[i], &tally, &before,
+                                    overlayStart);
             }
             continue;
         }
@@ -1404,292 +1791,13 @@ void drawWindowDataToScreen()
             wasmHostPresented = True;
 #endif
 
-        /* Accelerated windows never touch SDL_GetWindowSurface (mutually
-         * exclusive with the per-window renderer). The helper mutates the
-         * SCREEN render target for its readback, so flag the shared restore
-         * below.
-         */
-        if (!child->presentUsesSoftware && child->presentRenderer) {
-            screenTargetMutated = True;
-            if (presentWindowAccelerated(children[i], child, screen,
-                                         &readbackNs, &updateNs,
-                                         &presentedPixels)) {
-                presentedWindows++;
-                continue;
-            }
-
-            /* Accelerated present failed mid-run. Rather than leave the frame
-             * dirty for a retry that will likely fail the same way, demote this
-             * window to the software path and present the same frame through it
-             * below. presentWindowAccelerated already restored the SCREEN
-             * target on its failure path, so the software path starts clean.
-             */
-            demoteWindowToSoftwarePresent(child);
-            /* fall through to the software present path */
-        }
-
-        SDL_Surface *winSurface = SDL_GetWindowSurface(child->sdlWindow);
-        if (!winSurface) {
-            LOG("SDL_GetWindowSurface failed in %s: %s\n", __func__,
-                SDL_GetError());
-            continue;
-        }
-
-        int w, h;
-        GET_WINDOW_DIMS(children[i], w, h);
-
-        /* Build the read rect list. fullyDirty (sentinel set by
-         * unionPresentRect on a NULL mark or rect-count overflow), or a window
-         * that has never presented before, falls back to a single full-window
-         * rect; otherwise walk the cached dirty region and pre-clamp each box
-         * against the X11 logical size, the backing texture size, and the SDL
-         * window surface size. Window surface and X11 logical w/h can diverge
-         * during resize and on high-DPI setups; an unclamped read overflows
-         * winSurface->pixels.
-         */
-        int texW = 0, texH = 0;
-        SDL_QueryTexture(child->sdlTexture, NULL, NULL, &texW, &texH);
-        int clampW = w;
-        if (texW < clampW)
-            clampW = texW;
-        int clampH = h;
-        if (texH < clampH)
-            clampH = texH;
-        if (clampW <= 0 || clampH <= 0)
-            continue;
-        if (!child->hiDpiPromoted &&
-            (winSurface->w != clampW || winSurface->h != clampH)) {
-            SDL_Rect source = {0, 0, clampW, clampH};
-            if (SDL_SetRenderTarget(screen, child->sdlTexture) != 0) {
-                LOG("SDL_SetRenderTarget(backing) failed in %s: %s\n", __func__,
-                    SDL_GetError());
-                continue;
-            }
-            SDL_RenderSetViewport(screen, NULL);
-            SDL_RenderSetClipRect(screen, NULL);
-            screenTargetMutated = True;
-            SDL_Surface *staging = SDL_CreateRGBSurfaceWithFormat(
-                0, source.w, source.h, 32, SDL_PIXELFORMAT_RGBA8888);
-            if (!staging)
-                continue;
-            SDL_SetSurfaceBlendMode(staging, SDL_BLENDMODE_NONE);
-            uint64_t readStart = monotonicNowNs();
-            int readRc =
-                SDL_RenderReadPixels(screen, &source, SDL_PIXELFORMAT_RGBA8888,
-                                     staging->pixels, staging->pitch);
-            readbackNs += monotonicNowNs() - readStart;
-            if (readRc == 0) {
-                uint64_t updateStart = monotonicNowNs();
-                unsigned long bg = resolvedWindowBackgroundColor(children[i]);
-                Uint32 bgPixel =
-                    mapColorToPixel(XC_SURFACE_FORMAT(winSurface), bg);
-                SDL_FillRect(winSurface, NULL, bgPixel);
-                double sx = child->hiDpiScaleX > 0.0 ? child->hiDpiScaleX : 1.0;
-                double sy = child->hiDpiScaleY > 0.0 ? child->hiDpiScaleY : 1.0;
-                SDL_Rect dst = {0, 0, (int) lround((double) source.w * sx),
-                                (int) lround((double) source.h * sy)};
-                if (dst.w > winSurface->w)
-                    dst.w = winSurface->w;
-                if (dst.h > winSurface->h)
-                    dst.h = winSurface->h;
-
-                /* Match the accelerated present's policy so a window looks the
-                 * same whether it takes the accelerated or the software path:
-                 * exact integer magnification of the whole backing covers the
-                 * surface edge to edge and samples nearest for crisp pixels;
-                 * everything else keeps the plain linear scaled blit.
-                 */
-                Bool integerScalePresent = presentUsesIntegerScale(
-                    sx, sy, source.w == w && source.h == h);
-                if (integerScalePresent) {
-                    dst.w = winSurface->w;
-                    dst.h = winSurface->h;
-                }
-#if defined(LIBX11_COMPAT_SDL3) || SDL_VERSION_ATLEAST(2, 0, 12)
-                xc_BlitScaledMode(staging, NULL, winSurface, &dst,
-                                  integerScalePresent ? XC_SCALEMODE_NEAREST
-                                                      : XC_SCALEMODE_LINEAR);
-#else
-                SDL_BlitScaled(staging, NULL, winSurface, &dst);
-#endif
-                SDL_UpdateWindowSurface(child->sdlWindow);
-                updateNs += monotonicNowNs() - updateStart;
-                child->needsPresent = False;
-                child->hasPresentRect = False;
-                pixman_region32_clear(&child->dirty);
-                child->fullyDirty = False;
-                child->hasPresented = True;
-                presentedWindows++;
-                presentedPixels += (uint64_t) source.w * (uint64_t) source.h;
-                timelineTapPresent(children[i], 1,
-                                   (uint64_t) source.w * (uint64_t) source.h);
-            }
-            SDL_FreeSurface(staging);
-            continue;
-        }
-
-        /* Option 1b keeps the X11 backing at physical pixels, so the backing
-         * texture and the host window surface are the same size in steady state
-         * and the present is a 1:1 blit. During a live host resize SDL updates
-         * the window surface before the app repaints the backing at the new
-         * size, so winSurface can momentarily be larger (or smaller) than the
-         * backing. Never bilinearly upscale that transient mismatch: it turns
-         * one out-of-date frame into visibly blurred glyphs for the whole drag.
-         * Instead present 1:1 into the overlapping region and leave any margin
-         * as background; the app's imminent repaint (resizeWindowTexture
-         * already recreated the backing at the new size and marked it fully
-         * dirty) delivers the sharp full frame. Clamp to the smaller of the
-         * backing and the live surface so the readback and blit stay in bounds
-         * either way.
-         */
-        if (winSurface->w < clampW)
-            clampW = winSurface->w;
-        if (winSurface->h < clampH)
-            clampH = winSurface->h;
-        if (clampW <= 0 || clampH <= 0)
-            continue;
-
-        SDL_Rect bounds = {0, 0, clampW, clampH};
-
-        /* One-time per-window log recording the backing vs surface sizes. Under
-         * Option 1b the X11 backing is physical, so in steady state winSurface
-         * and the backing texture match and the present is 1:1.
-         */
-        if (!child->loggedPresentScale) {
-            int rendererOutputW = 0, rendererOutputH = 0;
-            SDL_GetRendererOutputSize(screen, &rendererOutputW,
-                                      &rendererOutputH);
-            LOG("present-scale: window=%lu x11=(%dx%d) tex=(%dx%d) "
-                "winSurface=(%dx%d) rendererOutput=(%dx%d)\n",
-                children[i], w, h, texW, texH, winSurface->w, winSurface->h,
-                rendererOutputW, rendererOutputH);
-            child->loggedPresentScale = True;
-        }
-
-        SDL_Rect rects[DIRTY_RECT_BUDGET];
-        int nrects = buildPresentDirtyRects(child, &bounds, rects);
-        if (nrects == 0)
-            continue;
-        if (SDL_SetRenderTarget(screen, child->sdlTexture) != 0) {
-            LOG("SDL_SetRenderTarget(backing) failed in %s: %s\n", __func__,
-                SDL_GetError());
-            continue;
-        }
-        if (SDL_RenderSetViewport(screen, NULL) != 0) {
-            LOG("SDL_RenderSetViewport(NULL) failed in %s: %s\n", __func__,
-                SDL_GetError());
-            continue;
-        }
-        if (SDL_RenderSetClipRect(screen, NULL) != 0) {
-            LOG("SDL_RenderSetClipRect(NULL) failed in %s: %s\n", __func__,
-                SDL_GetError());
-            continue;
-        }
-        screenTargetMutated = True;
-        Uint32 winFmt = XC_SURFACE_FMT_ENUM(winSurface);
-        Uint32 readFmt = SDL_PIXELFORMAT_RGBA8888;
-        int readRc = 0;
-
-        /* The surface-update list is built in rects[] itself: the direct branch
-         * submits exactly what it read, and the staging branch submits the blit
-         * destination, which SDL may have clipped. Nothing reads the original
-         * rect after its own iteration, so the pixel count is taken as each is
-         * read rather than from a second pass over the overwritten array.
-         */
-        uint64_t windowPixels = 0;
-        uint64_t readStart = monotonicNowNs();
-        if (winFmt == readFmt) {
-            /* Direct readback into the window's framebuffer. Saves one
-             * full-image memcpy on every present. SDL_RenderReadPixels accepts
-             * repeated writes into a single locked surface, so locking once
-             * across the per-rect loop amortizes the lock cost (which rebinds
-             * GL state on some backends).
-             */
-            if (SDL_LockSurface(winSurface) == 0) {
-                for (int r = 0; r < nrects; r++) {
-                    Uint8 *pixels =
-                        (Uint8 *) winSurface->pixels +
-                        (size_t) rects[r].y * (size_t) winSurface->pitch +
-                        (size_t) rects[r].x *
-                            (size_t) XC_SURFACE_BYTESPERPIXEL(winSurface);
-                    int rc = SDL_RenderReadPixels(screen, &rects[r], readFmt,
-                                                  pixels, winSurface->pitch);
-                    if (rc != 0) {
-                        readRc = rc;
-                        break;
-                    }
-                    windowPixels += rectPixels(&rects[r]);
-                }
-                SDL_UnlockSurface(winSurface);
-            } else {
-                readRc = -1;
-            }
-        } else {
-            for (int r = 0; r < nrects; r++) {
-                SDL_Surface *staging = SDL_CreateRGBSurfaceWithFormat(
-                    0, rects[r].w, rects[r].h, 32, readFmt);
-                if (!staging) {
-                    readRc = -1;
-                    break;
-                }
-                SDL_SetSurfaceBlendMode(staging, SDL_BLENDMODE_NONE);
-                int rc = SDL_RenderReadPixels(screen, &rects[r], readFmt,
-                                              staging->pixels, staging->pitch);
-                if (rc == 0) {
-                    SDL_Rect dst = rects[r];
-                    windowPixels += rectPixels(&rects[r]);
-                    SDL_BlitSurface(staging, NULL, winSurface, &dst);
-                    rects[r] = dst;
-                } else {
-                    readRc = rc;
-                }
-                SDL_FreeSurface(staging);
-                if (readRc != 0)
-                    break;
-            }
-        }
-        readbackNs += monotonicNowNs() - readStart;
-        if (readRc == 0) {
-            uint64_t updateStart = monotonicNowNs();
-#if defined(__APPLE__)
-
-            /* During the modal live-resize loop the observer drives this
-             * present re-entrantly. By default AppKit stretches the last
-             * drawable to the animating window bounds (contentsGravity =
-             * kCAGravityResize), blurring glyphs until the next real frame.
-             * Configure SDL's CAMetalLayer once with topLeft gravity + the
-             * backing scale so AppKit pins the stale drawable top-left instead
-             * of stretching it; contents is left untouched so SDL's normal
-             * present keeps rendering real frames via nextDrawable (no CGImage
-             * upload, no black window, no stuck resize cursor). Idempotent, so
-             * calling it on each live-resize frame is cheap. No-op if the
-             * handle is not a Cocoa window.
-             */
-            if (libx11CompatInLiveResizePresent()) {
-                void *nsWindow = sdlCocoaWindowHandle(child->sdlWindow);
-                if (nsWindow)
-                    libx11CompatConfigureLiveResizeLayer(nsWindow);
-            }
-            SDL_UpdateWindowSurfaceRects(child->sdlWindow, rects, nrects);
-#else
-            SDL_UpdateWindowSurfaceRects(child->sdlWindow, rects, nrects);
-#endif
-
-            fillPresentMargin(children[i], child->sdlWindow, winSurface, clampW,
-                              clampH);
-            updateNs += monotonicNowNs() - updateStart;
-            child->needsPresent = False;
-            child->hasPresentRect = False;
-            pixman_region32_clear(&child->dirty);
-            child->fullyDirty = False;
-            child->hasPresented = True;
-            presentedWindows++;
-            presentedPixels += windowPixels;
-            timelineTapPresent(children[i], (size_t) nrects, windowPixels);
-        } else {
-            LOG("SDL_RenderReadPixels failed in %s: %s\n", __func__,
-                SDL_GetError());
-        }
+        RenderStatsSnapshot before;
+        renderStatsSnapshot(&before);
+        uint64_t windowStart = monotonicNowNs();
+        PresentTally tally = {.path = "software"};
+        presentOneWindow(children[i], child, screen, &tally,
+                         &screenTargetMutated);
+        recordWindowPresent(&batch, children[i], &tally, &before, windowStart);
     }
     if (screenTargetMutated) {
         SDL_SetRenderTarget(screen, prevTarget);
@@ -1699,13 +1807,16 @@ void drawWindowDataToScreen()
 #ifdef DEBUG_WINDOWS
     printWindowsHierarchy();
 #endif
-    FILE *stats = renderStatsFile();
-    if (stats && presentedWindows > 0) {
+    if (stats && batch.attempted > 0) {
         uint64_t totalEnd = monotonicNowNs();
         fprintf(stats,
-                "drawWindowDataToScreen\t%.3f\t%.3f\t%.3f\t%zu\t%" PRIu64 "\n",
-                nsToMs(totalEnd - totalStart), nsToMs(readbackNs),
-                nsToMs(updateNs), presentedWindows, presentedPixels);
+                "drawWindowDataToScreen\t%.3f\t%.3f\t%.3f\t%zu\t%" PRIu64
+                "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64
+                "\t-\t-\n",
+                nsToMs(totalEnd - totalStart), nsToMs(batch.readNs),
+                nsToMs(batch.updateNs), batch.presented, batch.pixels,
+                batch.readCalls, batch.readPixels, batch.readBytes,
+                batch.updateRects, batch.updateBytes);
     }
 }
 

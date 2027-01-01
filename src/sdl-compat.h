@@ -357,6 +357,26 @@ static inline int xc_SaveBMP(SDL_Surface *surface, const char *file)
     return SDL_SaveBMP(surface, file) ? 0 : -1;
 }
 
+/* SDL3 reports these as a bool and SDL2 as an int (SDL_RenderPresent as
+ * nothing); callers take 0 for a submitted update on both.
+ */
+static inline int xc_UpdateWindowSurface(SDL_Window *window)
+{
+    return SDL_UpdateWindowSurface(window) ? 0 : -1;
+}
+
+static inline int xc_UpdateWindowSurfaceRects(SDL_Window *window,
+                                              const SDL_Rect *rects,
+                                              int count)
+{
+    return SDL_UpdateWindowSurfaceRects(window, rects, count) ? 0 : -1;
+}
+
+static inline int xc_RenderPresent(SDL_Renderer *renderer)
+{
+    return SDL_RenderPresent(renderer) ? 0 : -1;
+}
+
 /* SDL3 dropped the x,y window-creation arguments; place via properties. */
 static inline SDL_Window *xc_CreateWindow(const char *title,
                                           int x,
@@ -508,6 +528,9 @@ static inline int xc_QueryTexture(SDL_Texture *texture,
 #define SDL_LockSurface xc_LockSurface
 #define SDL_UpdateTexture xc_UpdateTexture
 #define SDL_SaveBMP xc_SaveBMP
+#define SDL_UpdateWindowSurface xc_UpdateWindowSurface
+#define SDL_UpdateWindowSurfaceRects xc_UpdateWindowSurfaceRects
+#define SDL_RenderPresent xc_RenderPresent
 
 #define SDL_MapRGBA xc_MapRGBA
 #define SDL_GetRGB xc_GetRGB

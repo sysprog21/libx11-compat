@@ -734,7 +734,12 @@ jobs:
         # the in-process LIBX11_COMPAT_REPLAY input backend. ViolaWWW was built
         # in the previous step, so clear its smoke prerequisite only when that
         # build actually succeeded; otherwise the smoke would fail later with a
-        # missing vw binary and obscure the build failure.
+        # missing vw binary and obscure the build failure. The ViolaWWW
+        # scenarios also hold their render-stats caps from
+        # tests/ui/baselines/violawww-*-render-stats.json for the OS, SDL
+        # backend and present path measured there; a run on another is
+        # reported and passes. A failure names the cap in results.tsv and on
+        # stderr.
         if: ${{ !cancelled() && steps.violawww.outcome == 'success' }}
         env:
           UI_REPLAY_XVFB: --xvfb

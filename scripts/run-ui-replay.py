@@ -95,7 +95,6 @@ import argparse
 import csv
 import json
 import os
-import re
 import shlex
 import shutil
 import signal
@@ -105,6 +104,9 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import render_stats  # noqa: E402
 
 try:
     from PIL import Image, ImageChops
@@ -1537,7 +1539,12 @@ def run_replay(args):
     env = os.environ.copy()
     env.update(split_env(args.env))
     if args.render_stats is not None:
+        # The client runs in --workdir, so a relative path would name a
+        # different file there than it does here, and a file left by an earlier
+        # attempt must not stand in for this one's.
+        args.render_stats = args.render_stats.resolve()
         args.render_stats.parent.mkdir(parents=True, exist_ok=True)
+        args.render_stats.unlink(missing_ok=True)
         env["LIBX11_COMPAT_RENDER_STATS"] = str(args.render_stats)
         profile.add_artifact("render_stats", args.render_stats)
     counters_raw = None
@@ -2148,6 +2155,21 @@ def run_replay(args):
                 returncode=xvfb_proc.poll(),
             )
 
+    if args.render_stats_budget is not None:
+        try:
+            render_stats.assert_render_stats(
+                args.render_stats, args.render_stats_budget, args.render_stats_key
+            )
+        except render_stats.BudgetError as error:
+            print(f"{args.name}: {error}", file=sys.stderr)
+            rows.append(
+                {
+                    "status": "failed",
+                    "relative_path": "render-stats-budget",
+                    "detail": str(error),
+                }
+            )
+            failed = True
     if not rows:
         rows.append(
             {
@@ -2275,6 +2297,24 @@ def main():
         ),
     )
     parser.add_argument(
+        "--render-stats-budget",
+        type=Path,
+        default=None,
+        help=(
+            "JSON budget (scripts/record-render-budget.py) that the window "
+            "rows of --render-stats must stay under once the app has exited; "
+            "needs --render-stats and --render-stats-key"
+        ),
+    )
+    parser.add_argument(
+        "--render-stats-key",
+        default=None,
+        help=(
+            "the OS and SDL backend this run is measured as, e.g. linux-sdl2; "
+            "the budget entry is this plus the present path of the rows"
+        ),
+    )
+    parser.add_argument(
         "--sample-rss",
         action="store_true",
         help=(
@@ -2382,6 +2422,16 @@ def main():
         print(
             "--offscreen requires --input-backend internal "
             "and --in-process-snapshots",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.render_stats_budget is not None and (
+        args.render_stats is None or not args.render_stats_key or args.leave_running
+    ):
+        print(
+            "--render-stats-budget requires --render-stats and "
+            "--render-stats-key, and an app that exits (no --leave-running)",
             file=sys.stderr,
         )
         return 2

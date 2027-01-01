@@ -122,6 +122,15 @@ def check_required_spans_and_advisory():
             print("FAIL: out-of-order presents paired wrongly")
             return 1
 
+        # A press and the map it caused in the same millisecond still pair.
+        same_ms = [
+            {"t_ms": 40, "kind": "ButtonPress", "window": 1},
+            {"t_ms": 40, "kind": "MapNotify", "window": 2},
+        ]
+        if miner.extract_spans(same_ms, "ButtonPress", "MapNotify", 200) != [0]:
+            print("FAIL: a map in the press's own millisecond was dropped")
+            return 1
+
         # Within budget, and every required span present: strict passes.
         baseline.write_text(json.dumps({"menu_open_ms": {"median_ms": 190}}))
         if miner.main(base + ["--require-span", "menu_open_ms"]) != 0:
@@ -169,7 +178,107 @@ def check_rss_rules():
     return 0
 
 
+def check_render_stats_budget():
+    import render_stats
+
+    header = ("event\telapsed_ms\treadback_ms\tupdate_ms\twindows\tpixels\tread_calls"
+              "\tread_pixels\tread_bytes\tupdate_rects\tupdate_bytes\twindow\tpath\n")
+
+    def tsv(rows, head=header):
+        return head + "".join(
+            f"{e}\t1.0\t0.1\t0.1\t{w}\t{px}\t{c}\t{px}\t{b}\t1\t{b}\t1\tsoftware\n"
+            for e, w, px, c, b in rows
+        )
+
+    two = [("window", 1, 100, 1, 400), ("window", 1, 400, 2, 1600),
+           ("drawWindowDataToScreen", 2, 500, 3, 2000)]
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        runs = []
+        for i, scale in enumerate((1, 2, 1)):
+            rows = [(e, w, px * scale, c, b * scale) for e, w, px, c, b in two]
+            path = tmp / f"run{i}.tsv"
+            path.write_text(tsv(rows))
+            runs.append(path)
+        name, entry = render_stats.record(runs, "linux-sdl2", 1.0)
+        if name != "linux-sdl2-software" or entry["caps"] != {
+            "successful_presents": 2,
+            "max_window_read_calls": 2,
+            "max_window_read_bytes": 3200,
+            "total_read_pixels": 1000,
+        }:
+            print(f"FAIL: recorded {name} {entry['caps']}")
+            return 1
+        budget = tmp / "budget.json"
+        budget.write_text(json.dumps({"budgets": {name: entry}}))
+        render_stats.assert_render_stats(runs[0], budget, "linux-sdl2")  # under
+        render_stats.assert_render_stats(runs[1], budget, "linux-sdl2")  # at the caps
+        render_stats.assert_render_stats(runs[0], budget, "darwin-sdl2")  # no entry
+
+        def bad(label, stats_text, budget_doc=None, key="linux-sdl2"):
+            stats = tmp / "bad.tsv"
+            stats.write_text(stats_text)
+            limits = tmp / "bad.json"
+            limits.write_text(
+                budget_doc if budget_doc is not None else json.dumps({"budgets": {name: entry}})
+            )
+            try:
+                render_stats.assert_render_stats(stats, limits, key)
+            except render_stats.BudgetError:
+                return 0
+            print(f"FAIL: render stats budget accepted {label}")
+            return 1
+
+        over = lambda **kw: tsv([("window", kw.get("w", 1), kw.get("px", 100), kw.get("c", 1), kw.get("b", 400))])
+        failures = (
+            bad("more presents", tsv([("window", 1, 1, 1, 4)] * 3)),
+            bad("more read calls", over(c=3)),
+            bad("more read bytes", over(b=3201)),
+            bad("more read pixels", tsv([("window", 1, 600, 1, 400)] * 2)),
+            bad("no window rows", tsv([("drawWindowDataToScreen", 1, 1, 1, 4)])),
+            bad("a missing column", "event\twindows\nwindow\t1\n"),
+            bad("a negative count", over(c=-1)),
+            bad("a count that is not a number", over().replace("\t400\t", "\tmany\t", 1)),
+            bad("a malformed budget", over(), "not json"),
+            bad("no path column", over().replace("\tpath", "\tpth", 1)),
+            bad("a blank path", over().replace("software", "")),
+            bad("a misspelled path", over().replace("software", "softwrae")),
+            bad("a short row", over().replace("\tsoftware", "")),
+            bad("an unknown event", over().replace("window\t1.0", "window \t1.0", 1)),
+            bad("an empty budget", over(), json.dumps({"budgets": {}})),
+            bad("a cap that is missing", over(), json.dumps(
+                {"budgets": {name: {"caps": {"successful_presents": 1}}}})),
+        )
+        if any(failures):
+            return 1
+        for factor in (0.5, -1, float("nan"), float("inf")):
+            try:
+                render_stats.record(runs, "linux-sdl2", factor)
+            except render_stats.BudgetError:
+                continue
+            print(f"FAIL: a headroom of {factor} was accepted")
+            return 1
+
+        # A window that fell back tried the accelerated path first, so the run
+        # is keyed as an accelerated one and not moved to a key of its own.
+        if render_stats.present_path(["overlay", "software"]) != "software" or (
+            render_stats.present_path(["fallback", "software"]) != "accelerated"
+        ) or (
+            render_stats.present_path(["scaled", "software"]) != "software"
+        ):
+            print("FAIL: present paths were keyed wrongly")
+            return 1
+        try:
+            render_stats.assert_render_stats(tmp / "absent.tsv", budget, "linux-sdl2")
+        except render_stats.BudgetError:
+            return 0
+        print("FAIL: a missing render stats file was accepted")
+        return 1
+
+
 def main():
+    if check_render_stats_budget():
+        return 1
     if check_percentile_agrees_with_median() or check_rss_rules():
         return 1
     if check_present_intervals() or check_required_spans_and_advisory():
@@ -204,6 +313,13 @@ def main():
         mismatched = [write(tmp, f"m{i}.json", sample(rng, key=other)) for i in range(5)]
         if gate.main([baseline, *mismatched]) != 2:
             print("FAIL: a different configuration was compared")
+            return 1
+
+        # A sample that is valid JSON but not an object is unusable input (2),
+        # not a measured regression (1).
+        bare = [write(tmp, f"b{i}.json", []) for i in range(2)]
+        if gate.main([baseline, *bare]) != 2:
+            print("FAIL: a sample that is not an object was not rejected as input")
             return 1
 
         # Startup rows have one operation each and a few big phases; a seeded
