@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,93 +9,168 @@
 
 #define MAX_ATOM_VALUE ((Atom) UINT32_MAX)
 
-static AtomStruct *atomStorageStart = NULL;
-static Atom lastUsedAtom = _NET_LAST_PREDEFINED;
-static AtomStruct preDefAtomStructResult;
+/* Predefined atoms are 1.._NET_LAST_PREDEFINED and PredefinedAtomList holds
+ * them densely in id order, so the list index is the id minus one. Interned
+ * atoms get sequential ids above that, so their names live in an array indexed
+ * by id. Ids only move forward across sessions (see freeAtomStorage).
+ */
+_Static_assert(PREDEFINED_ATOM_LIST_SIZE == _NET_LAST_PREDEFINED,
+               "PredefinedAtomList must cover every predefined id densely");
 
-static Bool predefinedAtomMatchesName(const char *predefinedName,
-                                      const char *name)
+static char **internedNames = NULL;
+static size_t internedCount = 0;
+static size_t internedCapacity = 0;
+static Atom firstInternedAtom = _NET_LAST_PREDEFINED + 1;
+
+/* Open-addressing name index over every atom, predefined and interned. Slots
+ * hold atom ids (None marks an empty slot); the capacity is a power of two kept
+ * at least twice the entry count. Rebuilt lazily after freeAtomStorage.
+ */
+static Atom *nameIndex = NULL;
+static size_t nameIndexCapacity = 0;
+
+/* Guards every table above. Growth reallocates internedNames and replaces
+ * nameIndex, so a lookup on one thread must not overlap an intern on another.
+ * Never held across an error handler call.
+ */
+static pthread_mutex_t atomLock = PTHREAD_MUTEX_INITIALIZER;
+
+static const char *predefinedAtomName(Atom atom)
 {
-    if (strcmp(predefinedName, name) == 0)
-        return True;
-
-    /* The predefined list stores the C identifier (e.g. "XA_PRIMARY"); the X11
-     * atom name strips the "XA_" prefix.
+    /* The list stores the C identifier (e.g. "XA_PRIMARY"); the X11 atom name
+     * strips the "XA_" prefix.
      */
-    return strncmp(predefinedName, "XA_", 3) == 0 &&
-           strcmp(&predefinedName[3], name) == 0;
+    const char *name = PredefinedAtomList[atom - 1].name;
+    return strncmp(name, "XA_", 3) == 0 ? &name[3] : name;
 }
 
-static AtomStruct *getAtomStruct(Atom atom)
+static const char *atomNameOf(Atom atom)
 {
-    AtomStruct *atomStruct = atomStorageStart;
-    while (atomStruct) {
-        if (atomStruct->atom == atom)
-            return atomStruct;
-        atomStruct = atomStruct->next;
-    }
-    return NULL;
-}
-
-static AtomStruct *getAtomStructByName(const char *name)
-{
-    size_t i;
-    for (i = 0; i < PREDEFINED_ATOM_LIST_SIZE; i++) {
-        if (predefinedAtomMatchesName(PredefinedAtomList[i].name, name)) {
-            preDefAtomStructResult.atom = PredefinedAtomList[i].atom;
-            preDefAtomStructResult.name = PredefinedAtomList[i].name;
-            return &preDefAtomStructResult;
-        }
-    }
-    AtomStruct *atomStruct = atomStorageStart;
-    while (atomStruct) {
-        if (strcmp(atomStruct->name, name) == 0)
-            return atomStruct;
-        atomStruct = atomStruct->next;
-    }
-    return NULL;
-}
-
-Bool isValidAtom(Atom atom)
-{
-    if (atom == None || atom > MAX_ATOM_VALUE)
-        return False;
+    if (atom == None)
+        return NULL;
     if (atom <= _NET_LAST_PREDEFINED)
+        return predefinedAtomName(atom);
+    if (atom < firstInternedAtom || atom - firstInternedAtom >= internedCount)
+        return NULL;
+    return internedNames[atom - firstInternedAtom];
+}
+
+static size_t hashName(const char *name)
+{
+    /* FNV-1a. */
+    size_t hash = (size_t) 2166136261u;
+    for (const unsigned char *p = (const unsigned char *) name; *p; p++)
+        hash = (hash ^ *p) * (size_t) 16777619u;
+    return hash;
+}
+
+static void nameIndexInsert(Atom atom)
+{
+    size_t mask = nameIndexCapacity - 1;
+    size_t slot = hashName(atomNameOf(atom)) & mask;
+    while (nameIndex[slot] != None)
+        slot = (slot + 1) & mask;
+    nameIndex[slot] = atom;
+}
+
+/* Make room for one more entry, building the index on first use. False on out
+ * of memory, leaving the old index intact.
+ */
+static Bool nameIndexReserve(void)
+{
+    size_t total = _NET_LAST_PREDEFINED + internedCount + 1;
+    if (nameIndex && total * 2 <= nameIndexCapacity)
         return True;
-    return getAtomStruct(atom) ? True : False;
+    size_t capacity = nameIndexCapacity ? nameIndexCapacity : 512;
+    while (total * 2 > capacity)
+        capacity *= 2;
+    Atom *grown = calloc(capacity, sizeof(*grown));
+    if (!grown)
+        return False;
+    free(nameIndex);
+    nameIndex = grown;
+    nameIndexCapacity = capacity;
+    for (Atom atom = 1; atom <= _NET_LAST_PREDEFINED; atom++)
+        nameIndexInsert(atom);
+    for (size_t i = 0; i < internedCount; i++)
+        nameIndexInsert(firstInternedAtom + i);
+    return True;
+}
+
+static Atom nameIndexLookup(const char *name)
+{
+    if (!nameIndex && !nameIndexReserve())
+        return None;
+    size_t mask = nameIndexCapacity - 1;
+    for (size_t slot = hashName(name) & mask; nameIndex[slot] != None;
+         slot = (slot + 1) & mask) {
+        if (strcmp(atomNameOf(nameIndex[slot]), name) == 0)
+            return nameIndex[slot];
+    }
+    return None;
+}
+
+static Atom findAtomByName(const char *name)
+{
+    Atom atom = nameIndexLookup(name);
+    if (atom != None || strncmp(name, "XA_", 3) != 0)
+        return atom;
+
+    /* A predefined atom also answers to its C identifier, "XA_PRIMARY" as well
+     * as "PRIMARY".
+     */
+    atom = nameIndexLookup(name + 3);
+    if (atom != None && atom <= _NET_LAST_PREDEFINED &&
+        strncmp(PredefinedAtomList[atom - 1].name, "XA_", 3) == 0)
+        return atom;
+    return None;
 }
 
 const char *getAtomName(Display *display, Atom atom)
 {
     (void) display;
-    for (size_t i = 0; i < PREDEFINED_ATOM_LIST_SIZE; i++) {
-        if (PredefinedAtomList[i].atom != atom)
-            continue;
-        const char *atomName = PredefinedAtomList[i].name;
-        return strncmp(atomName, "XA_", 3) == 0 ? &atomName[3] : atomName;
-    }
-    AtomStruct *atomStruct = getAtomStruct(atom);
-    return atomStruct ? atomStruct->name : NULL;
+
+    /* Names are never freed while their session lives, so the pointer stays
+     * valid after the lock drops; only the array holding it can move. The
+     * predefined table is constant and needs no lock at all.
+     */
+    if (atom <= _NET_LAST_PREDEFINED)
+        return atomNameOf(atom);
+    pthread_mutex_lock(&atomLock);
+    const char *name = atomNameOf(atom);
+    pthread_mutex_unlock(&atomLock);
+    return name;
+}
+
+Bool isValidAtom(Atom atom)
+{
+    return atom <= MAX_ATOM_VALUE && getAtomName(NULL, atom) ? True : False;
 }
 
 /* Drops every dynamically interned atom on the last XCloseDisplay.
  *
- * lastUsedAtom is deliberately NOT rewound to _NET_LAST_PREDEFINED here. The
- * counter only ever moves forward, so an id cached by a client (or by a module
- * that skipped the re-resolve convention) across a close/reopen resolves to
- * nothing and fails visibly. Rewinding would hand that same id to an unrelated
- * atom in the next session, turning a dead reference into a silently wrong one.
- * The cost is that a process cycling displays burns ids monotonically, which is
+ * The id counter is deliberately NOT rewound to _NET_LAST_PREDEFINED here. It
+ * only ever moves forward, so an id cached by a client (or by a module that
+ * skipped the re-resolve convention) across a close/reopen resolves to nothing
+ * and fails visibly. Rewinding would hand that same id to an unrelated atom in
+ * the next session, turning a dead reference into a silently wrong one. The
+ * cost is that a process cycling displays burns ids monotonically, which is
  * bounded by MAX_ATOM_VALUE and irrelevant in practice.
  */
 void freeAtomStorage()
 {
-    AtomStruct *atomStorage;
-    while ((atomStorage = atomStorageStart)) {
-        atomStorageStart = atomStorage->next;
-        free((char *) atomStorage->name);
-        free(atomStorage);
-    }
+    pthread_mutex_lock(&atomLock);
+    for (size_t i = 0; i < internedCount; i++)
+        free(internedNames[i]);
+    free(internedNames);
+    internedNames = NULL;
+    firstInternedAtom += internedCount;
+    internedCount = 0;
+    internedCapacity = 0;
+    free(nameIndex);
+    nameIndex = NULL;
+    nameIndexCapacity = 0;
+    pthread_mutex_unlock(&atomLock);
 }
 
 char *XGetAtomName(Display *display, Atom atom)
@@ -128,37 +204,50 @@ Status XGetAtomNames(Display *dpy, Atom *atoms, int count, char **names_return)
     return returned_names == count ? 1 : 0;
 }
 
-static Atom _internAtom(const char *atomName,
-                        Bool only_if_exists,
-                        Bool *outOfMemory)
+static Atom internAtomLocked(const char *atomName,
+                             Bool only_if_exists,
+                             Bool *outOfMemory)
 {
     if (outOfMemory)
         *outOfMemory = False;
-    AtomStruct *existing = getAtomStructByName(atomName);
-    if (existing)
-        return existing->atom;
+    Atom existing = findAtomByName(atomName);
+    if (existing != None)
+        return existing;
     if (only_if_exists)
         return None;
 
-    if (lastUsedAtom >= MAX_ATOM_VALUE)
+    Atom atom = firstInternedAtom + internedCount;
+    if (atom > MAX_ATOM_VALUE || !nameIndexReserve())
         goto oom;
-    AtomStruct *atomStruct = malloc(sizeof(AtomStruct));
-    if (!atomStruct)
-        goto oom;
-    atomStruct->name = strdup(atomName);
-    if (!atomStruct->name) {
-        free(atomStruct);
-        goto oom;
+    if (internedCount == internedCapacity) {
+        size_t capacity = internedCapacity ? internedCapacity * 2 : 64;
+        char **grown = realloc(internedNames, capacity * sizeof(*grown));
+        if (!grown)
+            goto oom;
+        internedNames = grown;
+        internedCapacity = capacity;
     }
-    atomStruct->atom = ++lastUsedAtom;
-    atomStruct->next = atomStorageStart;
-    atomStorageStart = atomStruct;
-    return atomStruct->atom;
+    char *name = strdup(atomName);
+    if (!name)
+        goto oom;
+    internedNames[internedCount++] = name;
+    nameIndexInsert(atom);
+    return atom;
 
 oom:
     if (outOfMemory)
         *outOfMemory = True;
     return None;
+}
+
+static Atom _internAtom(const char *atomName,
+                        Bool only_if_exists,
+                        Bool *outOfMemory)
+{
+    pthread_mutex_lock(&atomLock);
+    Atom atom = internAtomLocked(atomName, only_if_exists, outOfMemory);
+    pthread_mutex_unlock(&atomLock);
+    return atom;
 }
 
 Atom internalInternAtom(const char *atomName)

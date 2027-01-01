@@ -1612,8 +1612,29 @@ static int test_colors(Display *display)
     CHECK(created != None && created != colormap && created != (Colormap) 1 &&
               created != (Colormap) 2,
           "XCreateColormap did not return a real resource id");
+    Window root = RootWindow(display, DefaultScreen(display));
+    XSetWindowAttributes attrs = {.colormap = created};
+    Window user =
+        XCreateWindow(display, root, 0, 0, 8, 8, 0, CopyFromParent, InputOutput,
+                      CopyFromParent, CWColormap, &attrs);
+    attrs.colormap = CopyFromParent;
+    Window child =
+        XCreateWindow(display, user, 0, 0, 8, 8, 0, CopyFromParent, InputOutput,
+                      CopyFromParent, CWColormap, &attrs);
+    Window plain = XCreateWindow(display, user, 0, 0, 8, 8, 0, CopyFromParent,
+                                 InputOutput, CopyFromParent, 0, NULL);
+    XWindowAttributes got;
+    CHECK(XGetWindowAttributes(display, child, &got) && got.colormap == created,
+          "CWColormap CopyFromParent did not take the parent colormap");
+    CHECK(XGetWindowAttributes(display, plain, &got) && got.colormap == created,
+          "a new window did not inherit its parent colormap");
     CHECK(XFreeColormap(display, created),
           "XFreeColormap failed for created colormap");
+    CHECK(XGetWindowAttributes(display, user, &got) && got.colormap == None,
+          "window kept a freed colormap");
+    XDestroyWindow(display, plain);
+    XDestroyWindow(display, child);
+    XDestroyWindow(display, user);
 
     XColor exact;
     memset(&exact, 0, sizeof(exact));
@@ -1685,7 +1706,6 @@ static int test_colors(Display *display)
               query.green == 0 && query.blue == 0,
           "TrueColor changed a read-only cell");
 
-    Window root = RootWindow(display, DefaultScreen(display));
     Pixmap pixmap = XCreatePixmap(
         display, root, 2, 2, DefaultDepth(display, DefaultScreen(display)));
     CHECK(pixmap != None, "XCreatePixmap for named color draw failed");

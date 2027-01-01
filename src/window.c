@@ -542,7 +542,7 @@ static Bool realizeTopLevelWindow(Display *display, Window window)
     }
     windowStruct->needsPresent = True;
     windowStruct->hasPresented = False;
-    if (windowStruct->cursor != None)
+    if (windowStruct->cursor != None && IS_TYPE(windowStruct->cursor, CURSOR))
         XDefineCursor(display, window, windowStruct->cursor);
     if (windowStruct->icon)
         SDL_SetWindowIcon(windowStruct->sdlWindow, windowStruct->icon);
@@ -897,20 +897,7 @@ void unrealizeTopLevelWindow(Display *display, Window window)
              * from the canvas and lets the heir's SDL_GetWindowSurface bind a
              * fresh software surface; the canvas itself is left alive.
              */
-            if (windowStruct->presentTexture) {
-                SDL_DestroyTexture(windowStruct->presentTexture);
-                windowStruct->presentTexture = NULL;
-            }
-            if (windowStruct->presentRenderer) {
-                SDL_DestroyRenderer(windowStruct->presentRenderer);
-                windowStruct->presentRenderer = NULL;
-            }
-            free(windowStruct->presentReadback);
-            windowStruct->presentReadback = NULL;
-            windowStruct->presentReadbackCap = 0;
-            windowStruct->presentTexW = 0;
-            windowStruct->presentTexH = 0;
-            windowStruct->presentUsesSoftware = False;
+            releaseWindowPresentResources(windowStruct);
             windowStruct->sdlWindow = NULL;
             windowStruct->borrowedSdlWindow = False;
             windowStruct->needsPresent = False;
@@ -955,38 +942,11 @@ void unrealizeTopLevelWindow(Display *display, Window window)
     if (glxDrawableDestroyedHook)
         glxDrawableDestroyedHook(window);
 
-    /* Tear down the GLX Metal view (if any) before its SDL window, and clear
-     * the cache so a later remap creates a fresh one instead of reusing a stale
-     * view. Metal surface is macOS + SDL 2.0.12; elsewhere glxMetalView stays
-     * NULL. The guard matches src/glx.c and src/wrapper/sdl-wrapper.c.
+    /* realizeTopLevelWindow rebuilds the Metal view and presentRenderer on the
+     * next map, so leaving them live would leak them and tie the streaming
+     * texture to a destroyed SDL_Window.
      */
-#if defined(__APPLE__) && SDL_VERSION_ATLEAST(2, 0, 12)
-    if (windowStruct->glxMetalView) {
-        SDL_Metal_DestroyView(windowStruct->glxMetalView);
-        windowStruct->glxMetalView = NULL;
-    }
-#endif
-
-    /* Tear down the per-window accelerated present resources before the SDL
-     * window they are bound to. realizeTopLevelWindow rebuilds presentRenderer
-     * on the next map, so leaving these live would leak the renderer and tie
-     * its streaming texture to a destroyed SDL_Window. Texture first (owned by
-     * the renderer), then the renderer, then the CPU readback scratch.
-     */
-    if (windowStruct->presentTexture) {
-        SDL_DestroyTexture(windowStruct->presentTexture);
-        windowStruct->presentTexture = NULL;
-    }
-    if (windowStruct->presentRenderer) {
-        SDL_DestroyRenderer(windowStruct->presentRenderer);
-        windowStruct->presentRenderer = NULL;
-    }
-    free(windowStruct->presentReadback);
-    windowStruct->presentReadback = NULL;
-    windowStruct->presentReadbackCap = 0;
-    windowStruct->presentTexW = 0;
-    windowStruct->presentTexH = 0;
-    windowStruct->presentUsesSoftware = False;
+    releaseWindowPresentResources(windowStruct);
     SDL_DestroyWindow(windowStruct->sdlWindow);
     windowStruct->sdlWindow = NULL;
     windowStruct->needsPresent = False;
@@ -1150,23 +1110,13 @@ static Window createWindowImpl(Display *display,
         FREE_XID(windowID);
         return None;
     }
-    int visualClass = visual->CLASS_ATTRIBUTE;
-    windowStruct->colormap = (Colormap) XCreateColormap(
-        display, windowID, visual,
-        visualClass == StaticGray || visualClass == StaticColor ||
-                visualClass == TrueColor
-            ? AllocNone
-            : AllocAll);
-    SET_X_SERVER_REQUEST(display, X_CreateWindow);
-    if (windowStruct->colormap == None) {
-        LOG("Out of memory: Could not allocate the window colormap in "
-            "XCreateWindow!\n");
-        handleOutOfMemory(0, display, 0, 0);
-        removeChildFromParent(windowID);
-        free(windowStruct);
-        FREE_XID(windowID);
-        return None;
-    }
+
+    /* The colormap attribute defaults to CopyFromParent. The window does not
+     * own it: a colormap outlives every window that uses it and goes away only
+     * through XFreeColormap, so a client may share one across windows and free
+     * it after destroying them. CWColormap, applied below, replaces it.
+     */
+    windowStruct->colormap = GET_WINDOW_STRUCT(parent)->colormap;
 
     /* Register event masks before CreateNotify so interested clients can
      * observe the window with its initial selection state.
@@ -1588,8 +1538,6 @@ static int mapWindowImpl(Display *display, Window window)
          */
         showTopLevelWindow(display, window, True);
     }
-
-    // SDL_UpdateWindowSurface(GET_WINDOW_STRUCT(window)->sdlWindow);
 
 #ifdef DEBUG_WINDOWS
     printWindowsHierarchy();
@@ -2317,7 +2265,13 @@ Status XGetWindowAttributes(Display *display,
         }
     }
     window_attributes_return->depth = windowStruct->depth;
-    window_attributes_return->colormap = GET_WINDOW_STRUCT(window)->colormap;
+
+    /* A freed colormap reads back as None, as in X. Ids are never reused, so
+     * the type check tells a freed one apart.
+     */
+    Colormap colormap = GET_WINDOW_STRUCT(window)->colormap;
+    window_attributes_return->colormap =
+        IS_TYPE(colormap, COLORMAP) ? colormap : None;
     window_attributes_return->override_redirect =
         GET_WINDOW_STRUCT(window)->overrideRedirect;
     window_attributes_return->your_event_mask =
@@ -2336,6 +2290,7 @@ int XSetWindowBackground(Display *display,
 {
     // https://tronche.com/gui/x/xlib/window/XSetWindowBackground.html
     SET_X_SERVER_REQUEST(display, X_ChangeWindowAttributes);
+    TYPE_CHECK(window, WINDOW, display, 0);
     if (window != SCREEN_WINDOW) {
         if (IS_INPUT_ONLY(window)) {
             LOG("Invalid parameter: Can not change the background of an "
@@ -2356,6 +2311,7 @@ int XSetWindowBackgroundPixmap(Display *display,
 {
     // https://tronche.com/gui/x/xlib/window/XSetWindowBackgroundPixmap.html
     SET_X_SERVER_REQUEST(display, X_ChangeWindowAttributes);
+    TYPE_CHECK(window, WINDOW, display, 0);
     if (window != SCREEN_WINDOW) {
         WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
         if (IS_INPUT_ONLY(window)) {
@@ -2405,9 +2361,14 @@ int XSetWindowColormap(Display *display, Window window, Colormap colormap)
     // https://tronche.com/gui/x/xlib/window/XSetWindowColormap.html
     SET_X_SERVER_REQUEST(display, X_ChangeWindowAttributes);
     TYPE_CHECK(window, WINDOW, display, 0);
-    TYPE_CHECK(colormap, COLORMAP, display, 0);
-    if (window != SCREEN_WINDOW)
-        GET_WINDOW_STRUCT(window)->colormap = colormap;
+    if (colormap != CopyFromParent)
+        TYPE_CHECK(colormap, COLORMAP, display, 0);
+    if (window == SCREEN_WINDOW)
+        return 1;
+    /* CopyFromParent (0) takes the parent's colormap, even None. */
+    if (colormap == CopyFromParent)
+        colormap = GET_WINDOW_STRUCT(GET_PARENT(window))->colormap;
+    GET_WINDOW_STRUCT(window)->colormap = colormap;
     return 1;
 }
 

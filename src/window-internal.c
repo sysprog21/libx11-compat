@@ -274,6 +274,68 @@ void destroyWindowRenderer(SDL_Renderer *renderer)
     SDL_DestroyRenderer(renderer);
 }
 
+void releaseWindowPresentResources(WindowStruct *windowStruct)
+{
+#if defined(__APPLE__) && SDL_VERSION_ATLEAST(2, 0, 12)
+    if (windowStruct->glxMetalView) {
+        SDL_Metal_DestroyView(windowStruct->glxMetalView);
+        windowStruct->glxMetalView = NULL;
+    }
+#endif
+
+    /* The streaming texture belongs to presentRenderer, so it goes first.
+     * presentRenderer is destroyed directly, not through destroyWindowRenderer:
+     * the put-image, text, and stipple caches only ever build textures on the
+     * window sdlRenderer or the SCREEN renderer, never on presentRenderer.
+     */
+    if (windowStruct->presentTexture) {
+        SDL_DestroyTexture(windowStruct->presentTexture);
+        windowStruct->presentTexture = NULL;
+    }
+    if (windowStruct->presentRenderer) {
+        SDL_DestroyRenderer(windowStruct->presentRenderer);
+        windowStruct->presentRenderer = NULL;
+    }
+    free(windowStruct->presentReadback);
+    windowStruct->presentReadback = NULL;
+    windowStruct->presentReadbackCap = 0;
+    windowStruct->presentTexW = 0;
+    windowStruct->presentTexH = 0;
+    windowStruct->presentUsesSoftware = False;
+}
+
+/* Release the heap state a WindowStruct owns and the struct itself. SDL objects
+ * bound to a renderer or window are the caller's to tear down first.
+ */
+static void freeWindowStructStorage(WindowStruct *windowStruct)
+{
+    freeArray(&windowStruct->children);
+    for (size_t i = 0; i < windowStruct->properties.length; i++)
+        freeWindowProperty(windowStruct->properties.array[i]);
+    freeArray(&windowStruct->properties);
+    free(windowStruct->windowName);
+    if (windowStruct->icon)
+        SDL_FreeSurface(windowStruct->icon);
+    if (windowStruct->shapeBoundingMask)
+        SDL_FreeSurface(windowStruct->shapeBoundingMask);
+    if (windowStruct->shapeClipMask)
+        SDL_FreeSurface(windowStruct->shapeClipMask);
+    free(windowStruct->colormapWindows);
+    free(windowStruct->presentReadback);
+    free(windowStruct->glxCompositeFlip);
+    free(windowStruct->glxReadbackBuf);
+    pixman_region32_fini(&windowStruct->visibleRegion);
+    pixman_region32_fini(&windowStruct->unobscuredRegion);
+    pixman_region32_fini(&windowStruct->dirty);
+    releasePixmap(windowStruct->backgroundTile);
+    free(windowStruct);
+}
+
+/* The CPU surface behind the root's software renderer. SDL does not hand it to
+ * the renderer, so the root keeps it and frees it after the renderer.
+ */
+static SDL_Surface *screenSurface = NULL;
+
 /* Screen window handles */
 
 Bool initScreenWindow(Display *display)
@@ -295,22 +357,23 @@ Bool initScreenWindow(Display *display)
                 "initScreenWindow!\n");
             return False;
         }
-        initWindowStruct(window, 0, 0, GET_DISPLAY(display)->screens[0].width,
-                         GET_DISPLAY(display)->screens[0].height, NULL, None,
-                         False, 0, None);
-        window->depth = GET_DISPLAY(display)->screens[0].root_depth;
+        const Screen *screen = &GET_DISPLAY(display)->screens[0];
+        initWindowStruct(window, 0, 0, screen->width, screen->height, NULL,
+                         screen->cmap, False, 0, None);
+        window->depth = screen->root_depth;
         setWindowBackgroundPixel(window, 0);
         SET_XID_VALUE(SCREEN_WINDOW, window);
-        SDL_Surface *sdlSurface = SDL_CreateRGBSurface(
-            0, GET_DISPLAY(display)->screens[0].width,
-            GET_DISPLAY(display)->screens[0].height, SDL_SURFACE_DEPTH,
+        screenSurface = SDL_CreateRGBSurface(
+            0, screen->width, screen->height, SDL_SURFACE_DEPTH,
             DEFAULT_RED_MASK, DEFAULT_GREEN_MASK, DEFAULT_BLUE_MASK,
             DEFAULT_ALPHA_MASK);
-        window->sdlRenderer = SDL_CreateSoftwareRenderer(sdlSurface);
+        window->sdlRenderer =
+            screenSurface ? SDL_CreateSoftwareRenderer(screenSurface) : NULL;
         if (!window->sdlRenderer) {
             LOG("Creating the main renderer failed: %s\n", SDL_GetError());
-            SDL_DestroyWindow(window->sdlWindow);
-            window->sdlWindow = NULL;
+            SDL_FreeSurface(screenSurface);
+            screenSurface = NULL;
+            freeWindowStructStorage(window);
             FREE_XID(SCREEN_WINDOW);
             SCREEN_WINDOW = None;
             return False;
@@ -337,28 +400,16 @@ static void destroyScreenWindowImpl(Display *display)
         releaseActiveGrabsForUnviewableWindow(display, SCREEN_WINDOW);
         destroyWindowRenderer(windowStruct->sdlRenderer);
         windowStruct->sdlRenderer = NULL;
-        SDL_DestroyWindow(windowStruct->sdlWindow);
-        freeArray(&windowStruct->children);
+        SDL_FreeSurface(screenSurface);
+        screenSurface = NULL;
 
         /* The root carries real heap state: properties (the HiDPI scale, the
          * EWMH _NET_SUPPORTED / _NET_SUPPORTING_WM_CHECK advertisement), a name
          * if a client ever called XStoreName on it, and a colormap-window list.
-         * This path frees the struct itself rather than going through
-         * destroyWindow, so it has to release the same fields destroyWindow
-         * does or they leak once per display cycle.
+         * It shares the release with destroyWindow so none of it leaks once per
+         * display cycle.
          */
-        for (i = 0; i < windowStruct->properties.length; i++)
-            freeWindowProperty(windowStruct->properties.array[i]);
-        freeArray(&windowStruct->properties);
-        free(windowStruct->windowName);
-        free(windowStruct->colormapWindows);
-        free(windowStruct->presentReadback);
-        free(windowStruct->glxCompositeFlip);
-        free(windowStruct->glxReadbackBuf);
-        pixman_region32_fini(&windowStruct->visibleRegion);
-        pixman_region32_fini(&windowStruct->unobscuredRegion);
-        pixman_region32_fini(&windowStruct->dirty);
-        free(windowStruct);
+        freeWindowStructStorage(windowStruct);
         FREE_XID(SCREEN_WINDOW);
         SCREEN_WINDOW = None;
     }
@@ -543,41 +594,33 @@ static int64_t rectDistanceSq(int px, int py, int rx, int ry, int rw, int rh)
     return dx * dx + dy * dy;
 }
 
-static Bool decoratedWindowOffsetAt(int logicalX,
-                                    int logicalY,
-                                    int *offsetX,
-                                    int *offsetY)
+/* The decorated top-level owning (logicalX, logicalY): the top-most one whose
+ * rectangle contains the point, else the nearest. Walks top-down (children run
+ * bottom-to-top) so an overlapping stack resolves to the top-most owner the
+ * menu was posted from. NULL when no decorated top-level exists.
+ */
+static WindowStruct *decoratedWindowAt(int logicalX, int logicalY)
 {
-    *offsetX = 0;
-    *offsetY = 0;
     if (SCREEN_WINDOW == None)
-        return False;
+        return NULL;
 
     WindowStruct *screenStruct = GET_WINDOW_STRUCT(SCREEN_WINDOW);
     Window *children = GET_CHILDREN(SCREEN_WINDOW);
-    Window nearest = None;
+    WindowStruct *nearest = NULL;
     int64_t nearestDistSq = 0;
-
-    /* Top-down (children run bottom-to-top) so an overlapping stack resolves to
-     * the top-most owner the menu was posted from.
-     */
     for (size_t i = screenStruct->children.length; i-- > 0;) {
-        Window child = children[i];
-        WindowStruct *childStruct = GET_WINDOW_STRUCT(child);
+        if (!IS_TYPE(children[i], WINDOW))
+            continue;
+        WindowStruct *childStruct = GET_WINDOW_STRUCT(children[i]);
         if (!childStruct->sdlWindow || childStruct->overrideRedirect)
             continue;
+
         int rx = childStruct->x, ry = childStruct->y;
         int rw = (int) childStruct->w, rh = (int) childStruct->h;
         if ((int64_t) logicalX >= rx &&
             (int64_t) logicalX < (int64_t) rx + rw &&
-            (int64_t) logicalY >= ry &&
-            (int64_t) logicalY < (int64_t) ry + rh) {
-            int hostX = 0, hostY = 0;
-            SDL_GetWindowPosition(childStruct->sdlWindow, &hostX, &hostY);
-            *offsetX = hostX - rx;
-            *offsetY = hostY - ry;
-            return True;
-        }
+            (int64_t) logicalY >= ry && (int64_t) logicalY < (int64_t) ry + rh)
+            return childStruct;
 
         /* No rectangle contains the point when a menu drops below or beside its
          * owner. Track the nearest decorated window instead of falling back to
@@ -585,20 +628,29 @@ static Bool decoratedWindowOffsetAt(int logicalX,
          * owner's offset.
          */
         int64_t distSq = rectDistanceSq(logicalX, logicalY, rx, ry, rw, rh);
-        if (nearest == None || distSq < nearestDistSq) {
-            nearest = child;
+        if (!nearest || distSq < nearestDistSq) {
+            nearest = childStruct;
             nearestDistSq = distSq;
         }
     }
-    if (nearest != None) {
-        WindowStruct *nearestStruct = GET_WINDOW_STRUCT(nearest);
-        int hostX = 0, hostY = 0;
-        SDL_GetWindowPosition(nearestStruct->sdlWindow, &hostX, &hostY);
-        *offsetX = hostX - nearestStruct->x;
-        *offsetY = hostY - nearestStruct->y;
-        return True;
-    }
-    return False;
+    return nearest;
+}
+
+static Bool decoratedWindowOffsetAt(int logicalX,
+                                    int logicalY,
+                                    int *offsetX,
+                                    int *offsetY)
+{
+    *offsetX = 0;
+    *offsetY = 0;
+    WindowStruct *owner = decoratedWindowAt(logicalX, logicalY);
+    if (!owner)
+        return False;
+    int hostX = 0, hostY = 0;
+    SDL_GetWindowPosition(owner->sdlWindow, &hostX, &hostY);
+    *offsetX = hostX - owner->x;
+    *offsetY = hostY - owner->y;
+    return True;
 }
 
 static Bool decoratedWindowHostAnchorAt(int logicalX,
@@ -608,45 +660,13 @@ static Bool decoratedWindowHostAnchorAt(int logicalX,
                                         int *hostX,
                                         int *hostY)
 {
-    if (!decoratedWindowOffsetAt(logicalX, logicalY, hostX, hostY))
+    WindowStruct *owner = decoratedWindowAt(logicalX, logicalY);
+    if (!owner)
         return False;
-
-    *rootX = logicalX;
-    *rootY = logicalY;
-    WindowStruct *screenStruct = GET_WINDOW_STRUCT(SCREEN_WINDOW);
-    Window *children = GET_CHILDREN(SCREEN_WINDOW);
-    Window nearest = None;
-    int64_t nearestDistSq = 0;
-    for (size_t i = screenStruct->children.length; i-- > 0;) {
-        Window child = children[i];
-        WindowStruct *childStruct = GET_WINDOW_STRUCT(child);
-        if (!childStruct->sdlWindow || childStruct->overrideRedirect)
-            continue;
-        int rx = childStruct->x, ry = childStruct->y;
-        int rw = (int) childStruct->w, rh = (int) childStruct->h;
-        if ((int64_t) logicalX >= rx &&
-            (int64_t) logicalX < (int64_t) rx + rw &&
-            (int64_t) logicalY >= ry &&
-            (int64_t) logicalY < (int64_t) ry + rh) {
-            *rootX = rx;
-            *rootY = ry;
-            SDL_GetWindowPosition(childStruct->sdlWindow, hostX, hostY);
-            return True;
-        }
-        int64_t distSq = rectDistanceSq(logicalX, logicalY, rx, ry, rw, rh);
-        if (nearest == None || distSq < nearestDistSq) {
-            nearest = child;
-            nearestDistSq = distSq;
-        }
-    }
-    if (nearest != None) {
-        WindowStruct *nearestStruct = GET_WINDOW_STRUCT(nearest);
-        *rootX = nearestStruct->x;
-        *rootY = nearestStruct->y;
-        SDL_GetWindowPosition(nearestStruct->sdlWindow, hostX, hostY);
-        return True;
-    }
-    return False;
+    *rootX = owner->x;
+    *rootY = owner->y;
+    SDL_GetWindowPosition(owner->sdlWindow, hostX, hostY);
+    return True;
 }
 
 void topLevelWindowHostPosition(Window window,
@@ -1223,39 +1243,19 @@ void destroyWindow(Display *display, Window window, Bool freeParentData)
     if (glxDrawableDestroyedHook)
         glxDrawableDestroyedHook(window);
 
+    /* The children are gone; empty the list now so a present pass that runs
+     * before this window leaves its parent never walks into them.
+     */
     freeArray(&windowStruct->children);
-    XFreeColormap(display, GET_COLORMAP(window));
-    for (i = 0; i < windowStruct->properties.length; i++)
-        freeWindowProperty(windowStruct->properties.array[i]);
-    freeArray(&windowStruct->properties);
-    if (windowStruct->windowName)
-        free(windowStruct->windowName);
-    if (windowStruct->icon)
-        SDL_FreeSurface(windowStruct->icon);
-    if (windowStruct->shapeBoundingMask)
-        SDL_FreeSurface(windowStruct->shapeBoundingMask);
-    if (windowStruct->shapeClipMask)
-        SDL_FreeSurface(windowStruct->shapeClipMask);
-    free(windowStruct->colormapWindows);
 
-    /* Per-window accelerated present resources. The streaming texture belongs
-     * to presentRenderer, so destroy it first, then the renderer; both must go
-     * before SDL_DestroyWindow below since the renderer is bound to sdlWindow.
-     * The SCREEN-owned backing sdlTexture (destroyed further down) is unrelated
-     * to presentRenderer and must not be torn down through it.
+    /* The window's colormap is not freed: the window never owns it (see
+     * createWindowImpl), and a client may still use or free it.
+     *
+     * The present resources are bound to sdlWindow, so they go before
+     * SDL_DestroyWindow below. The SCREEN-owned backing sdlTexture (destroyed
+     * right after) is unrelated to presentRenderer.
      */
-    if (windowStruct->presentTexture)
-        SDL_DestroyTexture(windowStruct->presentTexture);
-
-    /* presentRenderer is destroyed directly, not through destroyWindowRenderer:
-     * the put-image, text, and stipple caches only ever build textures on the
-     * window sdlRenderer (getWindowRenderer) or the SCREEN renderer, never on
-     * presentRenderer, so there is nothing to invalidate here. Route it through
-     * destroyWindowRenderer if a cache ever starts keying on presentRenderer.
-     */
-    if (windowStruct->presentRenderer)
-        SDL_DestroyRenderer(windowStruct->presentRenderer);
-    free(windowStruct->presentReadback);
+    releaseWindowPresentResources(windowStruct);
     destroyWindowRenderer(windowStruct->sdlRenderer);
     if (windowStruct->sdlTexture)
         SDL_DestroyTexture(windowStruct->sdlTexture);
@@ -1265,8 +1265,6 @@ void destroyWindow(Display *display, Window window, Bool freeParentData)
      */
     if (windowStruct->glxCompositeTexture)
         SDL_DestroyTexture(windowStruct->glxCompositeTexture);
-    free(windowStruct->glxCompositeFlip);
-    free(windowStruct->glxReadbackBuf);
 
 #ifdef __EMSCRIPTEN__
     /* Wasm single-canvas borrow model: a later top-level may still be aliasing
@@ -1385,16 +1383,10 @@ void destroyWindow(Display *display, Window window, Bool freeParentData)
     if (freeParentData)
         removeChildFromParent(window);
 
-    /* Hold visibleRegion live through removeChildFromParent's invalidation
-     * walk, then fini it immediately before the matching free so the lifecycle
-     * is obvious and a future reorder cannot wedge a use after free between the
-     * two.
+    /* Hold the regions live through removeChildFromParent's invalidation walk;
+     * the storage release finis them right before the free.
      */
-    pixman_region32_fini(&windowStruct->visibleRegion);
-    pixman_region32_fini(&windowStruct->unobscuredRegion);
-    pixman_region32_fini(&windowStruct->dirty);
-    releasePixmap(windowStruct->backgroundTile);
-    free(windowStruct);
+    freeWindowStructStorage(windowStruct);
     SET_XID_VALUE(window, NULL);
     SET_XID_TYPE(window, CLOSED_WINDOW);
 }
@@ -2693,7 +2685,8 @@ Bool configureWindow(Display *display,
 #ifdef LIBX11_COMPAT_SDL3
                 /* The SDL3 X11 driver can commit the requested size after
                  * SDL_SetWindowSize returns. Settle it while its events are
-                 * still suppressed so gravity uses the accepted dimensions. */
+                 * still suppressed so gravity uses the accepted dimensions.
+                 */
                 const char *driver = SDL_GetCurrentVideoDriver();
                 if (driver && strcmp(driver, "x11") == 0 &&
                     !SDL_SyncWindow(windowStruct->sdlWindow))

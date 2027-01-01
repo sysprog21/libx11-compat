@@ -209,6 +209,14 @@ void invalidateVisibleRegionForTopLevel(Window window);
  */
 void destroyWindowRenderer(SDL_Renderer *renderer);
 
+/* Tear down what a top-level's present path binds to its own SDL window: the
+ * GLX Metal view, the accelerated present texture and renderer, and the CPU
+ * readback scratch. Must run before SDL_DestroyWindow; realizeTopLevelWindow
+ * rebuilds them on the next map. Shared by unrealize and destroy so neither can
+ * forget one of them.
+ */
+void releaseWindowPresentResources(WindowStruct *windowStruct);
+
 /* Motif WM hints bit layout. Used by both the XChangeProperty _MOTIF_WM_HINTS
  * write routing and the synthesized read in XGetWindowProperty; centralizing
  * the constants here keeps the two paths in sync.

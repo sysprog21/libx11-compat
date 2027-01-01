@@ -74,8 +74,8 @@ typedef struct DisplayTable {
 } DisplayTable;
 
 /* Cap on a reassembled INCR clipboard so a buggy or hostile owner cannot grow
- * the buffer without bound. ponytail: a fixed 128 MiB ceiling; raise it if a
- * real workload copies more.
+ * the buffer without bound. A fixed 128 MiB ceiling; raise it if a real
+ * workload copies more.
  */
 #define CLIPBOARD_INCR_MAX (128u * 1024u * 1024u)
 
@@ -176,9 +176,9 @@ static Atom cachedIncrAtom = None;
 /* Each outbound fetch draws its receiving property from this small rotating
  * pool so a late reply from a superseded owner lands on a different property
  * than the current fetch and is ignored instead of overwriting the clipboard. A
- * fixed pool keeps atom use bounded (the atom table is a linear list, so an
- * unbounded unique-atom-per-fetch scheme would slow every intern app-wide).
- * ponytail: aliasing only recurs after the pool wraps, which needs more
+ * fixed pool keeps atom use bounded: atoms are never freed before the last
+ * display closes, so a unique atom per fetch would grow the table for the life
+ * of the session. Aliasing only recurs after the pool wraps, which needs more
  * concurrently unanswered fetches than exist here: the single in-process event
  * loop lets each owner answer within an iteration, so at most a couple are ever
  * outstanding. Widen the pool if that assumption ever stops holding.
@@ -401,6 +401,14 @@ static void clipboardResetIncr(DisplayTable *table)
     table->incrLatin1 = False;
 }
 
+/* Forget the outbound fetch and any INCR transfer it started. */
+static void clipboardAbandonFetch(DisplayTable *table)
+{
+    table->clipboardFetchPending = False;
+    table->fetchTarget = None;
+    clipboardResetIncr(table);
+}
+
 /* Append one INCR chunk, enforcing the size cap.
  *
  * Returns False on overflow or out of memory; the caller then abandons the
@@ -477,9 +485,7 @@ static void startClipboardFetch(Display *display,
         return;
 
     /* A fresh fetch supersedes any transfer still in progress. */
-    table->clipboardFetchPending = False;
-    table->fetchTarget = None;
-    clipboardResetIncr(table);
+    clipboardAbandonFetch(table);
     Atom property = fetchPropertyAtom(display, table->fetchGen++);
     table->fetchProperty = property;
     table->fetchTarget = utf8StringAtom(display);
@@ -503,9 +509,7 @@ static void expireSelectionOwner(Display *display,
         /* An in-flight fetch or INCR transfer from this now-revoked owner would
          * only push stale data; abandon it.
          */
-        table->clipboardFetchPending = False;
-        table->fetchTarget = None;
-        clipboardResetIncr(table);
+        clipboardAbandonFetch(table);
     }
 }
 
@@ -546,12 +550,12 @@ static void clipboardHandleFetchReply(Display *display,
     /* Only 8-bit text can go to SDL's text clipboard. A reply with a wider
      * format or a non-text type (an image/PNG target, say) is dropped rather
      * than mirrored with a wrong byte length. An empty (zero-length) text
-     * property is valid and mirrors an empty clipboard. ponytail: text-only by
-     * design. SDL2 has no image clipboard at all and the SDL2-spelled shim does
-     * not wrap SDL3's SDL_SetClipboardData, so mirroring image targets would
-     * need a whole TARGETS negotiation plus an SDL3-only sink that no in-tree
-     * workload asks for; wire that up only when one does. The dropped target is
-     * named below so it is visible.
+     * property is valid and mirrors an empty clipboard. Text-only by design.
+     * SDL2 has no image clipboard at all and the SDL2-spelled shim does not
+     * wrap SDL3's SDL_SetClipboardData, so mirroring image targets would need a
+     * whole TARGETS negotiation plus an SDL3-only sink that no in-tree workload
+     * asks for; wire that up only when one does. The dropped target is named
+     * below so it is visible.
      */
     if (prop->dataFormat != 8 ||
         (prop->type != utf8StringAtom(display) && prop->type != XA_STRING)) {
@@ -596,9 +600,7 @@ Bool clipboardConsumeInternalEvent(Display *display,
      */
     if (!IS_TYPE(window, WINDOW)) {
         table->clipboardRequestor = None;
-        table->clipboardFetchPending = False;
-        table->fetchTarget = None;
-        clipboardResetIncr(table);
+        clipboardAbandonFetch(table);
         return True;
     }
     if (type == SelectionNotify) {
@@ -731,16 +733,10 @@ Window XGetSelectionOwner(Display *display, Atom selection)
     return None;
 }
 
-static void clipboardAbandonFetch(DisplayTable *table)
-{
-    table->clipboardFetchPending = False;
-    table->fetchTarget = None;
-    clipboardResetIncr(table);
-}
-
-/* Destroying an owner silently releases its selections.  In particular, do
- * not send SelectionClear to a window which is being destroyed.  As with an
- * explicit release, SDL clipboard text can still supply the host selection. */
+/* Destroying an owner silently releases its selections. In particular, do not
+ * send SelectionClear to a window which is being destroyed. As with an explicit
+ * release, SDL clipboard text can still supply the host selection.
+ */
 void selectionOwnerDestroyed(Display *display, Window window)
 {
     DisplayTable *table = findTable(display);

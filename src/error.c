@@ -193,29 +193,22 @@ void releaseLastRequestCode(Display *display)
  */
 void freeLastRequestStorage(void)
 {
+    /* A NULL lock (SDL_CreateMutex failed) still drains the list; lockSide and
+     * unlockSide skip it.
+     */
     SDL_mutex *lk =
         __atomic_exchange_n(&lastRequestLock, NULL, __ATOMIC_ACQ_REL);
-    if (lk) {
-        SDL_LockMutex(lk);
-        LastRequestEntry *e = lastRequestList;
-        lastRequestList = NULL;
-        while (e) {
-            LastRequestEntry *next = e->next;
-            free(e);
-            e = next;
-        }
-        SDL_UnlockMutex(lk);
-        SDL_DestroyMutex(lk);
-    } else {
-        /* Lock never created (SDL_CreateMutex failed); still drain the list. */
-        LastRequestEntry *e = lastRequestList;
-        lastRequestList = NULL;
-        while (e) {
-            LastRequestEntry *next = e->next;
-            free(e);
-            e = next;
-        }
+    lockSide(lk);
+    LastRequestEntry *e = lastRequestList;
+    lastRequestList = NULL;
+    while (e) {
+        LastRequestEntry *next = e->next;
+        free(e);
+        e = next;
     }
+    unlockSide(lk);
+    if (lk)
+        SDL_DestroyMutex(lk);
 }
 
 errorHandlerFunction XSetErrorHandler(errorHandlerFunction handler)

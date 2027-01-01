@@ -5,13 +5,6 @@
 #include "X11/Xatom.h"
 #include "net-atoms.h"
 
-typedef struct AtomStruct AtomStruct;
-struct AtomStruct {
-    Atom atom;
-    const char *name;
-    AtomStruct *next;
-};
-
 Bool isValidAtom(Atom atom);
 Atom internalInternAtom(const char *atomName);
 const char *getAtomName(Display *display, Atom atom);
