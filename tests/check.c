@@ -1623,15 +1623,20 @@ static int test_colors(Display *display)
                       CopyFromParent, CWColormap, &attrs);
     Window plain = XCreateWindow(display, user, 0, 0, 8, 8, 0, CopyFromParent,
                                  InputOutput, CopyFromParent, 0, NULL);
+    Window input = XCreateWindow(display, user, 0, 0, 8, 8, 0, 0, InputOnly,
+                                 CopyFromParent, 0, NULL);
     XWindowAttributes got;
     CHECK(XGetWindowAttributes(display, child, &got) && got.colormap == created,
           "CWColormap CopyFromParent did not take the parent colormap");
     CHECK(XGetWindowAttributes(display, plain, &got) && got.colormap == created,
           "a new window did not inherit its parent colormap");
+    CHECK(XGetWindowAttributes(display, input, &got) && got.colormap == None,
+          "an InputOnly window reported a colormap");
     CHECK(XFreeColormap(display, created),
           "XFreeColormap failed for created colormap");
     CHECK(XGetWindowAttributes(display, user, &got) && got.colormap == None,
           "window kept a freed colormap");
+    XDestroyWindow(display, input);
     XDestroyWindow(display, plain);
     XDestroyWindow(display, child);
     XDestroyWindow(display, user);

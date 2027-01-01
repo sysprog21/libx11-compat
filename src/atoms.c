@@ -216,6 +216,11 @@ static Atom internAtomLocked(const char *atomName,
     if (only_if_exists)
         return None;
 
+    // A lookup that could not build the index is not a miss: interning now
+    // could hand an existing name a second id.
+    if (!nameIndex)
+        goto oom;
+
     Atom atom = firstInternedAtom + internedCount;
     if (atom > MAX_ATOM_VALUE || !nameIndexReserve())
         goto oom;

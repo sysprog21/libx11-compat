@@ -229,9 +229,9 @@ Cursor XCreatePixmapCursor(Display *display,
     }
 
     /* XGetImage took over the request code; errors from here on belong to this
-     * request.
+     * request. Only the code: the serial was counted when the request began.
      */
-    SET_X_SERVER_REQUEST(display, X_CreateCursor);
+    setLastRequestCode(display, X_CreateCursor);
 
     unsigned char *srcBits = packBitsFromImage(srcImg);
     unsigned char *maskBits = maskImg ? packBitsFromImage(maskImg) : NULL;

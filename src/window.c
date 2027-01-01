@@ -1114,9 +1114,11 @@ static Window createWindowImpl(Display *display,
     /* The colormap attribute defaults to CopyFromParent. The window does not
      * own it: a colormap outlives every window that uses it and goes away only
      * through XFreeColormap, so a client may share one across windows and free
-     * it after destroying them. CWColormap, applied below, replaces it.
+     * it after destroying them. CWColormap, applied below, replaces it. An
+     * InputOnly window has no colormap attribute at all.
      */
-    windowStruct->colormap = GET_WINDOW_STRUCT(parent)->colormap;
+    windowStruct->colormap =
+        inputOnly ? None : GET_WINDOW_STRUCT(parent)->colormap;
 
     /* Register event masks before CreateNotify so interested clients can
      * observe the window with its initial selection state.
