@@ -1,9 +1,84 @@
+#include <fcntl.h>
+#include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include "render-stats.h"
 
 static atomic_bool statsEnabled;
-static _Atomic uint64_t statCounts[RENDER_STAT_COUNT];
+static _Atomic uint64_t localCounts[RENDER_STAT_COUNT];
+
+/* Where counting goes: the private array, or a file mapping once one is asked
+ * for. Only changed by renderStatsStartFromEnvironment, before clients run.
+ */
+static _Atomic uint64_t *statCounts = localCounts;
+
+static const char *const statNames[RENDER_STAT_COUNT] = {
+    [RENDER_STAT_READ_CALLS] = "read_calls",
+    [RENDER_STAT_READ_PIXELS] = "read_pixels",
+    [RENDER_STAT_READ_BYTES] = "read_bytes",
+    [RENDER_STAT_TEXTURES] = "textures",
+    [RENDER_STAT_RASTERIZATIONS] = "rasterizations",
+    [RENDER_STAT_XFT_TEXTURES] = "xft_textures",
+    [RENDER_STAT_XFT_RASTERIZATIONS] = "xft_rasterizations",
+    [RENDER_STAT_TILE_SNAPSHOTS] = "tile_snapshots",
+    [RENDER_STAT_XFT_MEASURES] = "xft_measures",
+    [RENDER_STAT_XFT_FACE_OPENS] = "xft_face_opens",
+};
+
+void *mapCounterFile(const char *path, size_t bytes)
+{
+    int fd = open(path, O_RDWR | O_CREAT, 0600);
+    if (fd < 0)
+        return NULL;
+    void *map = NULL;
+    if (ftruncate(fd, (off_t) bytes) == 0) {
+        map = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED)
+            map = NULL;
+        else
+            /* Count from zero even when the file is left from a run. */
+            memset(map, 0, bytes);
+    }
+    close(fd);
+    return map;
+}
+
+static void startFromEnvironment(void)
+{
+    const char *path = getenv("LIBX11_COMPAT_RENDER_COUNTERS");
+    if (!path || !*path)
+        return;
+    char names[4096];
+    if (snprintf(names, sizeof names, "%s.names", path) >= (int) sizeof names)
+        return;
+    void *map = mapCounterFile(path, sizeof(localCounts));
+    if (!map)
+        return;
+
+    /* Without its names the counts cannot be read, so count only if they are
+     * written.
+     */
+    FILE *list = fopen(names, "w");
+    if (!list) {
+        munmap(map, sizeof(localCounts));
+        return;
+    }
+    for (int i = 0; i < RENDER_STAT_COUNT; i++)
+        fprintf(list, "%s\n", statNames[i] ? statNames[i] : "");
+    fclose(list);
+    statCounts = map;
+    renderStatsSetEnabled(True);
+}
+
+void renderStatsStartFromEnvironment(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, startFromEnvironment);
+}
 
 void renderStatsSetEnabled(Bool enabled)
 {

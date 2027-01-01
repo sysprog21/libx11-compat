@@ -37,6 +37,20 @@ typedef struct {
 } RenderStatsSnapshot;
 
 void renderStatsSetEnabled(Bool enabled);
+
+/* With LIBX11_COMPAT_RENDER_COUNTERS naming a file, keep the counts in a
+ * mapping of it and count from then on: an outside reader sees the totals of a
+ * process that is killed, not only of one that exits. The counter names go one
+ * to a line in the same path with ".names" added, in the order of the file's
+ * 64-bit values. Called by the first display; a no-op when the variable is
+ * unset.
+ */
+void renderStatsStartFromEnvironment(void);
+
+/* A zeroed, shared mapping of bytes of the file at path, created if need be, or
+ * NULL. What an outside reader sees of a counter block while its client runs.
+ */
+void *mapCounterFile(const char *path, size_t bytes);
 void renderStatsAdd(RenderStat stat, uint64_t amount);
 
 /* Count one read of rect (the whole target when NULL) in format. */

@@ -287,8 +287,9 @@ typedef struct {
     FcBool patternReferenced;
 
     /* The strings measured lately, so a toolkit that asks for the same label on
-     * each redraw pays once. Guarded by extentsLock of the font: it may be
-     * shared by threads, and a lookup writes the use counter.
+     * each redraw pays once. Guarded by this font's extentsLock, so fonts do
+     * not wait on each other: it may be shared by threads, and a lookup writes
+     * the use counter.
      */
     ExtentsEntry extents[EXTENTS_CACHE_SIZE];
     uint64_t extentsClock;

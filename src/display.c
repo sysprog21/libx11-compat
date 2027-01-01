@@ -7,6 +7,8 @@
 #include <X11/Xlibint.h>
 #include <X11/Xutil.h>
 
+#include "render-stats.h"
+#include "wake-stats.h"
 #include "sdl-compat.h"
 #include "sdl-ttf-compat.h"
 #include "window.h"
@@ -812,6 +814,8 @@ Display *XOpenDisplay(_Xconst char *display_name)
         /* Probe the HiDPI backing scale before font storage initializes so the
          * first XLoadFont already opens glyphs at the physical-pixel size.
          */
+        renderStatsStartFromEnvironment();
+        wakeStatsStartFromEnvironment();
         probeGlobalHiDpiScale();
         if (!(initVisuals() && initColorStorage() && initFontStorage())) {
             fprintf(stderr,

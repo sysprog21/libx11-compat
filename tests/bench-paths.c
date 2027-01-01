@@ -1,17 +1,32 @@
+#include <X11/Xft/Xft.h>
 #include <X11/Xlib.h>
+#include <X11/Xutil.h>
 #include <X11/extensions/shape.h>
 #include "sdl-compat.h"
 #include <stdio.h>
 #include <string.h>
-#include <sys/time.h>
+#include "bench-common.h"
 #include "window.h"
 #include "render-stats.h"
 
+/* --json writes one object per case to stdout and everything else to stderr, so
+ * the output can be read as it is.
+ */
+static int jsonMode;
+#define INFO (jsonMode ? stderr : stdout)
+
 static double now_seconds(void)
 {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (double) tv.tv_sec + (double) tv.tv_usec / 1000000.0;
+    return benchNowNs() / 1e9;
+}
+
+static void report(const char *id, double elapsed, double operations)
+{
+    if (jsonMode)
+        benchEmitRow(id, elapsed * 1e9, operations);
+    else
+        printf("%s %.6f sec %.3f usec/op\n", id, elapsed,
+               elapsed * 1000000.0 / operations);
 }
 
 static void bench_many_small_draw_arcs(Display *display, Pixmap pixmap, GC gc)
@@ -23,8 +38,7 @@ static void bench_many_small_draw_arcs(Display *display, Pixmap pixmap, GC gc)
         XDrawArc(display, pixmap, gc, x, y, 8, 8, 0, 180 * 64);
     }
     double elapsed = now_seconds() - start;
-    printf("many-small-XDrawArc %.6f sec %.3f usec/op\n", elapsed,
-           elapsed * 1000000.0 / 2000.0);
+    report("many-small-XDrawArc", elapsed, 2000.0);
 }
 
 static void bench_large_fill_arc(Display *display, Pixmap pixmap, GC gc)
@@ -33,8 +47,7 @@ static void bench_large_fill_arc(Display *display, Pixmap pixmap, GC gc)
     for (int i = 0; i < 50; i++)
         XFillArc(display, pixmap, gc, 8, 8, 112, 112, 0, 360 * 64);
     double elapsed = now_seconds() - start;
-    printf("large-XFillArc %.6f sec %.3f usec/op\n", elapsed,
-           elapsed * 1000000.0 / 50.0);
+    report("large-XFillArc", elapsed, 50.0);
 }
 
 static void bench_convex_polygon(Display *display, Pixmap pixmap, GC gc)
@@ -44,8 +57,7 @@ static void bench_convex_polygon(Display *display, Pixmap pixmap, GC gc)
     for (int i = 0; i < 1000; i++)
         XFillPolygon(display, pixmap, gc, points, 4, Convex, CoordModeOrigin);
     double elapsed = now_seconds() - start;
-    printf("convex-XFillPolygon %.6f sec %.3f usec/op\n", elapsed,
-           elapsed * 1000000.0 / 1000.0);
+    report("convex-XFillPolygon", elapsed, 1000.0);
 }
 
 static void bench_self_intersecting_polygon(Display *display,
@@ -57,8 +69,7 @@ static void bench_self_intersecting_polygon(Display *display,
     for (int i = 0; i < 1000; i++)
         XFillPolygon(display, pixmap, gc, points, 4, Complex, CoordModeOrigin);
     double elapsed = now_seconds() - start;
-    printf("self-intersecting-XFillPolygon %.6f sec %.3f usec/op\n", elapsed,
-           elapsed * 1000000.0 / 1000.0);
+    report("self-intersecting-XFillPolygon", elapsed, 1000.0);
 }
 
 static void bench_wide_line(Display *display, Pixmap pixmap, GC gc)
@@ -68,8 +79,7 @@ static void bench_wide_line(Display *display, Pixmap pixmap, GC gc)
     for (int i = 0; i < 1000; i++)
         XDrawLine(display, pixmap, gc, 4, 4, 124, 124);
     double elapsed = now_seconds() - start;
-    printf("wide-XDrawLine %.6f sec %.3f usec/op\n", elapsed,
-           elapsed * 1000000.0 / 1000.0);
+    report("wide-XDrawLine", elapsed, 1000.0);
 }
 
 static void bench_idle_window_flush(Display *display, Window root)
@@ -86,8 +96,7 @@ static void bench_idle_window_flush(Display *display, Window root)
     for (int i = 0; i < 2000; i++)
         XFlush(display);
     double elapsed = now_seconds() - start;
-    printf("idle-window-XFlush %.6f sec %.3f usec/op\n", elapsed,
-           elapsed * 1000000.0 / 2000.0);
+    report("idle-window-XFlush", elapsed, 2000.0);
 
     XFreeGC(display, gc);
     XDestroyWindow(display, window);
@@ -111,8 +120,7 @@ static void bench_visible_window_fill_rectangles(Display *display, Window root)
     }
     XSync(display, False);
     double elapsed = now_seconds() - start;
-    printf("visible-window-XFillRectangle-burst %.6f sec %.3f usec/op\n",
-           elapsed, elapsed * 1000000.0 / operations);
+    report("visible-window-XFillRectangle-burst", elapsed, operations);
 
     XFreeGC(display, gc);
     XDestroyWindow(display, window);
@@ -137,8 +145,7 @@ static void bench_visible_window_draw_strings(Display *display, Window root)
     }
     XSync(display, False);
     double elapsed = now_seconds() - start;
-    printf("visible-window-XDrawString-burst %.6f sec %.3f usec/op\n", elapsed,
-           elapsed * 1000000.0 / operations);
+    report("visible-window-XDrawString-burst", elapsed, operations);
 
     XFreeGC(display, gc);
     XDestroyWindow(display, window);
@@ -171,8 +178,7 @@ static void bench_next_event_with_queued_motion(Display *display, Window root)
         XNextEvent(display, &out);
     }
     double elapsed = now_seconds() - start;
-    printf("queued-motion-XNextEvent %.6f sec %.3f usec/op\n", elapsed,
-           elapsed * 1000000.0 / operations);
+    report("queued-motion-XNextEvent", elapsed, operations);
 
     XDestroyWindow(display, window);
 }
@@ -203,8 +209,7 @@ static void bench_checkerboard_clip_draw_point(Display *display, Window root)
     }
     XSync(display, False);
     double elapsed = now_seconds() - start;
-    printf("checkerboard-clip-XDrawPoint %.6f sec %.3f usec/op\n", elapsed,
-           elapsed * 1000000.0 / operations);
+    report("checkerboard-clip-XDrawPoint", elapsed, operations);
 
     /* Half of the points land on set bits, so a clip that hid or ignored them
      * would show here and not in the time.
@@ -220,8 +225,9 @@ static void bench_checkerboard_clip_draw_point(Display *display, Window root)
     } else {
         fprintf(stderr, "checkerboard-clip-XDrawPoint: XGetImage failed\n");
     }
-    printf("checkerboard-clip-XDrawPoint painted %d pixels from %d requests\n",
-           painted, operations);
+    fprintf(INFO,
+            "checkerboard-clip-XDrawPoint painted %d pixels from %d requests\n",
+            painted, operations);
 
     XFreeGC(display, gc);
     XFreePixmap(display, target);
@@ -257,8 +263,7 @@ static void bench_shaped_window_copy(Display *display, Window root)
         XCopyArea(display, window, target, gc, 0, 0, SIZE, SIZE, 0, 0);
     XSync(display, False);
     double elapsed = now_seconds() - start;
-    printf("shaped-window-XCopyArea %.6f sec %.3f usec/op\n", elapsed,
-           elapsed * 1000000.0 / operations);
+    report("shaped-window-XCopyArea", elapsed, operations);
 
     /* The same copy once the shape is cleared, for what the shape costs. */
     XShapeCombineMask(display, window, ShapeBounding, 0, 0, None, ShapeSet);
@@ -268,8 +273,7 @@ static void bench_shaped_window_copy(Display *display, Window root)
         XCopyArea(display, window, target, gc, 0, 0, SIZE, SIZE, 0, 0);
     XSync(display, False);
     elapsed = now_seconds() - start;
-    printf("unshaped-window-XCopyArea %.6f sec %.3f usec/op\n", elapsed,
-           elapsed * 1000000.0 / operations);
+    report("unshaped-window-XCopyArea", elapsed, operations);
 
     XFreeGC(display, gc);
     XFreeGC(display, bits);
@@ -290,12 +294,12 @@ static void report_reads(const char *name,
     uint64_t calls = renderStatsDelta(before, after, RENDER_STAT_READ_CALLS);
     uint64_t bytes = renderStatsDelta(before, after, RENDER_STAT_READ_BYTES);
     uint64_t budget = 4ull * (uint64_t) clipped->w * (uint64_t) clipped->h * 4;
-    printf(
-        "%s %.3f usec/op, %llu reads, %llu bytes (budget: 1 read, %llu "
-        "bytes) %s\n",
-        name, elapsed * 1000000.0, (unsigned long long) calls,
-        (unsigned long long) bytes, (unsigned long long) budget,
-        calls <= 1 && bytes <= budget ? "within" : "OVER");
+    report(name, elapsed, 1);
+    fprintf(INFO,
+            "%s: %llu reads, %llu bytes (budget: 1 read, %llu bytes) %s\n",
+            name, (unsigned long long) calls, (unsigned long long) bytes,
+            (unsigned long long) budget,
+            calls <= 1 && bytes <= budget ? "within" : "OVER");
 }
 
 /* A software XOR circle of about 500 pixels and a steep tiled XOR line, each
@@ -348,9 +352,9 @@ static void bench_software_xor_reads(Display *display, Window root)
     renderStatsSnapshot(&after);
     SDL_Rect line = {60, 20, 13, 211};
     report_reads("tiled-xor-steep-line", &before, &after, &line, elapsed);
-    printf("tiled-xor-steep-line tile conversions %llu (warm: 0)\n",
-           (unsigned long long) renderStatsDelta(&before, &after,
-                                                 RENDER_STAT_TILE_SNAPSHOTS));
+    fprintf(INFO, "tiled-xor-steep-line tile conversions %llu (warm: 0)\n",
+            (unsigned long long) renderStatsDelta(&before, &after,
+                                                  RENDER_STAT_TILE_SNAPSHOTS));
 
     renderStatsSetEnabled(False);
     XFreeGC(display, gc);
@@ -359,8 +363,115 @@ static void bench_software_xor_reads(Display *display, Window root)
     XFreePixmap(display, target);
 }
 
-int main(void)
+/* Copies between pixmaps, a put and get of image data, Xft text, a tiled fill
+ * and the making and freeing of pixmaps, each timed over its own requests with
+ * the setup outside.
+ */
+static void bench_pixmap_requests(Display *display, Window root)
 {
+    enum { SIZE = 256, COPIES = 200, IMAGES = 50, CHURN = 200 };
+    const int depth = DefaultDepth(display, 0);
+    Pixmap source = XCreatePixmap(display, root, SIZE, SIZE, depth);
+    Pixmap target = XCreatePixmap(display, root, SIZE, SIZE, depth);
+    GC gc = XCreateGC(display, target, 0, NULL);
+    XSetForeground(display, gc, 0xFF3060A0);
+    XFillRectangle(display, source, gc, 0, 0, SIZE, SIZE);
+    XSync(display, False);
+
+    double start = now_seconds();
+    for (int i = 0; i < COPIES; i++)
+        XCopyArea(display, source, target, gc, 0, 0, SIZE, SIZE, i & 3, i & 3);
+    XSync(display, False);
+    report("pixmap-XCopyArea-256", now_seconds() - start, COPIES);
+
+    XImage *image =
+        XGetImage(display, source, 0, 0, SIZE, SIZE, AllPlanes, ZPixmap);
+    if (image) {
+        start = now_seconds();
+        for (int i = 0; i < IMAGES; i++) {
+            XPutImage(display, target, gc, image, 0, 0, 0, 0, SIZE, SIZE);
+            XImage *back = XGetImage(display, target, 0, 0, SIZE, SIZE,
+                                     AllPlanes, ZPixmap);
+            if (back)
+                XDestroyImage(back);
+        }
+        report("pixmap-XPutImage-XGetImage-256", now_seconds() - start, IMAGES);
+        XDestroyImage(image);
+    } else {
+        fprintf(stderr, "pixmap-XPutImage-XGetImage-256: XGetImage failed\n");
+    }
+
+    Pixmap tile = XCreatePixmap(display, root, 8, 8, depth);
+    XSetForeground(display, gc, 0xFFC0A040);
+    XFillRectangle(display, tile, gc, 0, 0, 4, 4);
+    XSetTile(display, gc, tile);
+    XSetFillStyle(display, gc, FillTiled);
+    XSync(display, False);
+    start = now_seconds();
+    for (int i = 0; i < COPIES; i++)
+        XFillRectangle(display, target, gc, i & 7, i & 7, 200, 200);
+    XSync(display, False);
+    report("pixmap-FillTiled-200", now_seconds() - start, COPIES);
+    XSetFillStyle(display, gc, FillSolid);
+
+    start = now_seconds();
+    for (int i = 0; i < CHURN; i++) {
+        Pixmap made = XCreatePixmap(display, root, 64, 64, depth);
+        XFillRectangle(display, made, gc, 0, 0, 64, 64);
+        XFreePixmap(display, made);
+    }
+    XSync(display, False);
+    report("pixmap-create-fill-free-64", now_seconds() - start, CHURN);
+
+    XFreePixmap(display, tile);
+    XFreeGC(display, gc);
+    XFreePixmap(display, target);
+    XFreePixmap(display, source);
+}
+
+/* Xft text drawn again and again: a label a toolkit repaints. */
+static void bench_xft_text(Display *display, Window root)
+{
+    enum { SIZE = 256, OPERATIONS = 1000 };
+    const int screen = DefaultScreen(display);
+    Pixmap target =
+        XCreatePixmap(display, root, SIZE, 32, DefaultDepth(display, screen));
+    XftDraw *draw =
+        XftDrawCreate(display, target, DefaultVisual(display, screen),
+                      DefaultColormap(display, screen));
+    XftFont *font = XftFontOpenName(display, screen, "sans-12");
+    XRenderColor value = {0xffff, 0xffff, 0xffff, 0xffff};
+    XftColor color;
+    if (!draw || !font ||
+        !XftColorAllocValue(display, DefaultVisual(display, screen),
+                            DefaultColormap(display, screen), &value, &color)) {
+        fprintf(stderr, "xft-text: setup failed\n");
+    } else {
+        const FcChar8 *label = (const FcChar8 *) "File Edit View Help";
+        XSync(display, False);
+        double start = now_seconds();
+        for (int i = 0; i < OPERATIONS; i++)
+            XftDrawStringUtf8(draw, &color, font, 2 + (i & 3), 20, label, 19);
+        XSync(display, False);
+        report("xft-XftDrawStringUtf8", now_seconds() - start, OPERATIONS);
+    }
+    if (font)
+        XftFontClose(display, font);
+    if (draw)
+        XftDrawDestroy(draw);
+    XFreePixmap(display, target);
+}
+
+int main(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--json") == 0) {
+            jsonMode = 1;
+        } else {
+            fprintf(stderr, "usage: bench-paths [--json]\n");
+            return 2;
+        }
+    }
     Display *display = XOpenDisplay(NULL);
     if (!display) {
         fprintf(stderr, "XOpenDisplay failed\n");
@@ -383,6 +494,8 @@ int main(void)
     bench_checkerboard_clip_draw_point(display, root);
     bench_shaped_window_copy(display, root);
     bench_software_xor_reads(display, root);
+    bench_pixmap_requests(display, root);
+    bench_xft_text(display, root);
     XFreeGC(display, gc);
     XFreePixmap(display, pixmap);
     XCloseDisplay(display);

@@ -86,6 +86,11 @@ check-polygon-reference: $(OUT)/tests/probe-polygon-system $(OUT)/tests/probe-po
 	        echo "  OK      tiled polygons ($$driver)"; \
 	    done
 
+## The benchmark gate accepts noise, reports a step, and rejects other configurations.
+.PHONY: check-bench-gate
+check-bench-gate:
+	$(Q)$(PYTHON) -I tests/test-bench-gate.py
+
 ## Restaging one library reads only that library's source archive.
 check-upstream-header-restage:
 	$(Q)$(PYTHON) -I tests/test-sync-upstream-headers.py
@@ -184,7 +189,7 @@ endif
 ## CFLAGS_EXTRA flags (e.g. SAN_FLAGS), since the motif autoconf script
 ## probes for Xutf8TextExtents via a link test that fails when the wrong
 ## flag set leaks into the upstream configure.
-check-unit: $(CHECK_BINS)
+check-unit: $(CHECK_BINS) check-bench-gate check-upstream-header-restage
 	@set -e; for test_bin in $(CHECK_BINS); do \
 		printf "$(BLUE)RUN$(RESET) %s\n" "$$test_bin"; \
 		$(TEST_RUNTIME_ENV) SDL_VIDEODRIVER=dummy LIBX11_COMPAT_STATE_SNAPSHOT_TIMEOUT_SEC=2 $$test_bin; \
@@ -328,9 +333,22 @@ bench:
 	@printf "$(BLUE)RUN$(RESET) bench-x11perf\n"
 	$(Q)$(MAKE) --no-print-directory bench-x11perf
 
+## Startup phases, one fresh process per sample, as JSON rows for bench-gate.
+## The font path is the small fixture, so the first font lookup scans the same
+## files on every machine. BENCH_STARTUP_SAMPLES sets how many processes run.
+BENCH_STARTUP_SAMPLES ?= 5
+.PHONY: bench-startup
+bench-startup: $(OUT)/tests/bench-startup
+	$(Q)test "$(BENCH_STARTUP_SAMPLES)" -ge 1 2>/dev/null || \
+	    { echo "BENCH_STARTUP_SAMPLES must be a positive integer" >&2; exit 1; }; \
+	for i in $$(seq $(BENCH_STARTUP_SAMPLES)); do \
+	    env SDL_VIDEODRIVER=dummy LIBX11_COMPAT_FONT_PATH=tests/data/font-index \
+	        $(TEST_RUNTIME_ENV) $(OUT)/tests/bench-startup || exit 1; \
+	done
+
 ## Run focused in-tree path/event microbenchmarks
 bench-paths: $(BENCH_BINS)
-	SDL_VIDEODRIVER=dummy $(OUT)/tests/bench-paths
+	$(Q)env SDL_VIDEODRIVER=dummy $(TEST_RUNTIME_ENV) $(OUT)/tests/bench-paths $(BENCH_PATHS_ARGS)
 
 # libXt-aware tests need both the upstream libXt headers (staged under
 # $(OUT)/upstream/include) and a link line that pulls in libXt-compat.so
@@ -451,11 +469,18 @@ $(OUT)/tests/test-glx-init-fail: tests/test-glx-init-fail.c $(TARGET) $(FAKE_EGL
 # there (no export pinning, no system libX11 to interpose) exactly as the
 # generic rule linked these before this change.
 X11_WHITEBOX_LIB := $(if $(X11_TEST_LIB),$(X11_TEST_LIB),$(TARGET))
-$(OUT)/tests/check $(OUT)/tests/test-xtest $(OUT)/tests/bench-paths: $(OUT)/tests/%: tests/%.c $(X11_WHITEBOX_LIB)
+$(OUT)/tests/check $(OUT)/tests/test-xtest: $(OUT)/tests/%: tests/%.c $(X11_WHITEBOX_LIB)
 	@mkdir -p $(dir $@)
 	@echo "  CC      $<"
 	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) $< $(X11_WHITEBOX_LIB) \
 	    $(LDLIBS) $(TEST_LDFLAGS) -o $@
+
+# bench-paths also draws Xft text, so it links libXft-compat as well.
+$(OUT)/tests/bench-paths: tests/bench-paths.c $(X11_WHITEBOX_LIB) $(XFT_COMPAT_TARGET)
+	@mkdir -p $(dir $@)
+	@echo "  CC      $<"
+	$(Q)$(CC) $(CPPFLAGS) $(FP_CFLAGS) $(CFLAGS_EXTRA) $< $(X11_WHITEBOX_LIB) \
+	    $(XFT_COMPAT_TARGET) $(LDLIBS) $(TEST_LDFLAGS) -o $@
 
 $(OUT)/tests/%: tests/%.c $(TARGET)
 	@mkdir -p $(dir $@)

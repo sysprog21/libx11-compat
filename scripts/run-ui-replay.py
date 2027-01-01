@@ -22,6 +22,8 @@ assertion rules against those artifacts.
         [--in-process-snapshots]                      \
         [--timeline | --timeline-path <path>]         \
         [--render-stats <path-to-tsv>]                \
+        [--render-counters <path-to-json>]            \
+        [--sample-rss]                                \
         [--trace-path <path-to-jsonl>]                \
         [--profile-json <path-to-json>]               \
         [--ci-summary <path-to-json>]                 \
@@ -66,6 +68,7 @@ replay, state, timeline, and renderer artifacts without a visible desktop.
     assert-state <state-name> <rule.json>
     timeline-summary <rule.json>
     assert-exit running|any|<status>
+    assert-rss <max_bytes>          # requires --sample-rss
 
 See docs/UI-REPLAY.md for the full verb reference and the JSON rule
 schemas accepted by assert-image, assert-state, and timeline-summary.
@@ -244,6 +247,58 @@ class ReplayProfile:
         if path.exists() and path.is_file():
             entry["bytes"] = path.stat().st_size
         self.artifacts[key] = entry
+
+
+def read_rss_bytes(pid):
+    """The highest resident size of a process so far, in bytes, or None.
+
+    Linux keeps a high-water mark (VmHWM), so one late read sees a peak that
+    fell between samples. macOS has only the current size from ps, which is why
+    the runner also samples after each step.
+    """
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(
+                ["ps", "-o", "rss=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout.strip()
+            return int(out) * 1024 if out else None
+        fields = {}
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                if key in ("VmHWM", "VmRSS"):
+                    fields[key] = int(rest.split()[0]) * 1024
+        return fields.get("VmHWM", fields.get("VmRSS"))
+    except (OSError, ValueError, subprocess.SubprocessError, IndexError):
+        return None
+
+
+class RssSampler:
+    """The peak of the samples taken of one process."""
+
+    def __init__(self, reader=read_rss_bytes):
+        self.reader = reader
+        self.peak_bytes = None
+
+    def sample(self, pid):
+        value = self.reader(pid)
+        if value is not None and (self.peak_bytes is None or value > self.peak_bytes):
+            self.peak_bytes = value
+
+
+def check_rss_limit(sampler, limit_bytes):
+    """Raise ReplayError unless a sample exists and its peak is within limit."""
+    if sampler is None:
+        raise ReplayError("assert-rss needs --sample-rss")
+    if sampler.peak_bytes is None:
+        raise ReplayError("no RSS sample of the process was taken")
+    if sampler.peak_bytes > limit_bytes:
+        raise ReplayError(
+            f"peak RSS {sampler.peak_bytes} bytes is over the {limit_bytes} limit"
+        )
 
 
 def resolve_path(path, *bases):
@@ -611,6 +666,7 @@ def write_internal_replay(source_path, dest_path, snapshot_dir=None, sync_dir=No
         elif command in (
             "assert-image",
             "assert-exit",
+            "assert-rss",
             "assert-state",
             "timeline-summary",
             "wait-exit",
@@ -1394,6 +1450,20 @@ def summarize_timeline_file(path):
     return {"counts": counts, "malformed": malformed}
 
 
+def write_render_counters(raw, out):
+    """Turn the counter file the library keeps into {name: total}."""
+    names_path = raw.with_name(raw.name + ".names")
+    counters = {}
+    if raw.exists() and names_path.exists():
+        names = names_path.read_text().splitlines()
+        data = raw.read_bytes()
+        for index, name in enumerate(names):
+            chunk = data[index * 8 : index * 8 + 8]
+            if name and len(chunk) == 8:
+                counters[name] = int.from_bytes(chunk, sys.byteorder)
+    write_json(out, counters)
+
+
 def summarize_tsv_file(path):
     if path is None or not path.exists():
         return {}
@@ -1470,6 +1540,22 @@ def run_replay(args):
         args.render_stats.parent.mkdir(parents=True, exist_ok=True)
         env["LIBX11_COMPAT_RENDER_STATS"] = str(args.render_stats)
         profile.add_artifact("render_stats", args.render_stats)
+    counters_raw = None
+    if args.render_counters is not None:
+        # The client runs in --workdir, so a relative path would name a
+        # different file there than it does here.
+        args.render_counters = args.render_counters.resolve()
+        args.render_counters.parent.mkdir(parents=True, exist_ok=True)
+        counters_raw = args.render_counters.with_name(
+            args.render_counters.name + ".bin"
+        )
+        for stale in (
+            counters_raw,
+            counters_raw.with_name(counters_raw.name + ".names"),
+        ):
+            stale.unlink(missing_ok=True)
+        env["LIBX11_COMPAT_RENDER_COUNTERS"] = str(counters_raw)
+        profile.add_artifact("render_counters", args.render_counters)
     if args.offscreen:
         if args.input_backend != "internal" or not args.in_process_snapshots:
             raise ReplayError(
@@ -1540,6 +1626,7 @@ def run_replay(args):
     )
     trace.emit("process.start", pid=proc.pid, argv=[str(c) for c in app_cmd])
 
+    rss = RssSampler() if args.sample_rss else None
     rows = []
     metrics = []
     screenshots = {}
@@ -1955,6 +2042,19 @@ def run_replay(args):
                             "detail": str(rule_path),
                         }
                     )
+                elif command == "assert-rss":
+                    if len(parts) != 2:
+                        raise ReplayError("assert-rss expects <max_bytes>")
+                    if rss is not None:
+                        rss.sample(proc.pid)
+                    check_rss_limit(rss, int(parts[1]))
+                    rows.append(
+                        {
+                            "status": "ok",
+                            "relative_path": f"assert-rss:{parts[1]}",
+                            "detail": f"peak {rss.peak_bytes}",
+                        }
+                    )
                 elif command == "assert-exit":
                     if len(parts) != 2:
                         raise ReplayError("assert-exit expects status|any|running")
@@ -2002,6 +2102,8 @@ def run_replay(args):
                 )
                 print(detail, file=sys.stderr)
             finally:
+                if rss is not None and proc.poll() is None:
+                    rss.sample(proc.pid)
                 duration_ms = (time.perf_counter() - step_start) * 1000.0
                 profile.add_step(command, duration_ms)
                 trace.emit(
@@ -2022,6 +2124,8 @@ def run_replay(args):
             if failed:
                 break
     finally:
+        if rss is not None and proc.poll() is None:
+            rss.sample(proc.pid)
         if not args.leave_running:
             if proc.poll() is None:
                 try:
@@ -2070,6 +2174,10 @@ def run_replay(args):
     profile.add_artifact("trace", artifacts.trace_path)
     profile.add_artifact("profile", artifacts.profile_path)
     profile.add_artifact("summary", artifacts.summary_path)
+    if counters_raw is not None:
+        write_render_counters(counters_raw, args.render_counters)
+    if rss is not None:
+        profile.process["peak_rss_bytes"] = rss.peak_bytes
     finished_at_ms = int(time.time() * 1000)
     profile_doc = {
         "name": args.name,
@@ -2164,6 +2272,25 @@ def main():
         help=(
             "write libx11-compat renderer timing/readback stats to this TSV "
             "by setting LIBX11_COMPAT_RENDER_STATS for the target process"
+        ),
+    )
+    parser.add_argument(
+        "--sample-rss",
+        action="store_true",
+        help=(
+            "sample the target's resident size after each step (VmHWM on "
+            "Linux, ps on macOS), record the peak in profile.json, and let "
+            "assert-rss check it"
+        ),
+    )
+    parser.add_argument(
+        "--render-counters",
+        type=Path,
+        default=None,
+        help=(
+            "write the library's render counters (reads, rasterizations, "
+            "textures, Xft counts) to this JSON at the end of the run, by "
+            "setting LIBX11_COMPAT_RENDER_COUNTERS for the target process"
         ),
     )
     parser.add_argument(

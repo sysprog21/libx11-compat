@@ -511,3 +511,16 @@ $(UI_SMOKE_OUT_ROOT)/motif-wsm-labels/.stamp: FORCE $(MOTIF_DEMOS_BUILD_STAMP)
 	    --env XAPPLRESDIR=$(abspath $(MOTIF_SRC_DIR))/demos/programs/workspace \
 	    --env XFILESEARCHPATH=$(abspath $(MOTIF_SRC_DIR))/demos/programs/workspace/%N.ad:$(abspath $(MOTIF_SRC_DIR))/demos/programs/workspace/%N
 	$(Q)touch $@
+
+## How often does a quiet Motif filemanager wake? Needs the demos built. The
+## counters are the library's own (src/wake-stats.h), read by a small helper.
+$(OUT)/tests/read-idle-counters: tests/read-idle-counters.c src/wake-stats.h | $(OUT)
+	@mkdir -p $(dir $@)
+	@echo "  CC      $<"
+	$(Q)$(CC) $(CFLAGS_EXTRA) -Isrc $< -o $@
+
+.PHONY: profile-motif-idle
+profile-motif-idle: motif-demos $(OUT)/tests/read-idle-counters
+	$(Q)READ_IDLE_COUNTERS=$(abspath $(OUT)/tests/read-idle-counters) \
+	    MOTIF_DEMO_IDLE_SECONDS=5 \
+	    sh scripts/profile-motif-demos.sh $(MOTIF_DEMOS_BUILD_DIR) $(OUT)

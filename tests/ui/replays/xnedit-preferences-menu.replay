@@ -20,3 +20,5 @@ screenshot preferences-menu
 assert-image preferences-menu xnedit-preferences-menu.json
 button 1 release
 assert-exit running
+# Generous ceiling: a leak or a cache that stops evicting shows up as a multiple.
+assert-rss 268435456

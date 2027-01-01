@@ -33,6 +33,7 @@ EM_JS(int, popBrowserDomQueue, (int *item), {
 #include "sdl-compat.h"
 #include "events.h"
 #include "selection.h"
+#include "wake-stats.h"
 #include "events-ewmh.h"
 #include "events-expose.h"
 #include "errors.h"
@@ -77,8 +78,20 @@ static inline void compatIdleYield(void)
 }
 #define COMPAT_IDLE_YIELD() compatIdleYield()
 #else
-#define COMPAT_IDLE_YIELD() SDL_Delay(1)
+#define COMPAT_IDLE_YIELD()        \
+    do {                           \
+        wakeStatsCount(idleWaits); \
+        SDL_Delay(1);              \
+    } while (0)
 #endif
+
+/* Count one occurrence of a WakeStats field, when they are being kept. */
+#define wakeStatsCount(field)                                \
+    do {                                                     \
+        if (wakeStats)                                       \
+            atomic_fetch_add_explicit(&wakeStats->field, 1,  \
+                                      memory_order_relaxed); \
+    } while (0)
 
 static unsigned long lastEventSerial = 1;
 
@@ -285,6 +298,8 @@ static void updateWakeSignal(TrackedDisplay *tracked)
                            : read(tracked->readFd, &byte, 1);
     /* A failed read means the byte is gone already. */
     tracked->signaled = wanted && moved == 1;
+    if (wanted && moved == 1)
+        wakeStatsCount(pipeWrites);
 }
 
 static void updateWakeSignals(void)
@@ -364,6 +379,7 @@ static Uint32 xtWakeTimerCallback(XC_TIMER_CALLBACK_PARAMS)
      * while otherwise rendering correctly). A flag of its own keeps the wake
      * independent of SDL's queue accounting; pumpEventsSafe() clears it.
      */
+    wakeStatsCount(timerCallbacks);
     lockWake();
     SDL_AtomicSet(&pumpWakePending, 1);
     updateWakeSignals();

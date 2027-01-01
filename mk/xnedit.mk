@@ -103,6 +103,13 @@ xnedit-clean:
 
 XNEDIT_UI_LIB_PATH = $(abspath $(OUT)):$(abspath $(XNEDIT_LIB_ALIASES))$(if $(SDL_RUNTIME_LIBDIR),:$(SDL_RUNTIME_LIBDIR))
 XNEDIT_SMOKE_GEOMETRY ?= 120x45+0+0
+
+# Latency budgets are per OS and SDL backend: a baseline named
+# xnedit-<scenario>-latency-<os>-<backend>.json is used when there is one, else
+# the unkeyed file. The two spans a menu open must produce are required, and
+# timing is advisory until comparable history says otherwise.
+XNEDIT_BASELINE_KEY = $(shell uname -s | tr '[:upper:]' '[:lower:]')-$(SDL_BACKEND)
+XNEDIT_LATENCY_ARGS ?= --require-span menu_open_ms --require-span scroll_settle_ms --advisory
 XNEDIT_SMOKE_REGION ?= 0,0,900,650
 XNEDIT_FIXTURE := $(abspath tests/ui/fixtures/xnedit-fixture.txt)
 
@@ -162,13 +169,14 @@ $$(UI_SMOKE_OUT_ROOT)/xnedit-$(1)/.stamp: FORCE $$(XNEDIT_BIN) $(2)
 	    --screenshot-command $$(UI_REPLAY_SCREENSHOT_COMMAND) \
 	    --screenshot-region $$(XNEDIT_SMOKE_REGION) \
 	    --in-process-snapshots \
-	    $(if $(4),--timeline) \
+	    $(if $(4),--timeline --sample-rss --render-counters $$(abspath $$(UI_SMOKE_OUT_ROOT))/xnedit-$(1)/render-counters.json) \
 	    $$(UI_REPLAY_XVFB) \
 	    $$(xnedit_ui_env)
 $(if $(4),	$$(Q)$$(PYTHON) scripts/mine-timeline-latency.py \
 	    $$(abspath $$(UI_SMOKE_OUT_ROOT))/xnedit-$(1)/timeline.jsonl \
 	    --out $$(abspath $$(UI_SMOKE_OUT_ROOT))/xnedit-$(1)/latency.json \
-	    --baseline tests/ui/baselines/xnedit-$(1)-latency.json)
+	    --baseline $$(or $$(wildcard tests/ui/baselines/xnedit-$(1)-latency-$$(XNEDIT_BASELINE_KEY).json),tests/ui/baselines/xnedit-$(1)-latency.json) \
+	    $$(XNEDIT_LATENCY_ARGS))
 	$$(Q)touch $$@
 endef
 
