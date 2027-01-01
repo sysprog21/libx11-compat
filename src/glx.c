@@ -2105,6 +2105,7 @@ static Bool putGlxPixmapImage(Display *dpy,
         }
     }
     GC gc = XCreateGC(dpy, pixmap, 0, NULL);
+    Bool ok = gc ? True : False;
     if (gc) {
         inPixmapSync = True;
         XPutImage(dpy, pixmap, gc, img, 0, 0, 0, 0, w, h);
@@ -2112,7 +2113,7 @@ static Bool putGlxPixmapImage(Display *dpy,
         XFreeGC(dpy, gc);
     }
     XDestroyImage(img);
-    return gc ? True : False;
+    return ok;
 }
 
 /* Copy a GLXPixmap's pixels into its X pixmap. The GL side renders into an EGL
