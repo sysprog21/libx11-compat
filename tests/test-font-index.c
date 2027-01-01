@@ -493,6 +493,51 @@ int main(void)
     CHECK(patternIntEquals(named, FC_SIZE, 14));
     FcPatternDestroy(named);
 
+    /* Varargs builders, subset compare and filter, as Motif's font dialog and
+     * render-table fallback use them.
+     */
+    FcObjectSet *styleSet = FcObjectSetBuild(FC_FAMILY, FC_WEIGHT, NULL);
+    FcPattern *built = FcPatternBuild(
+        NULL, FC_FAMILY, FcTypeString, "Compat Fixture Sans", FC_WEIGHT,
+        FcTypeInteger, FC_WEIGHT_BOLD, FC_SIZE, FcTypeDouble, 12.0, NULL);
+    CHECK(styleSet && built);
+    CHECK(patternStringEquals(built, FC_FAMILY, "Compat Fixture Sans"));
+    CHECK(patternIntEquals(built, FC_WEIGHT, FC_WEIGHT_BOLD));
+    FcPattern *filtered = FcPatternFilter(built, styleSet);
+    CHECK(filtered &&
+          FcPatternGet(filtered, FC_SIZE, 0, NULL) != FcResultMatch);
+    CHECK(FcPatternEqualSubset(built, filtered, styleSet));
+    CHECK(FcPatternAddInteger(filtered, FC_WEIGHT, FC_WEIGHT_LIGHT));
+    CHECK(!FcPatternEqualSubset(built, filtered, styleSet));
+    FcPattern *equivalent =
+        FcPatternBuild(NULL, FC_FAMILY, FcTypeString, "compat fixture sans",
+                       FC_WEIGHT, FcTypeDouble, (double) FC_WEIGHT_BOLD, NULL);
+    CHECK(equivalent && FcPatternEqualSubset(built, equivalent, styleSet));
+    CHECK(FcPatternEqualSubset(equivalent, built, styleSet));
+    CHECK(FcPatternDel(equivalent, FC_WEIGHT));
+    CHECK(FcPatternAddDouble(equivalent, FC_WEIGHT, FC_WEIGHT_BOLD + 0.5));
+    CHECK(!FcPatternEqualSubset(built, equivalent, styleSet));
+    FcPatternDestroy(equivalent);
+    CHECK(!FcPatternBuild(NULL, FC_FAMILY, -1, 0, NULL));
+    /* A lang set triple is consumed and dropped, not fatal. */
+    FcPattern *langs =
+        FcPatternBuild(NULL, FC_LANG, FcTypeLangSet, (void *) NULL, FC_SIZE,
+                       FcTypeDouble, 12.0, NULL);
+    CHECK(langs && FcPatternGet(langs, FC_LANG, 0, NULL) != FcResultMatch &&
+          FcPatternGet(langs, FC_SIZE, 0, NULL) == FcResultMatch);
+    FcPatternDestroy(langs);
+    /* A failed build leaves a caller-supplied pattern alive and usable. */
+    FcPattern *kept = FcPatternCreate();
+    CHECK(kept && !FcPatternBuild(kept, FC_FAMILY, -1, 0, NULL));
+    FcBool scalable = FcFalse;
+    CHECK(FcPatternBuild(kept, FC_SCALABLE, FcTypeBool, FcTrue, NULL) == kept);
+    CHECK(FcPatternGetBool(kept, FC_SCALABLE, 0, &scalable) == FcResultMatch &&
+          scalable);
+    FcPatternDestroy(kept);
+    FcPatternDestroy(filtered);
+    FcPatternDestroy(built);
+    FcObjectSetDestroy(styleSet);
+
     /* Faces that agree on every listed property are listed once. */
     FcPattern *everything = FcPatternCreate();
     FcObjectSet *families = FcObjectSetCreate();

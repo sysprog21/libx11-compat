@@ -507,6 +507,165 @@ FcPattern *FcPatternDuplicate(const FcPattern *src)
     return dst;
 }
 
+/* Append (object, type, value) triples until a NULL object, the calling
+ * convention FcPatternBuild, XftListFonts and XftFontOpen share. Stops at the
+ * first unknown type, whose value width is unknown, or failed add; FT face and
+ * lang set values are skipped.
+ */
+static FcBool addPatternArguments(FcPattern *pattern, va_list *ap)
+{
+    const char *object;
+    while ((object = va_arg(*ap, const char *))) {
+        FcValue v = {.type = va_arg(*ap, int)};
+        switch (v.type) {
+        case FcTypeString:
+            v.u.s = va_arg(*ap, const FcChar8 *);
+            break;
+        case FcTypeInteger:
+            v.u.i = va_arg(*ap, int);
+            break;
+        case FcTypeBool:
+            v.u.b = va_arg(*ap, FcBool);
+            break;
+        case FcTypeDouble:
+            v.u.d = va_arg(*ap, double);
+            break;
+        case FcTypeMatrix:
+            v.u.m = va_arg(*ap, const FcMatrix *);
+            break;
+        case FcTypeCharSet:
+            v.u.c = va_arg(*ap, const FcCharSet *);
+            break;
+        case FcTypeFTFace:
+        case FcTypeLangSet:
+            /* Pointer-valued types with no storage here: consume the value and
+             * drop the triple, as the Xft callers always have, so a request
+             * naming one still opens or lists a font.
+             */
+            (void) va_arg(*ap, void *);
+            continue;
+        default:
+            return FcFalse;
+        }
+        if (!FcPatternAdd(pattern, object, v, FcTrue))
+            return FcFalse;
+    }
+    return FcTrue;
+}
+
+/* A NULL pattern starts a fresh one. On failure NULL is returned and only a
+ * pattern created here is destroyed: a caller-supplied one stays the caller's
+ * to free, as in fontconfig, and may hold the triples added before the failure.
+ */
+FcPattern *FcPatternBuild(FcPattern *orig, ...)
+{
+    FcPattern *pattern = orig ? orig : FcPatternCreate();
+    if (!pattern)
+        return NULL;
+    va_list ap;
+    va_start(ap, orig);
+    FcBool ok = addPatternArguments(pattern, &ap);
+    va_end(ap);
+    if (ok)
+        return pattern;
+    if (!orig)
+        FcPatternDestroy(pattern);
+    return NULL;
+}
+
+static Bool includesFontProperty(const FcObjectSet *os, const char *field)
+{
+    if (!os)
+        return True;
+    for (int i = 0; i < os->length; i++) {
+        if (!strcmp(field, os->objects[i]))
+            return True;
+    }
+    return False;
+}
+
+/* A NULL object set keeps everything, matching fontconfig. The copy keeps the
+ * face coverage mark only while every file, index and charset entry survives:
+ * copying them clears it, and dropping one leaves the charset unproven.
+ */
+FcPattern *FcPatternFilter(FcPattern *pattern, const FcObjectSet *os)
+{
+    if (!pattern)
+        return NULL;
+    FcPattern *dst = FcPatternCreate();
+    if (!dst)
+        return NULL;
+    FcBool coverage = pattern->faceCoverage;
+    for (int i = 0; i < pattern->length; i++) {
+        const FcPatternEntry *e = &pattern->entries[i];
+        if (!includesFontProperty(os, e->object)) {
+            if (faceIdentityField(e->object))
+                coverage = FcFalse;
+            continue;
+        }
+        if (!copyPatternEntry(dst, e)) {
+            FcPatternDestroy(dst);
+            return NULL;
+        }
+    }
+    dst->faceCoverage = coverage;
+    return dst;
+}
+
+static FcBool charSetEqual(const FcCharSet *a, const FcCharSet *b)
+{
+    if (a == b)
+        return FcTrue;
+    if (!a || !b || a->universal != b->universal || a->length != b->length)
+        return FcFalse;
+    return !a->length ||
+           !memcmp(a->ranges, b->ranges, a->length * sizeof(*a->ranges));
+}
+
+static FcBool entryValueEqual(const FcPatternEntry *a, const FcPatternEntry *b)
+{
+    if (a->type == FcTypeInteger && b->type == FcTypeDouble)
+        return a->value.i == b->value.d;
+    if (a->type == FcTypeDouble && b->type == FcTypeInteger)
+        return a->value.d == b->value.i;
+    if (a->type != b->type)
+        return FcFalse;
+    switch (a->type) {
+    case FcTypeString:
+        return !strcasecmp(a->value.s, b->value.s);
+    case FcTypeInteger:
+        return a->value.i == b->value.i;
+    case FcTypeDouble:
+        return a->value.d == b->value.d;
+    case FcTypeBool:
+        return a->value.b == b->value.b;
+    case FcTypeCharSet:
+        return charSetEqual(a->value.c, b->value.c);
+    default:
+        return FcFalse;
+    }
+}
+
+/* Each listed object must carry the same value list, in order, in both. */
+FcBool FcPatternEqualSubset(const FcPattern *pa,
+                            const FcPattern *pb,
+                            const FcObjectSet *os)
+{
+    if (!pa || !pb || !os)
+        return FcFalse;
+    for (int i = 0; i < os->length; i++) {
+        for (int n = 0;; n++) {
+            const FcPatternEntry *a = findPatternEntry(pa, os->objects[i], n);
+            const FcPatternEntry *b = findPatternEntry(pb, os->objects[i], n);
+            if (!a && !b)
+                break;
+            if (!a || !b || !entryValueEqual(a, b))
+                return FcFalse;
+        }
+    }
+    return FcTrue;
+}
+
 FcCharSet *FcCharSetCreate(void)
 {
     return calloc(1, sizeof(FcCharSet));
@@ -1149,17 +1308,6 @@ static int compareFontScores(const FontScore *a, const FontScore *b)
     return 0;
 }
 
-static Bool includesFontProperty(const FcObjectSet *os, const char *field)
-{
-    if (!os)
-        return True;
-    for (int i = 0; i < os->length; i++) {
-        if (!strcmp(field, os->objects[i]))
-            return True;
-    }
-    return False;
-}
-
 static FcPattern *makeFacePattern(const CompatFontFace *face,
                                   const FcCharSet *probed,
                                   FcPattern *request,
@@ -1327,6 +1475,25 @@ FcBool FcObjectSetAdd(FcObjectSet *os, const char *object)
     return FcTrue;
 }
 
+/* Object names until a NULL terminator; NULL if any add fails. */
+FcObjectSet *FcObjectSetBuild(const char *first, ...)
+{
+    FcObjectSet *os = FcObjectSetCreate();
+    if (!os)
+        return NULL;
+    va_list ap;
+    va_start(ap, first);
+    for (const char *o = first; o; o = va_arg(ap, const char *)) {
+        if (!FcObjectSetAdd(os, o)) {
+            FcObjectSetDestroy(os);
+            os = NULL;
+            break;
+        }
+    }
+    va_end(ap);
+    return os;
+}
+
 void FcObjectSetDestroy(FcObjectSet *os)
 {
     if (!os)
@@ -1411,26 +1578,7 @@ typedef struct {
 
 static Bool samePatternEntry(const FcPatternEntry *a, const FcPatternEntry *b)
 {
-    if (a->type != b->type || strcmp(a->object, b->object))
-        return False;
-    switch (a->type) {
-    case FcTypeString:
-        return !strcmp(a->value.s, b->value.s);
-    case FcTypeInteger:
-        return a->value.i == b->value.i;
-    case FcTypeDouble:
-        return a->value.d == b->value.d;
-    case FcTypeBool:
-        return a->value.b == b->value.b;
-    case FcTypeCharSet:
-        return a->value.c->universal == b->value.c->universal &&
-               a->value.c->length == b->value.c->length &&
-               (!a->value.c->length ||
-                !memcmp(a->value.c->ranges, b->value.c->ranges,
-                        a->value.c->length * sizeof(*a->value.c->ranges)));
-    default:
-        return False;
-    }
+    return !strcmp(a->object, b->object) && entryValueEqual(a, b);
 }
 
 /* Faces can agree on every property the object set asked for. */
@@ -2174,35 +2322,9 @@ FcPattern *XftXlfdParse(const char *xlfd_orig,
 }
 
 /* Read the object, type and value triples of the Xft varargs calls, up to the
- * NULL that ends them.
+ * NULL that ends them. The arguments are the pattern to match, NULL, the
+ * objects to list, NULL.
  */
-static void addPatternArguments(FcPattern *pattern, va_list *ap)
-{
-    const char *object;
-    while ((object = va_arg(*ap, const char *))) {
-        int type = va_arg(*ap, int);
-        if (type == FcTypeString) {
-            const char *s = va_arg(*ap, const char *);
-            FcPatternAddString(pattern, object, (const FcChar8 *) s);
-        } else if (type == FcTypeInteger) {
-            int i = va_arg(*ap, int);
-            FcPatternAddInteger(pattern, object, i);
-        } else if (type == FcTypeDouble) {
-            double d = va_arg(*ap, double);
-            FcPatternAddDouble(pattern, object, d);
-        } else if (type == FcTypeBool) {
-            FcBool b = va_arg(*ap, int);
-            FcPatternAddBool(pattern, object, b);
-        } else if (type == FcTypeCharSet) {
-            const FcCharSet *cs = va_arg(*ap, const FcCharSet *);
-            FcPatternAddCharSet(pattern, object, cs);
-        } else {
-            (void) va_arg(*ap, void *);
-        }
-    }
-}
-
-/* The arguments are the pattern to match, NULL, the objects to list, NULL. */
 FcFontSet *XftListFonts(Display *dpy, int screen, ...)
 {
     (void) dpy;
@@ -2213,7 +2335,7 @@ FcFontSet *XftListFonts(Display *dpy, int screen, ...)
     if (success) {
         va_list ap;
         va_start(ap, screen);
-        addPatternArguments(pattern, &ap);
+        success = addPatternArguments(pattern, &ap);
         const char *object;
         while (success && (object = va_arg(ap, const char *)))
             success = FcObjectSetAdd(objects, object);
@@ -2234,9 +2356,9 @@ XftFont *XftFontOpen(Display *dpy, int screen, ...)
         return NULL;
     va_list ap;
     va_start(ap, screen);
-    addPatternArguments(pattern, &ap);
+    FcBool ok = addPatternArguments(pattern, &ap);
     va_end(ap);
-    XftFont *font = XftFontOpenPattern(dpy, pattern);
+    XftFont *font = ok ? XftFontOpenPattern(dpy, pattern) : NULL;
     FcPatternDestroy(pattern);
     return font;
 }

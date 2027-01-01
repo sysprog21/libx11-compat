@@ -63,6 +63,22 @@ void XRenderFreePicture(Display *dpy, Picture picture)
     (void) picture;
 }
 
+/* No picture can exist without the extension, so there is never an ARGB source
+ * to build from. libXrender answers None in that case too; clients fall back to
+ * XCreatePixmapCursor.
+ */
+Cursor XRenderCreateCursor(Display *dpy,
+                           Picture source,
+                           unsigned int x,
+                           unsigned int y)
+{
+    (void) dpy;
+    (void) source;
+    (void) x;
+    (void) y;
+    return None;
+}
+
 void XRenderComposite(Display *dpy,
                       int op,
                       Picture src,

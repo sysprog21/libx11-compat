@@ -331,6 +331,7 @@ XRenderComposite
 XRenderCompositeText16
 XRenderCompositeText32
 XRenderCompositeText8
+XRenderCreateCursor
 XRenderCreateGlyphSet
 XRenderCreatePicture
 XRenderFillRectangle

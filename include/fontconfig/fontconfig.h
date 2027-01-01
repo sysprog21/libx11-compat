@@ -95,15 +95,23 @@ typedef struct _FcValue {
 
 #define FC_WEIGHT_THIN 0
 #define FC_WEIGHT_EXTRALIGHT 40
+#define FC_WEIGHT_ULTRALIGHT FC_WEIGHT_EXTRALIGHT
 #define FC_WEIGHT_LIGHT 50
 #define FC_WEIGHT_DEMILIGHT 55
+#define FC_WEIGHT_SEMILIGHT FC_WEIGHT_DEMILIGHT
 #define FC_WEIGHT_BOOK 75
 #define FC_WEIGHT_REGULAR 80
+#define FC_WEIGHT_NORMAL FC_WEIGHT_REGULAR
 #define FC_WEIGHT_MEDIUM 100
 #define FC_WEIGHT_DEMIBOLD 180
+#define FC_WEIGHT_SEMIBOLD FC_WEIGHT_DEMIBOLD
 #define FC_WEIGHT_BOLD 200
 #define FC_WEIGHT_EXTRABOLD 205
+#define FC_WEIGHT_ULTRABOLD FC_WEIGHT_EXTRABOLD
 #define FC_WEIGHT_BLACK 210
+#define FC_WEIGHT_HEAVY FC_WEIGHT_BLACK
+#define FC_WEIGHT_EXTRABLACK 215
+#define FC_WEIGHT_ULTRABLACK FC_WEIGHT_EXTRABLACK
 
 #define FC_WIDTH_ULTRACONDENSED 50
 #define FC_WIDTH_EXTRACONDENSED 63
@@ -141,6 +149,11 @@ typedef struct _FcValue {
 
 FcPattern *FcPatternCreate(void);
 FcPattern *FcPatternDuplicate(const FcPattern *pattern);
+FcPattern *FcPatternBuild(FcPattern *pattern, ...);
+FcPattern *FcPatternFilter(FcPattern *pattern, const FcObjectSet *os);
+FcBool FcPatternEqualSubset(const FcPattern *pa,
+                            const FcPattern *pb,
+                            const FcObjectSet *os);
 void FcPatternDestroy(FcPattern *pattern);
 void FcPatternReference(FcPattern *pattern);
 FcBool FcPatternDel(FcPattern *pattern, const char *object);
@@ -169,6 +182,7 @@ FcBool FcCharSetHasChar(const FcCharSet *charset, FcChar32 ucs4);
 FcCharSet *FcCharSetCopy(FcCharSet *src);
 void FcCharSetDestroy(FcCharSet *charset);
 FcObjectSet *FcObjectSetCreate(void);
+FcObjectSet *FcObjectSetBuild(const char *first, ...);
 FcBool FcObjectSetAdd(FcObjectSet *os, const char *object);
 void FcObjectSetDestroy(FcObjectSet *os);
 FcBool FcPatternAdd(FcPattern *pattern,
