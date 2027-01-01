@@ -165,8 +165,9 @@ static void check_rendering(Widget shell)
     XSetBackground(display, gc, background);
     XSetFont(display, gc, core->fid);
 
-    /* The UTF-8 tag selects core. An unmatched charset falls back to Xft, and
-     * the named Xft rendition works with either charset fallback.
+    /* The UTF-8 tag selects core. An unmatched charset resolves through the
+     * locale charset, which is UTF-8 here, so it also lands on core. The named
+     * Xft rendition works with either charset fallback.
      */
     XmString strings[] = {XmStringCreate(utf8, "UTF-8"),
                           XmStringCreate(latin1, "ISO8859-1"),
@@ -182,7 +183,7 @@ static void check_rendering(Widget shell)
                      CANVAS - DRAW_X, XmALIGNMENT_BEGINNING,
                      XmSTRING_DIRECTION_L_TO_R, NULL);
 
-        if (i == 0) {
+        if (i <= 1) {
             XChar2b glyph = {0, 0xe9};
             XDrawString16(display, expected, gc, DRAW_X, DRAW_Y + core->ascent,
                           &glyph, 1);

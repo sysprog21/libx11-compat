@@ -2232,7 +2232,7 @@ jobs:
         # SDL3-from-source deps (cmake/ninja, freetype/harfbuzz for SDL3_ttf) as
         # in the sdl3 job, plus the Wayland dev set so SDL3 builds its Wayland
         # video driver and weston can run headless, plus the Motif autoreconf
-        # chain for the --with-xft libXm the font and menu checks link. libx11-dev
+        # chain for the Xft libXm the font and menu checks link. libx11-dev
         # supplies the few system X11 private headers the staged libXt/libX11
         # sources fall through to (this job has no libsdl2-dev to pull them in).
         run: |
@@ -2314,7 +2314,7 @@ jobs:
             echo "LD_LIBRARY_PATH=$SDL3_PREFIX/lib:$SDL3_PREFIX/lib64"
           } >>"$GITHUB_ENV"
 
-      - name: Build compat stack (SDL_BACKEND=sdl3) and Motif --with-xft
+      - name: Build compat stack (SDL_BACKEND=sdl3) and Motif
         run: |
           make SDL_BACKEND=sdl3 -j"$(nproc)"
           make SDL_BACKEND=sdl3 motif -j"$(nproc)"

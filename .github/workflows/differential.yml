@@ -70,7 +70,9 @@ env:
   # bitmap the TTF path cannot match at any width - so those two stay
   # allow-listed in mk/motif.mk.)
   DIFFERENTIAL_PKGS: "imagemagick python3-pil rsync xauth xvfb xdotool xfonts-base xfonts-100dpi xfonts-75dpi xfonts-scalable fonts-urw-base35"
-  MOTIF_BUILD_PKGS: "autoconf automake libtool bison flex gawk m4"
+  # Motif requires Xft, Xrender and fontconfig; libxft-dev pulls in
+  # libxrender-dev.
+  MOTIF_BUILD_PKGS: "autoconf automake libtool bison flex gawk m4 libfontconfig1-dev libxft-dev"
   OSIRIS_BUILD_PKGS: "meson ninja-build libjpeg-dev libpng-dev libfreetype-dev"
 
 jobs:
@@ -199,14 +201,11 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install build + system X11 dependencies
-        # libxrender-dev covers the ViolaWWW build paths the base
-        # SYSTEM_X11_DEV_PKGS list doesn't include.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ${{ env.COMMON_BUILD_PKGS }} ${{ env.MOTIF_BUILD_PKGS }} \
-            ${{ env.SYSTEM_X11_DEV_PKGS }} ${{ env.DIFFERENTIAL_PKGS }} \
-            libxrender-dev
+            ${{ env.SYSTEM_X11_DEV_PKGS }} ${{ env.DIFFERENTIAL_PKGS }}
 
       - name: Cache upstream tarballs and extracted source/headers
         uses: actions/cache@v6
@@ -749,17 +748,16 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install build + system X11 dependencies
-        # libmotif-dev supplies the system OpenMotif baseline; libxft-dev /
-        # libfontconfig1-dev / libxrender-dev back the system-side Xft text
-        # path. fonts-dejavu-core gives fontconfig a scalable family so the
-        # system side renders real glyphs rather than tofu under Xvfb.
+        # libmotif-dev supplies the system OpenMotif baseline; the Xft dev set
+        # in MOTIF_BUILD_PKGS backs the system-side Xft text path.
+        # fonts-dejavu-core gives fontconfig a scalable family so the system
+        # side renders real glyphs rather than tofu under Xvfb.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ${{ env.COMMON_BUILD_PKGS }} ${{ env.SYSTEM_X11_DEV_PKGS }} \
             ${{ env.DIFFERENTIAL_PKGS }} ${{ env.MOTIF_BUILD_PKGS }} \
-            libmotif-dev libfontconfig1-dev libxft-dev libxrender-dev \
-            fonts-dejavu-core
+            libmotif-dev fonts-dejavu-core
 
       - name: Cache upstream tarballs and extracted source/headers
         # Exclude the XNEdit clone so its dedicated cache below owns it,

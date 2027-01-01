@@ -1,18 +1,42 @@
 diff --git a/source/text.c b/source/text.c
-index 3fd61b6..6d63577 100644
+index d018511..bbc3601 100644
 --- a/source/text.c
 +++ b/source/text.c
-@@ -85 +85,2 @@
+@@ -85,7 +85,8 @@
+ /* Length of delay in milliseconds for vertical autoscrolling */
+ #define VERTICAL_SCROLL_DELAY 50
+ 
 -static void initialize(TextWidget request, TextWidget new);
 +static void initialize(TextWidget request, TextWidget new, ArgList args,
 +        Cardinal *num_args);
-@@ -98 +99 @@ static Boolean setValues(TextWidget current, TextWidget request,
+ static void handleHidePointer(Widget w, XtPointer unused, 
+         XEvent *event, Boolean *continue_to_dispatch);
+ static void handleShowPointer(Widget w, XtPointer unused, 
+@@ -98,7 +99,7 @@ static void hscrollEH(TextWidget w, XtPointer client_data,
+ static void destroy(TextWidget w);
+ static void resize(TextWidget w);
+ static Boolean setValues(TextWidget current, TextWidget request,
 -	TextWidget new);
 +	TextWidget new, ArgList args, Cardinal *num_args);
-@@ -879 +880,2 @@ void TextWidgetClassInit(Display *dp, const char *fontname)
+ static void realize(Widget w, XtValueMask *valueMask,
+ 	XSetWindowAttributes *attributes);
+ static XtGeometryResult queryGeometry(Widget w, XtWidgetGeometry *proposed,
+@@ -886,7 +887,8 @@ void TextWidgetClassInit(Display *dp, const char *fontname)
+ /*
+ ** Widget initialize method
+ */
 -static void initialize(TextWidget request, TextWidget new)
 +static void initialize(TextWidget request, TextWidget new, ArgList args,
 +        Cardinal *num_args)
-@@ -1265 +1267 @@ static Boolean setValues(TextWidget current, TextWidget request,
+ {
+     if(new->text.font) {
+         FontRef(new->text.font);
+@@ -1336,7 +1338,7 @@ void HandleAllPendingGraphicsExposeNoExposeEvents(TextWidget w, XEvent *event)
+ ** Widget setValues method
+ */
+ static Boolean setValues(TextWidget current, TextWidget request,
 -	TextWidget new)
 +	TextWidget new, ArgList args, Cardinal *num_args)
+ {
+     Boolean redraw = False, reconfigure = False;
+     NFont *font = new->text.font;

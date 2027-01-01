@@ -5,7 +5,7 @@
 # FONT_IS_XFT render table must load a legible font. Runs four sub-checks and
 # prints a PASS/FAIL summary:
 #   1. font     FONT_IS_XFT render table measures a legible height (needs libXm
-#               built --with-xft).
+#               built with Xft).
 #   2. popup    a raw override-redirect popup is emitted as a Wayland xdg_popup
 #               anchored to its parent, not a detached second xdg_toplevel
 #               (needs the SDL3 backend, a Wayland compositor, and weston).

@@ -1,5 +1,5 @@
-OSIRIS_URL := https://centre.libranext.com/libranext/osiris.git
-OSIRIS_REVISION ?= 18037370a0b4fd95d495bce83bfccc7c09650f98
+OSIRIS_URL := https://github.com/habaneropep2019/osiris.git
+OSIRIS_REVISION ?= de4f9c8c8fb9afc4dc8615c37169ee3e0fb86058
 OSIRIS_CLONE_FLAGS ?= --filter=blob:none --no-checkout
 OSIRIS_SRC_DIR := $(OUT)/upstream/osiris
 OSIRIS_SRC_STAMP := $(OSIRIS_SRC_DIR)/.source-stamp
@@ -20,11 +20,11 @@ OSIRIS_LOG := $(abspath $(OSIRIS_BUILD_ROOT))/build.log
 OSIRIS_MESON_LOG := $(abspath $(OSIRIS_BUILD_DIR))/meson-logs/meson-log.txt
 OSIRIS_LIB := $(OSIRIS_BUILD_ROOT)/libosiris.so
 ifeq ($(UNAME_S),Linux)
-  OSIRIS_MT_LIB := $(OSIRIS_BUILD_ROOT)/libosiris-mt.so.2.4.4
-  OSIRIS_MT_RUNTIME_LIB := $(OUT)/libosiris-mt.so.2.4.4
+  OSIRIS_MT_LIB := $(OSIRIS_BUILD_ROOT)/libosiris-mt.so.2.4.5
+  OSIRIS_MT_RUNTIME_LIB := $(OUT)/libosiris-mt.so.2.4.5
 else
-  OSIRIS_MT_LIB := $(OSIRIS_BUILD_ROOT)/libosiris-mt.2.4.4.dylib
-  OSIRIS_MT_RUNTIME_LIB := $(OUT)/libosiris-mt.2.4.4.dylib
+  OSIRIS_MT_LIB := $(OSIRIS_BUILD_ROOT)/libosiris-mt.2.4.5.dylib
+  OSIRIS_MT_RUNTIME_LIB := $(OUT)/libosiris-mt.2.4.5.dylib
 endif
 OSIRIS_T1 := $(OUT)/examples/osiris/t1
 

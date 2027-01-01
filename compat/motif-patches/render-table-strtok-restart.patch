@@ -1,0 +1,24 @@
+Tokenize render table tags from the start only once.
+
+The tag loop chose strtok_r's first argument by testing the save pointer,
+but BSD and macOS strtok_r set it to NULL after returning the last token
+(glibc leaves it at the terminator). The next call then restarted from the
+buffer, whose first token is now NUL-terminated, and returned that token
+forever: any single-tag renderTable resource hung the String to
+XmRenderTable converter. Pass the buffer on the first call only, as the
+other strtok loops in this file do.
+
+diff --git a/lib/Xm/ResConvert.c b/lib/Xm/ResConvert.c
+index b9a975a5..cbac8b4a 100644
+--- a/lib/Xm/ResConvert.c
++++ b/lib/Xm/ResConvert.c
+@@ -2648,7 +2648,8 @@ static Boolean cvtStringToXmRenderTable(Display *dpy, Widget widget,
+ 
+ 	/* Create renditions for each tag */
+ 	s = XtNewString((String)from->addr);
+-	while ((tag = _Xmstrtok(b ? NULL : s, "\t\r\n\v\f, ", &b))) {
++	for (tag = _Xmstrtok(s, "\t\r\n\v\f, ", &b); tag;
++	     tag = _Xmstrtok(NULL, "\t\r\n\v\f, ", &b)) {
+ 		/* Prevent XLFD pattern strings from polluting the tag cache */
+ 		if (strchr(tag, '*'))
+ 			goto fallback;

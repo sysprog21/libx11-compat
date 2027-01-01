@@ -9,7 +9,8 @@ assert-image initial common-visible.json
 target-motion 210 14
 button 1 press
 delay 200
-target-motion 210 250
+# Text Fonts... is the row under Tab Stops..., after the Right Margin items.
+target-motion 210 265
 button 1 release
 delay 1000
 state-snapshot text-fonts-dialog

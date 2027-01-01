@@ -1,5 +1,5 @@
 XEPHEM_URL := https://github.com/XEphem/XEphem
-XEPHEM_REVISION := c8a0157284aa898c5308d4dfa8de9e2ff1660c89
+XEPHEM_REVISION := f88018d53439edf75b8d92710b8282513ac21a6f
 XEPHEM_CLONE_FLAGS ?= --filter=blob:none --no-checkout
 XEPHEM_SRC_DIR := $(OUT)/upstream/xephem-src
 XEPHEM_SOURCE_STAMP := $(XEPHEM_SRC_DIR)/.source-stamp

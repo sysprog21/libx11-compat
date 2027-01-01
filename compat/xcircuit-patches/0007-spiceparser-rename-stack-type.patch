@@ -1,0 +1,137 @@
+Rename the spice parser stack_t to spice_stack_t.
+
+Darwin's <stdlib.h> pulls in <sys/signal.h>, whose stack_t is the
+sigaltstack descriptor, so the parser's own typedef collides with it.
+
+diff --git a/spiceparser/netlist_spice.c b/spiceparser/netlist_spice.c
+index 9db6a59..2cb6a92 100644
+--- a/spiceparser/netlist_spice.c
++++ b/spiceparser/netlist_spice.c
+@@ -878,15 +878,15 @@ static void debug_subckts(void * dbg, subckt_t *ckt, int level)
+       ie:  Xdddd blah blah v='eqn blah' ...  
+ */
+ #ifndef NO_EQUATIONS
+-static eqn_t lookup_parents_call_eqns(stack_t *s, eqn_t *ep);
+-static eqn_t lookup_params_nomult(stack_t *s, eqn_t *ep);
+-static eqn_t lookup_params(stack_t *s, eqn_t *ep, float m);
++static eqn_t lookup_parents_call_eqns(spice_stack_t *s, eqn_t *ep);
++static eqn_t lookup_params_nomult(spice_stack_t *s, eqn_t *ep);
++static eqn_t lookup_params(spice_stack_t *s, eqn_t *ep, float m);
+ #endif
+ 
+ 
+-static void spice_recurse_subckts(spice_t *spice, subckt_t *ckt, stack_t *parent, void (*process)(stack_t *s, int flag, void *data),void *data)
++static void spice_recurse_subckts(spice_t *spice, subckt_t *ckt, spice_stack_t *parent, void (*process)(spice_stack_t *s, int flag, void *data),void *data)
+ {
+-  stack_t s;
++  spice_stack_t s;
+   int i;
+   s.nl=NULL;
+   s.scan=spice->scan;
+@@ -906,11 +906,11 @@ static void spice_recurse_subckts(spice_t *spice, subckt_t *ckt, stack_t *parent
+ 
+ 
+ 
+-static char * do_name(stack_t *s, char *str)
++static char * do_name(spice_stack_t *s, char *str)
+ {
+   static char buf[1024*63];
+   char *bp,*c;
+-  stack_t *sp;
++  spice_stack_t *sp;
+   int l,q=0,sizebuf=sizeof(buf);
+   int m;
+ 
+@@ -947,7 +947,7 @@ static char * do_name(stack_t *s, char *str)
+ 
+ 
+ #ifdef NO_EQUATIONS
+-static eqn_t lookup_params(stack_t *s, eqn_t *ep, float m)
++static eqn_t lookup_params(spice_stack_t *s, eqn_t *ep, float m)
+ {
+   ep->val=ep->val*m;
+   return *ep;
+@@ -972,9 +972,9 @@ static paramclient_t * find_param_intable(hash_t *h, char *str)
+ 
+ 
+ /* local (bottom) takes precedence over top (global) */
+-static paramclient_t * find_param_bot(stack_t *s, char *str)
++static paramclient_t * find_param_bot(spice_stack_t *s, char *str)
+ {
+-  stack_t *sp;
++  spice_stack_t *sp;
+   paramclient_t *r=NULL,*toret=NULL;
+ 
+   subckt_t *ckt;
+@@ -994,11 +994,11 @@ static paramclient_t * find_param_bot(stack_t *s, char *str)
+ }
+ 
+ /* global (top) takes precidence over bottom (local) */
+-static paramclient_t * find_param_top(stack_t *s, char *str)
++static paramclient_t * find_param_top(spice_stack_t *s, char *str)
+ {
+   paramclient_t *r=NULL,*toret=NULL;
+   subckt_t *ckt;
+-  stack_t *sp;
++  spice_stack_t *sp;
+ 
+   for(sp=s;sp!=NULL;sp=sp->parent)
+     {
+@@ -1078,7 +1078,7 @@ static eqn_litref_t lookup_function(plookup_t *user, char *str)
+ }
+ 
+ 
+-static eqn_t lookup_parents_call_eqns(stack_t *s, eqn_t *ep)
++static eqn_t lookup_parents_call_eqns(spice_stack_t *s, eqn_t *ep)
+ {
+   int r=0;
+   eqn_t v;
+@@ -1102,7 +1102,7 @@ static eqn_t lookup_parents_call_eqns(stack_t *s, eqn_t *ep)
+   return v;
+ }
+ 
+-static eqn_t lookup_params_nomult(stack_t *s, eqn_t *ep)
++static eqn_t lookup_params_nomult(spice_stack_t *s, eqn_t *ep)
+ {
+   eqn_t v;
+   int r=0;
+@@ -1125,7 +1125,7 @@ static eqn_t lookup_params_nomult(stack_t *s, eqn_t *ep)
+ 
+ }
+ 
+-static eqn_t lookup_params(stack_t *s, eqn_t *ep, float m)
++static eqn_t lookup_params(spice_stack_t *s, eqn_t *ep, float m)
+ {
+   eqn_t v;
+   int r=0;
+@@ -1149,7 +1149,7 @@ static eqn_t lookup_params(stack_t *s, eqn_t *ep, float m)
+ 
+ 
+ 
+-static void count_stuff(stack_t *s, int flag, void *data)
++static void count_stuff(spice_stack_t *s, int flag, void *data)
+ {
+   netlist_t *nl=data;
+   if(flag)return;
+@@ -1161,7 +1161,7 @@ static void count_stuff(stack_t *s, int flag, void *data)
+ 
+ 
+ 
+-static void build_stuff(stack_t *s, int flag, void *data)
++static void build_stuff(spice_stack_t *s, int flag, void *data)
+ {
+   netlist_t *nl=data;
+   int i,q,j;
+diff --git a/spiceparser/netlist_spice.h b/spiceparser/netlist_spice.h
+index a988b23..7f501e3 100644
+--- a/spiceparser/netlist_spice.h
++++ b/spiceparser/netlist_spice.h
+@@ -260,7 +260,7 @@ typedef struct stack_st
+   struct stack_st *top;
+   struct netlist_st *nl;
+   scanner_t *scan;
+-}stack_t;
++}spice_stack_t;
+ 
+ typedef struct spice_st
+ {

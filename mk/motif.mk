@@ -1,4 +1,4 @@
-MOTIF_COMMIT := df9f87bbb9f0f54ab54e97481b9b01232311543c
+MOTIF_COMMIT := 78cce71c5e936e95424f1a8e3f92d51e8c98ae9d
 MOTIF_URL := https://github.com/thentenaar/motif
 MOTIF_SRC_DIR := $(OUT)/upstream/motif
 MOTIF_SRC_STAMP := $(MOTIF_SRC_DIR)/.source-stamp
@@ -140,11 +140,9 @@ MOTIF_COMMON_CONFIGURE_FLAGS := \
     $(MOTIF_GLW_FLAG) \
     --disable-tests \
     --disable-dependency-tracking \
-    --with-xft \
     --with-jpeg=no \
     --with-png=no \
     --with-xrandr=no \
-    --with-xrender=no \
     --with-xcursor=no \
     --with-xinerama=no
 
@@ -341,8 +339,8 @@ MOTIF_DIFF_DISPLAY ?= 100
 MOTIF_DIFF_FILTER ?=
 
 # Thresholds calibrated to the GitHub Actions ubuntu-24.04 runner with
-# xfonts-base / 100dpi / 75dpi / scalable installed. Both sides now build
-# Motif --with-xft: the reference side renders through the system libXft /
+# xfonts-base / 100dpi / 75dpi / scalable installed. Both sides build
+# Motif with Xft: the reference side renders through the system libXft /
 # freetype / fontconfig, the compat side through the in-tree Xft over
 # SDL_ttf. The remaining gap is a real library-behavior difference to chase
 # in follow-up PRs, not a CI-side regression.
@@ -352,7 +350,7 @@ MOTIF_DIFF_FILTER ?=
 # text-dense list widgets: SDL_ttf glyph rasterization and the in-tree
 # fontconfig matcher do not land byte-identical to system freetype/Xft, so
 # a screen full of small antialiased text accumulates a residual MAE
-# (measured with both sides --with-xft: ColorSel 0.1375 / 0.307 changed,
+# (measured with both sides on Xft: ColorSel 0.1375 / 0.307 changed,
 # Ext18List 0.1211 / 0.283; the other representatives clear 0.11 with
 # margin). They are listed in MOTIF_DIFF_ALLOW_DIFF so the compare reports
 # them as expected-diff instead of failing the gate; tighten once the Xft

@@ -1,0 +1,18 @@
+Declare colorlist in the scope display.
+
+Without Cairo, XTopSetForeground expands to SetForeground, which indexes
+colorlist directly. Every other Xlib drawing file declares it; scope.c only
+built because upstream configures with Cairo.
+
+diff --git a/scope.c b/scope.c
+index 6293f55..fe15e76 100644
+--- a/scope.c
++++ b/scope.c
+@@ -43,6 +43,7 @@ typedef int Tcl_Size;
+ #include "prototypes.h"
+ 
+ extern Display *dpy;
++extern colorindex *colorlist;
+ extern XCWindowData *areawin;
+ extern Globaldata xobjs;
+ extern int number_colors;

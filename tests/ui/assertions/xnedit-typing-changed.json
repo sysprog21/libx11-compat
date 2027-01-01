@@ -1,9 +1,10 @@
 {
+  "_comment": "The rect starts below the menubar (about 22 px tall) so a menu highlight cannot satisfy it; the typed glyph lands near y 28 to 45.",
   "assertions": [
     {
       "type": "changed_region",
       "baseline": "initial",
-      "rect": [0, 50, 120, 40],
+      "rect": [0, 24, 120, 66],
       "min_changed_ratio": 0.002
     }
   ]
