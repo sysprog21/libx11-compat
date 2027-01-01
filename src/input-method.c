@@ -1,6 +1,7 @@
 #include "input-method.h"
 #include <limits.h>
 #include <locale.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,6 +14,8 @@
 #include "X11/XKBlib.h"
 #include "display.h"
 #include "errors.h"
+#include "events.h"
+#include "main-dispatch.h"
 #include "window-internal.h"
 
 // http://www.x.org/archive/X11R7.6/doc/man/man3/XOpenIM.3.xhtml
@@ -26,17 +29,78 @@ static XIC focusedInputConnection = NULL;
  * XSetICFocus can bail instead of dereferencing freed memory.
  */
 static XIC pendingFocusTarget = NULL;
-static Bool focusedTextInputActive = False;
+
+/* What the host runs of text input: whether it runs, the SDL window it was
+ * started on (0 when none) and the input method it runs for. Text and keys
+ * that SDL made while text input ran belong to that method, also after its IC
+ * lost focus and until the stop is applied. The method is NULL while text input
+ * does not run, and after the method was closed. Abandoned means that a method
+ * was closed that keys or text may still wait for, or that SDL refused the
+ * stop: what waits is nobody's, and no method starts before it is converted.
+ */
+typedef struct {
+    Bool active;
+    Uint32 windowId;
+    XIM method;
+    Bool abandoned;
+} HostTextInput;
+
+/* The main thread writes this after it told SDL. A thread that drains SDL's
+ * queue converts keys and reads it, never asking SDL, whose text input calls
+ * are main-thread only. Read and written whole under the lock, so no reader
+ * pairs the window of one start with the owner of another. The lock is a leaf.
+ * Any thread changes the method alone, to the one it focuses, or closes the
+ * method: then it is NULL and what waits is abandoned.
+ *
+ * XCloseIM takes the method out of all that this lock guards, the contexts of
+ * the method and the pending commits included, before it frees it. So a method
+ * found under the lock is alive while the lock is held.
+ */
+static HostTextInput hostTextInput = {False, 0, NULL, False};
+static pthread_mutex_t hostTextInputLock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Where an IC wants the candidate window: a rectangle in one of its windows.
+ * The window is None when it asked for no place.
+ */
+typedef struct {
+    Window window;
+    SDL_Rect rect;
+} CandidateArea;
+
+/* What the focused IC asked for: whether an IC is focused, the method the next
+ * start runs for, NULL once that method was closed, and the place. A copy, so
+ * starting text input for a focus event or a key reads no IC, which another
+ * thread may be destroying. Under hostTextInputLock.
+ */
+static struct {
+    Bool focused;
+    XIM method;
+    CandidateArea area;
+} wantedTextInput = {False, NULL, {None, {0, 0, 0, 0}}};
+
+static HostTextInput readHostTextInput(void)
+{
+    pthread_mutex_lock(&hostTextInputLock);
+    HostTextInput now = hostTextInput;
+    pthread_mutex_unlock(&hostTextInputLock);
+    return now;
+}
+
+static Bool textInputActive(void)
+{
+    return readHostTextInput().active;
+}
 
 /* Text typed into an IC can still be queued when focus leaves it, and belongs
  * to that IC's method. Focus can move several times before the text is
  * converted, so keep each method it has left with the time it left, oldest
- * first.
+ * first. The method is NULL once it was closed: its text is nobody's. Under
+ * hostTextInputLock, because the owner of a key is read from both.
  */
 static struct {
     XIM method;
     Uint32 atMs;
-} departures[4];
+} departures[8];
 static int departureCount = 0;
 static Bool handlingPreedit = False;
 
@@ -59,9 +123,9 @@ static void deferPreedit(XIC ic, const char *text, int caret)
  * KeyPress carries in xkey.subwindow. There is one host IME, but each commit
  * belongs to the focused IC's XIM when the text arrives. Bounded so a client
  * that drops commit events without looking them up cannot grow this without
- * limit. These IM globals (this table plus focusedInputConnection) assume the
- * single-threaded host event loop the rest of the layer relies on; they are not
- * lock-guarded.
+ * limit. Under hostTextInputLock, so none is queued for a method that closed
+ * meanwhile. focusedInputConnection and the preedit state are not guarded: they
+ * assume the single-threaded host event loop the rest of the layer relies on.
  */
 static PendingCommit *pendingCommits = NULL;
 static unsigned long nextCommitId = 1;
@@ -165,13 +229,30 @@ static int appendKeysymUtf8(KeySym keysym, char *buffer, int nbytes)
     return needed;
 }
 
+/* Call this and the three below with hostTextInputLock held. */
 static void removePendingCommit(PendingCommit **link)
 {
     PendingCommit *node = *link;
     *link = node->next;
-    pendingCommitCount--;
+    if (!node->transient)
+        pendingCommitCount--;
     free(node->text);
     free(node);
+}
+
+/* Count a commit that waits for the client, and drop the oldest one the client
+ * never looked up when there are too many.
+ */
+static void countPendingCommit(void)
+{
+    if (++pendingCommitCount <= MAX_PENDING_COMMITS)
+        return;
+    PendingCommit **oldest = &pendingCommits;
+    while ((*oldest)->transient)
+        oldest = &(*oldest)->next;
+    LOG("InputMethod commit queue full; dropping unconsumed commit '%s'\n",
+        (*oldest)->text);
+    removePendingCommit(oldest);
 }
 
 static PendingCommit *findPendingCommit(unsigned long commitId)
@@ -183,74 +264,103 @@ static PendingCommit *findPendingCommit(unsigned long commitId)
     return NULL;
 }
 
-unsigned long inputMethodCommitText(char *text, XIM owner)
+static void queuePendingCommitLocked(PendingCommit *node)
 {
-    if (!owner || owner->closing) {
-        free(text);
-        return 0;
-    }
-    PendingCommit *node = malloc(sizeof(*node));
-    if (!node) {
-        free(text);
-        inputMethodHandlePreedit("", 0);
-        return 0;
-    }
-
     /* id 0 is reserved to mean "no commit" (a real KeyPress leaves subwindow
      * None == 0), so skip it on wraparound. A collision with a still-live id
      * would need ~2^64 commits with one never consumed, so it is not guarded.
      */
     if (nextCommitId == 0)
         nextCommitId = 1;
-    unsigned long id = nextCommitId++;
-    node->id = id;
-    node->owner = owner;
-    node->text = text;
-    node->next = NULL;
+    node->id = nextCommitId++;
     PendingCommit **link = &pendingCommits;
     while (*link)
         link = &(*link)->next;
     *link = node;
-    if (++pendingCommitCount > MAX_PENDING_COMMITS) {
-        LOG("InputMethod commit queue full; dropping unconsumed commit '%s'\n",
-            pendingCommits->text);
-        removePendingCommit(&pendingCommits);
+    if (!node->transient)
+        countPendingCommit();
+}
+
+static XIM textOwnerLocked(const SDL_Event *event);
+
+unsigned long inputMethodCommitText(char *text,
+                                    const SDL_Event *event,
+                                    Bool transient)
+{
+    PendingCommit *node = calloc(1, sizeof(*node));
+    unsigned long id = 0;
+    Bool endsPreedit = False;
+    pthread_mutex_lock(&hostTextInputLock);
+    XIM owner = textOwnerLocked(event);
+    if (owner && !owner->closing) {
+        endsPreedit = !node || XIMOfIC(focusedInputConnection) == owner;
+        if (node) {
+            node->owner = owner;
+            node->text = text;
+            node->transient = transient;
+            queuePendingCommitLocked(node);
+            id = node->id;
+        }
+    }
+    pthread_mutex_unlock(&hostTextInputLock);
+    if (id == 0) {
+        free(node);
+        free(text);
     }
 
     /* The done callback can change focus or close the original IM. Record
      * ownership before calling it and publish the event only if the commit is
      * still queued afterward.
      */
-    if (XIMOfIC(focusedInputConnection) == owner)
+    if (endsPreedit)
         inputMethodHandlePreedit("", 0);
-    return findPendingCommit(id) ? id : 0;
+    pthread_mutex_lock(&hostTextInputLock);
+    Bool queued = id != 0 && findPendingCommit(id);
+    pthread_mutex_unlock(&hostTextInputLock);
+    return queued ? id : 0;
 }
 
-const char *inputMethodPendingText(unsigned long commitId)
+void inputMethodKeepPendingText(unsigned long commitId)
 {
+    pthread_mutex_lock(&hostTextInputLock);
     PendingCommit *node = findPendingCommit(commitId);
-    return node ? node->text : NULL;
+    if (node && node->transient) {
+        node->transient = False;
+        countPendingCommit();
+    }
+    pthread_mutex_unlock(&hostTextInputLock);
 }
 
-const char *inputMethodPendingTextForIC(unsigned long commitId, XIC ic)
+char *inputMethodCopyPendingText(unsigned long commitId)
 {
+    pthread_mutex_lock(&hostTextInputLock);
+    PendingCommit *node = findPendingCommit(commitId);
+    char *copy = node ? strdup(node->text) : NULL;
+    pthread_mutex_unlock(&hostTextInputLock);
+    return copy;
+}
+
+char *inputMethodCopyPendingTextForIC(unsigned long commitId, XIC ic)
+{
+    pthread_mutex_lock(&hostTextInputLock);
     XIM owner = XIMOfIC(ic);
     PendingCommit *node = owner ? findPendingCommit(commitId) : NULL;
-    return node && node->owner == owner ? node->text : NULL;
+    char *copy = node && node->owner == owner ? strdup(node->text) : NULL;
+    pthread_mutex_unlock(&hostTextInputLock);
+    return copy;
 }
 
 void inputMethodConsumePendingText(unsigned long commitId)
 {
     if (commitId == 0)
         return;
+    pthread_mutex_lock(&hostTextInputLock);
     PendingCommit **link = &pendingCommits;
-    while (*link) {
-        if ((*link)->id == commitId) {
-            removePendingCommit(link);
-            return;
-        }
+    while (*link && (*link)->id != commitId)
         link = &(*link)->next;
-    }
+    if (*link)
+        removePendingCommit(link);
+    pthread_mutex_unlock(&hostTextInputLock);
 }
 
 Bool inputMethodHasFocusedIC(void)
@@ -258,25 +368,67 @@ Bool inputMethodHasFocusedIC(void)
     return !!focusedInputConnection;
 }
 
+/* True when a focused IC has host text input running, so the host makes text
+ * for the keys typed. An IC focused before any window holds the host's
+ * keyboard focus (a client that makes its context at start-up) has text input
+ * wanted but not started: the host makes no text, and the keys typed then are
+ * delivered as typed. The flag follows what the host runs, not the focused IC:
+ * after XUnsetICFocus it stays set until the stop is applied, so keys typed
+ * before the stop keep their owner. Safe from any thread.
+ */
 Bool inputMethodHasActiveTextInput(void)
 {
-    return focusedInputConnection && focusedTextInputActive;
+    return textInputActive();
+}
+
+Bool inputMethodOwnsKeysOf(Uint32 windowId)
+{
+    HostTextInput now = readHostTextInput();
+    if (!now.active || !now.method)
+        return False;
+#ifdef LIBX11_COMPAT_SDL3
+    return windowId == now.windowId; /* SDL3: text input is per window */
+#else
+    (void) windowId; /* SDL2: text input is application-wide */
+    return True;
+#endif
+}
+
+/* True when the event was made before focus left some method; *owner is that
+ * method. Text of the millisecond focus moved in is for the method that has
+ * focus now, if any. Call it with hostTextInputLock held.
+ */
+static Bool departedOwnerLocked(const SDL_Event *event, XIM *owner)
+{
+    /* An event without a timestamp cannot be placed before the departure. */
+    if (!departureCount || !event->common.timestamp)
+        return False;
+    Uint32 queuedMs = XC_EVENT_TIME_MS(event->common.timestamp);
+    for (int i = 0; i < departureCount; i++) {
+        Sint32 sinceMs = (Sint32) (queuedMs - departures[i].atMs);
+        Bool last = i == departureCount - 1;
+        if (sinceMs < 0 || (sinceMs == 0 && last && !wantedTextInput.focused)) {
+            *owner = departures[i].method;
+            return True;
+        }
+    }
+    return False;
+}
+
+static XIM textOwnerLocked(const SDL_Event *event)
+{
+    XIM owner = NULL;
+    if (!departedOwnerLocked(event, &owner) && hostTextInput.active)
+        owner = hostTextInput.method;
+    return owner;
 }
 
 XIM inputMethodTextOwner(const SDL_Event *event)
 {
-    /* An event without a timestamp cannot be placed before the departure. */
-    if (departureCount && event->common.timestamp) {
-        Uint32 queuedMs = XC_EVENT_TIME_MS(event->common.timestamp);
-        for (int i = 0; i < departureCount; i++)
-            if ((Sint32) (queuedMs - departures[i].atMs) < 0)
-                return departures[i].method;
-        if (!focusedInputConnection &&
-            queuedMs == departures[departureCount - 1].atMs)
-            return departures[departureCount - 1].method;
-    }
-    return inputMethodHasActiveTextInput() ? XIMOfIC(focusedInputConnection)
-                                           : NULL;
+    pthread_mutex_lock(&hostTextInputLock);
+    XIM owner = textOwnerLocked(event);
+    pthread_mutex_unlock(&hostTextInputLock);
+    return owner;
 }
 
 Bool inputMethodHasActivePreedit(void)
@@ -285,17 +437,562 @@ Bool inputMethodHasActivePreedit(void)
            GET_XIC_STRUCT(focusedInputConnection)->preeditActive;
 }
 
-void inputMethodNoteTextInputStopped(void)
+/* What a stop does with text already queued for the window. A context that
+ * lost focus keeps the text typed into it queued; with no context wanting
+ * text the stop is outright.
+ */
+typedef enum { KEEP_QUEUED_TEXT, DROP_QUEUED_TEXT } QueuedTextPolicy;
+
+/* Host text input owner. Every start, stop and input-rect call into SDL for an
+ * IC goes through the three host*On helpers below, on the main thread. The rest
+ * of the library leaves a TextInputRequest, and only the close of the last
+ * display stops text input directly.
+ *
+ * SDL3 runs text input per window; SDL2's is application-wide and the window
+ * is ignored.
+ */
+static Uint32 focusedWindowId(void)
 {
-    focusedTextInputActive = False;
+    SDL_Window *focused = SDL_GetKeyboardFocus();
+    return focused ? SDL_GetWindowID(focused) : 0;
 }
 
-static void restartTextInputIfFocused(XIC inputConnection)
+/* Start host text input on the window and say whether it started. SDL3 has
+ * nothing to start before a window exists, so an unknown id fails and the
+ * caller starts again once a window gains focus; SDL2 always starts.
+ */
+static Bool hostStartTextInputOn(Uint32 windowId)
 {
-    if (focusedInputConnection == inputConnection) {
-        SDL_StartTextInput();
-        focusedTextInputActive = True;
+#ifdef LIBX11_COMPAT_SDL3
+    SDL_Window *window = SDL_GetWindowFromID(windowId);
+    return window && xc_StartTextInputOn(window);
+#else
+    (void) windowId;
+    SDL_StartTextInput();
+    return True;
+#endif
+}
+
+/* Stop host text input on the window, if it still exists. SDL2 stops the
+ * application-wide input, including the start SDL2 makes at video init, and
+ * flushes the text queued for it: KEEP_QUEUED_TEXT saves the queue and
+ * restores it around the stop, DROP_QUEUED_TEXT is the plain stop. SDL3 never
+ * flushes queued text. Returns False when text input still runs, because SDL2
+ * could not save the queue.
+ */
+static Bool hostStopTextInputOn(Uint32 windowId, QueuedTextPolicy queuedText)
+{
+#ifdef LIBX11_COMPAT_SDL3
+    (void) queuedText;
+    SDL_Window *window = SDL_GetWindowFromID(windowId);
+    if (window)
+        xc_StopTextInputOn(window);
+#else
+    (void) windowId;
+    if (queuedText == KEEP_QUEUED_TEXT)
+        return xc_StopTextInputKeepingQueue();
+    SDL_StopTextInput();
+#endif
+    return True;
+}
+
+/* Place the IME candidate rectangle for the window text input runs on. */
+static void hostSetTextInputRectOn(Uint32 windowId, const SDL_Rect *rect)
+{
+#ifdef LIBX11_COMPAT_SDL3
+    SDL_Window *window = SDL_GetWindowFromID(windowId);
+    if (window)
+        xc_SetTextInputRectOn(window, rect);
+#else
+    (void) windowId;
+    /* SDL2 before 2.0.22 declares the rect parameter without const. */
+    SDL_SetTextInputRect((SDL_Rect *) rect);
+#endif
+#ifdef __EMSCRIPTEN__
+    char script[160];
+    snprintf(script, sizeof(script),
+             "if(window.__libx11CompatSetImeRect)"
+             "window.__libx11CompatSetImeRect(%d,%d,%d,%d)",
+             rect->x, rect->y, rect->w, rect->h);
+    emscripten_run_script(script);
+#endif
+}
+
+/* A change of host text input that a caller asks for. */
+typedef enum {
+    CHANGE_NOTHING,         /* only place the candidate rectangle */
+    START_ON_WINDOW,        /* on a window seen to hold keyboard focus */
+    START_ON_FOCUS,         /* on the window that holds keyboard focus */
+    RESTART_ON_FOCUS,       /* the same, also where it runs already */
+    STOP_AFTER_WAITING_KEYS /* once no keydown waits */
+} TextInputChange;
+
+/* What the main thread is asked to do with host text input. It holds all the
+ * main thread needs: the IC and its method can be gone when it is applied.
+ */
+typedef struct {
+    Bool methodClosed; /* before the change, stop what ran for the method */
+    TextInputChange change;
+    Uint32 windowId;             /* START_ON_WINDOW */
+    QueuedTextPolicy stopPolicy; /* STOP_AFTER_WAITING_KEYS */
+    CandidateArea area;
+    Bool clearComposition; /* drop the host's composition first */
+} TextInputRequest;
+
+/* The calls not applied yet, merged into one. Under hostTextInputLock. */
+static TextInputRequest requestedTextInput = {.change = CHANGE_NOTHING};
+
+/* What the focused IC wants of host text input, once a request was taken.
+ * Main thread only. SDL is told by settleHostTextInput, below.
+ */
+typedef struct {
+    Bool on;
+    Uint32 windowId;
+    Bool stopPending; /* a stop was asked for and SDL was not told yet */
+    QueuedTextPolicy stopPolicy;
+} TextInputWish;
+
+static TextInputWish wishedTextInput = {False, 0, False, DROP_QUEUED_TEXT};
+
+/* The text and keys made up to now belong to the method, whatever runs next.
+ * Call it with hostTextInputLock held.
+ */
+static void noteDepartureLocked(XIM method)
+{
+    Uint32 nowMs = XC_EVENT_TIME_MS(XC_NOW_EVENT_TS());
+    int capacity = (int) (sizeof(departures) / sizeof(departures[0]));
+    if (!departureCount || departures[departureCount - 1].method != method) {
+        if (departureCount == capacity)
+            memmove(departures, departures + 1,
+                    (size_t) --departureCount * sizeof(departures[0]));
+        departures[departureCount++].method = method;
     }
+    departures[departureCount - 1].atMs = nowMs;
+}
+
+static void forgetDepartures(void)
+{
+    pthread_mutex_lock(&hostTextInputLock);
+    departureCount = 0;
+    pthread_mutex_unlock(&hostTextInputLock);
+}
+
+/* Say what the host runs from now on. Text input that ran for another method,
+ * or that no longer runs, leaves text behind that is still its method's. A
+ * closed method leaves none here: another that takes over without a stop takes
+ * the keys that wait, and so their text. Call it with hostTextInputLock held.
+ */
+static void setHostTextInputLocked(HostTextInput next)
+{
+    if (hostTextInput.method && next.method != hostTextInput.method)
+        noteDepartureLocked(hostTextInput.method);
+    hostTextInput = next;
+}
+
+/* Tell SDL to start text input for the focused IC on the window. The flag says
+ * what the host did, so a start that had no window leaves it clear. Does
+ * nothing when text input already runs there, so a client that calls
+ * XSetICFocus on every FocusIn keeps its session. SDL3 stops the window it ran
+ * on before starting the new one, because the drivers keep device-wide state
+ * (Cocoa's field editor, Wayland's seat text-input object) that the old window
+ * would otherwise keep using.
+ */
+static void startHostTextInputNow(Uint32 windowId)
+{
+#ifdef LIBX11_COMPAT_SDL3
+    Uint32 previous = readHostTextInput().windowId;
+    if (previous && previous != windowId)
+        hostStopTextInputOn(previous, KEEP_QUEUED_TEXT);
+#endif
+    Bool started = hostStartTextInputOn(windowId);
+    pthread_mutex_lock(&hostTextInputLock);
+    HostTextInput next = {False, 0, NULL, False};
+    if (started)
+        next = (HostTextInput) {True, windowId, wantedTextInput.method, False};
+    setHostTextInputLocked(next);
+    pthread_mutex_unlock(&hostTextInputLock);
+}
+
+/* Tell SDL to stop text input on the window it runs on, and say it no longer
+ * runs. When SDL could not, it still makes text for the keys: the state stays
+ * as it is and the function returns False.
+ */
+static Bool stopHostTextInputNow(QueuedTextPolicy queuedText)
+{
+    if (!hostStopTextInputOn(readHostTextInput().windowId, queuedText))
+        return False;
+    pthread_mutex_lock(&hostTextInputLock);
+    setHostTextInputLocked((HostTextInput) {False, 0, NULL, False});
+    pthread_mutex_unlock(&hostTextInputLock);
+    return True;
+}
+
+/* True when SDL already runs text input where the IC now wants it. Abandoned
+ * text input is started again, once the keys that are nobody's are converted.
+ */
+static Bool hostTextInputRunsWhereWished(void)
+{
+    HostTextInput now = readHostTextInput();
+    if (now.abandoned)
+        return False;
+#ifdef LIBX11_COMPAT_SDL3
+    return now.active && now.windowId == wishedTextInput.windowId;
+#else
+    return now.active; /* application-wide: only the window is noted */
+#endif
+}
+
+/* Move SDL's text input to what the focused IC wants, but only while no
+ * keydown SDL already made waits to be converted. SDL decides at the pump
+ * whether a key gets text, and the library decides at conversion whether the
+ * input method owns that key. A change in between makes a key owned with no
+ * text (lost) or raw with text (doubled). A start that fails is not tried
+ * again here: the next focus or key asks for it. A stop SDL could not make goes
+ * on waiting, and is tried again at the next pump. Main thread only.
+ */
+static void settleHostTextInput(void)
+{
+    if (wishedTextInput.on ? hostTextInputRunsWhereWished()
+                           : !wishedTextInput.stopPending)
+        return;
+
+    /* Only a running text input has keys the input method owns. */
+    if ((wishedTextInput.on || textInputActive()) &&
+        inputMethodKeydownAwaitsConversion())
+        return;
+
+    /* Text for a key that was nobody's would go to the method that starts. */
+    if (readHostTextInput().abandoned && inputMethodTextAwaitsConversion())
+        return;
+    if (wishedTextInput.on) {
+        startHostTextInputNow(wishedTextInput.windowId);
+        wishedTextInput.on = textInputActive();
+    } else if (stopHostTextInputNow(wishedTextInput.stopPolicy)) {
+        wishedTextInput.stopPending = False;
+    }
+}
+
+/* The focused IC wants host text input on the window. SDL is told when no
+ * keydown waits. SDL2's runs for the whole application, so there the window is
+ * only noted.
+ */
+static void wishHostTextInputOn(Uint32 windowId)
+{
+    wishedTextInput.on = True;
+    wishedTextInput.stopPending = False;
+    wishedTextInput.windowId = windowId;
+#ifndef LIBX11_COMPAT_SDL3
+    pthread_mutex_lock(&hostTextInputLock);
+    if (hostTextInput.active)
+        hostTextInput.windowId = windowId;
+    pthread_mutex_unlock(&hostTextInputLock);
+#endif
+}
+
+/* The host makes text for the window the IC now serves. On the window it runs
+ * on already the restart is immediate, with no state a queued key could see
+ * change; on another window it is a move, which waits for the keys already
+ * generated. Either way it is a start, which takes back a stop that waits.
+ */
+static void restartHostTextInputOn(Uint32 windowId)
+{
+    HostTextInput now = readHostTextInput();
+    wishHostTextInputOn(windowId);
+    if (now.active && !now.abandoned && windowId == now.windowId) {
+        stopHostTextInputNow(KEEP_QUEUED_TEXT);
+        startHostTextInputNow(windowId);
+    }
+}
+
+/* No IC wants host text input. A stop that keeps the queued text stays a
+ * keeping stop when a later request asks for a plain one: the text queued for
+ * keys the input method owns must not be flushed.
+ */
+static void wishHostTextInputOff(QueuedTextPolicy queuedText)
+{
+    if (!wishedTextInput.stopPending || queuedText == KEEP_QUEUED_TEXT)
+        wishedTextInput.stopPolicy = queuedText;
+    wishedTextInput.on = False;
+    wishedTextInput.stopPending = True;
+}
+
+/* Stop host text input at once, whatever waits, because the method it ran for
+ * was closed: keys that wait are converted raw and the text that waits has no
+ * owner. A method that took text input over since then keeps it. When SDL
+ * refuses the stop, the keys typed until it is made are nobody's as well.
+ */
+static void stopHostTextInputWithoutMethod(void)
+{
+    HostTextInput now = readHostTextInput();
+    if (!now.active || now.method)
+        return;
+    wishedTextInput.on = False;
+    wishedTextInput.stopPolicy = KEEP_QUEUED_TEXT;
+    wishedTextInput.stopPending = !stopHostTextInputNow(KEEP_QUEUED_TEXT);
+    /* Look after the stop: the host can commit its composition as it stops. */
+    Bool keysWait = inputMethodKeydownAwaitsConversion();
+    Bool textWaits = inputMethodTextAwaitsConversion();
+    pthread_mutex_lock(&hostTextInputLock);
+    hostTextInput.abandoned = !hostTextInput.method &&
+                              (keysWait || textWaits || hostTextInput.active);
+    pthread_mutex_unlock(&hostTextInputLock);
+}
+
+/* Place the candidate rectangle, in the coordinates of the top-level window the
+ * area is in now. Its window can be gone by the time the request is applied.
+ */
+static void placeCandidateArea(Uint32 windowId, const CandidateArea *area)
+{
+    if (area->window == None || !IS_TYPE(area->window, WINDOW))
+        return;
+    Window top = area->window;
+    while (GET_PARENT(top) != None && GET_PARENT(top) != SCREEN_WINDOW)
+        top = GET_PARENT(top);
+    SDL_Rect rect = area->rect;
+    translateWindowPoint(area->window, top, rect.x, rect.y, &rect.x, &rect.y);
+    hostSetTextInputRectOn(windowId, &rect);
+}
+
+/* Do what the request says, on the main thread. */
+static void applyTextInputRequest(const TextInputRequest *request)
+{
+    if (request->clearComposition)
+        xc_ClearComposition();
+    if (request->methodClosed)
+        stopHostTextInputWithoutMethod();
+    Bool starts = request->change == START_ON_WINDOW ||
+                  request->change == START_ON_FOCUS ||
+                  request->change == RESTART_ON_FOCUS;
+    Uint32 windowId = 0;
+    if (request->change == START_ON_WINDOW)
+        windowId = request->windowId;
+    else if (starts || request->area.window != None)
+        windowId = focusedWindowId();
+#ifdef LIBX11_COMPAT_SDL3
+    /* Focus moved on while the event that said so waited in the queue; a later
+     * gain event starts the window that holds focus now.
+     */
+    if (request->change == START_ON_WINDOW && focusedWindowId() != windowId)
+        return;
+#endif
+    placeCandidateArea(windowId, &request->area);
+    if (request->change == RESTART_ON_FOCUS)
+        restartHostTextInputOn(windowId);
+    else if (starts)
+        wishHostTextInputOn(windowId);
+    else if (request->change == STOP_AFTER_WAITING_KEYS)
+        wishHostTextInputOff(request->stopPolicy);
+}
+
+/* Merge a newer call into the request not applied yet, so that applying the
+ * result does what applying both in turn would have done.
+ */
+static void mergeTextInputRequest(TextInputRequest *waiting,
+                                  const TextInputRequest *newer)
+{
+    TextInputRequest merged = *newer;
+    merged.clearComposition |= waiting->clearComposition;
+    merged.methodClosed |= waiting->methodClosed;
+    if (newer->area.window == None)
+        merged.area = waiting->area;
+    if (newer->change == CHANGE_NOTHING) {
+        merged.change = waiting->change;
+        merged.windowId = waiting->windowId;
+        merged.stopPolicy = waiting->stopPolicy;
+    }
+    /* The window that holds focus is looked up when the start is applied, so
+     * it covers the window a later event names. A restart also starts.
+     */
+    if (newer->change == START_ON_WINDOW &&
+        (waiting->change == START_ON_FOCUS ||
+         waiting->change == RESTART_ON_FOCUS))
+        merged.change = waiting->change;
+    if (newer->change == START_ON_FOCUS && waiting->change == RESTART_ON_FOCUS)
+        merged.change = RESTART_ON_FOCUS;
+    if (newer->change == STOP_AFTER_WAITING_KEYS &&
+        waiting->change == STOP_AFTER_WAITING_KEYS &&
+        waiting->stopPolicy == KEEP_QUEUED_TEXT)
+        merged.stopPolicy = KEEP_QUEUED_TEXT;
+    /* A closed method's stop is at once, so none is left to wait for keys. */
+    if (merged.methodClosed && merged.change == STOP_AFTER_WAITING_KEYS)
+        merged.change = CHANGE_NOTHING;
+    *waiting = merged;
+}
+
+/* Ask for a change of host text input from any thread. The main thread applies
+ * it at once. Another thread only leaves it, for the main thread to apply
+ * before it next asks the host for keys: that is when SDL decides whether a key
+ * gets text, so nothing is gained by waiting, and the main thread may itself be
+ * waiting for that thread.
+ */
+static void askHostTextInput(const TextInputRequest *request)
+{
+    pthread_mutex_lock(&hostTextInputLock);
+    mergeTextInputRequest(&requestedTextInput, request);
+    pthread_mutex_unlock(&hostTextInputLock);
+    inputMethodSettleTextInput();
+}
+
+static CandidateArea candidateAreaOf(const _XIC *ic);
+
+/* The focused IC wants host text input. Text input that runs already is its
+ * method's from now on, also while a move to another window waits, unless it is
+ * abandoned: then the method starts after the keys that wait. What is
+ * wanted and the request change under one lock, here and below, so that calls
+ * from two threads leave both saying the same.
+ */
+static void askStartForFocusedIC(TextInputChange change)
+{
+    TextInputRequest request = {
+        .change = change,
+        .area = candidateAreaOf(GET_XIC_STRUCT(focusedInputConnection))};
+    pthread_mutex_lock(&hostTextInputLock);
+    XIM method = XIMOfIC(focusedInputConnection);
+    wantedTextInput.focused = True;
+    wantedTextInput.method = method;
+    wantedTextInput.area = request.area;
+    if (hostTextInput.active && !hostTextInput.abandoned)
+        setHostTextInputLocked(
+            (HostTextInput) {True, hostTextInput.windowId, method, False});
+    mergeTextInputRequest(&requestedTextInput, &request);
+    pthread_mutex_unlock(&hostTextInputLock);
+    inputMethodSettleTextInput();
+}
+
+/* The IC lost focus, so nothing starts text input until one is focused. */
+static void askStopForLostFocus(void)
+{
+    TextInputRequest request = {.change = STOP_AFTER_WAITING_KEYS,
+                                .stopPolicy = KEEP_QUEUED_TEXT};
+    pthread_mutex_lock(&hostTextInputLock);
+    wantedTextInput.focused = False;
+    mergeTextInputRequest(&requestedTextInput, &request);
+    pthread_mutex_unlock(&hostTextInputLock);
+    inputMethodSettleTextInput();
+}
+
+/* The method is closed. It owns no key or text from here on, whichever thread
+ * closes it. When keys wait and text input went on for another method, that one
+ * takes them, so the text that waits goes there too. Otherwise what waits is
+ * nobody's: text input that ran for the method is to stop, and the next method
+ * starts after the waiting keys and text, also when text input stopped before
+ * the close. Returns True when text input ran for the method, so that the
+ * caller asks for that stop. Call it with hostTextInputLock held.
+ */
+static Bool disownHostTextInputLocked(XIM method, Bool keysWait)
+{
+    Bool ranForIt = hostTextInput.active && hostTextInput.method == method;
+    Bool runsForAnother =
+        hostTextInput.active && hostTextInput.method && !ranForIt;
+    Bool leftEarlier = False;
+    int kept = 0;
+    for (int i = 0; i < departureCount; i++) {
+        if (departures[i].method == method) {
+            leftEarlier = True;
+            if (runsForAnother && keysWait)
+                continue;
+            departures[i].method = NULL;
+        }
+        departures[kept++] = departures[i];
+    }
+    departureCount = kept;
+    if (ranForIt) {
+        hostTextInput.method = NULL;
+        /* The keys that wait are raw now, whichever method had focus as they
+         * were typed, so none of them keeps the text for one.
+         */
+        if (keysWait)
+            departureCount = 0;
+    }
+    if (ranForIt || (leftEarlier && !hostTextInput.active))
+        hostTextInput.abandoned = True;
+    if (wantedTextInput.method == method)
+        wantedTextInput.method = NULL;
+    return ranForIt;
+}
+
+/* The last display closes and SDL with it, so nothing can wait or be retried:
+ * when the queued text cannot be kept it goes too, since nobody can read it.
+ */
+static void endHostTextInputOnMain(void *unused)
+{
+    (void) unused;
+    pthread_mutex_lock(&hostTextInputLock);
+    requestedTextInput = (TextInputRequest) {.change = CHANGE_NOTHING};
+    wantedTextInput.method = NULL;
+    pthread_mutex_unlock(&hostTextInputLock);
+    wishedTextInput.on = False;
+    wishedTextInput.stopPending = False;
+    if (!stopHostTextInputNow(KEEP_QUEUED_TEXT))
+        stopHostTextInputNow(DROP_QUEUED_TEXT);
+}
+
+/* Stop host text input while no IC is focused, so a window that selects key
+ * events gets one KeyPress per key and no doubled text event. Another thread
+ * can focus one after the caller looked, and then it keeps its text input.
+ */
+void inputMethodStopHostTextInput(void)
+{
+    TextInputRequest request = {.change = STOP_AFTER_WAITING_KEYS,
+                                .stopPolicy = DROP_QUEUED_TEXT};
+    pthread_mutex_lock(&hostTextInputLock);
+    if (!wantedTextInput.focused)
+        mergeTextInputRequest(&requestedTextInput, &request);
+    pthread_mutex_unlock(&hostTextInputLock);
+    inputMethodSettleTextInput();
+}
+
+/* Start the text input an IC asked for before any window had keyboard focus.
+ * A client that makes its context at start-up focuses it then, and the start
+ * was skipped; without this a Russian layout or an IME produces no commit
+ * until the client happens to focus the context again. SDL3 runs text input
+ * per window, so a focus event for a window that no longer holds focus starts
+ * nothing. Call it when the SDL window windowId gains keyboard focus.
+ */
+void inputMethodStartTextInputOnFocus(Uint32 windowId)
+{
+    TextInputRequest request = {.change = START_ON_WINDOW,
+                                .windowId = windowId};
+    pthread_mutex_lock(&hostTextInputLock);
+    Bool focused = wantedTextInput.focused;
+    request.area = wantedTextInput.area;
+    if (focused)
+        mergeTextInputRequest(&requestedTextInput, &request);
+    pthread_mutex_unlock(&hostTextInputLock);
+    if (focused)
+        inputMethodSettleTextInput();
+}
+
+/* Apply what was asked for and any change that waited for keydowns. The main
+ * thread calls this before it asks the host for keys, which is when SDL decides
+ * whether a key gets text, and after each keydown it converts. Another thread
+ * that converts keydowns leaves the change to that next pump and never waits:
+ * the main thread may be waiting for it.
+ */
+void inputMethodSettleTextInput(void)
+{
+    if (!libx11CompatOnMainEventThread())
+        return;
+    pthread_mutex_lock(&hostTextInputLock);
+    TextInputRequest request = requestedTextInput;
+    requestedTextInput = (TextInputRequest) {.change = CHANGE_NOTHING};
+    pthread_mutex_unlock(&hostTextInputLock);
+    applyTextInputRequest(&request);
+    settleHostTextInput();
+}
+
+/* A key arrived from the window, so it holds the host keyboard focus even
+ * when SDL sent no focus event for it (a window born focused). Starts the text
+ * input the focused IC is still waiting for. SDL3 runs text input per window,
+ * so a key from another window moves it there; SDL2 only notes the window.
+ * Costs one read of the state once text input runs on the key's window.
+ */
+void inputMethodStartTextInputOnKey(Uint32 windowId)
+{
+    HostTextInput now = readHostTextInput();
+    if (now.active && now.windowId == windowId)
+        return;
+    inputMethodStartTextInputOnFocus(windowId);
 }
 
 static void discardPreedit(_XIC *ic)
@@ -311,26 +1008,12 @@ static void discardPreedit(_XIC *ic)
 /* Text already queued for this IC is still its method's once focus leaves. */
 static void noteDeparture(XIC inputConnection)
 {
-    if (!inputConnection || !focusedTextInputActive)
+    if (!inputConnection)
         return;
-    XIM method = XIMOfIC(inputConnection);
-    int capacity = (int) (sizeof(departures) / sizeof(departures[0]));
-    if (!departureCount || departures[departureCount - 1].method != method) {
-        if (departureCount == capacity)
-            memmove(departures, departures + 1,
-                    (size_t) --departureCount * sizeof(departures[0]));
-        departures[departureCount++].method = method;
-    }
-    departures[departureCount - 1].atMs = XC_EVENT_TIME_MS(XC_NOW_EVENT_TS());
-}
-
-static void forgetDepartures(XIM method)
-{
-    int kept = 0;
-    for (int i = 0; i < departureCount; i++)
-        if (departures[i].method != method)
-            departures[kept++] = departures[i];
-    departureCount = kept;
+    pthread_mutex_lock(&hostTextInputLock);
+    if (hostTextInput.active && !hostTextInput.abandoned)
+        noteDepartureLocked(XIMOfIC(inputConnection));
+    pthread_mutex_unlock(&hostTextInputLock);
 }
 
 void inputMethodUnsetFocus(XIC inputConnection)
@@ -355,8 +1038,7 @@ void inputMethodUnsetFocus(XIC inputConnection)
         discardPreedit(GET_XIC_STRUCT(focusedInputConnection));
     noteDeparture(focusedInputConnection);
     focusedInputConnection = NULL;
-    focusedTextInputActive = False;
-    xc_StopTextInputKeepingQueue();
+    askStopForLostFocus();
 }
 
 /* Drop the preedit window entirely, used when the IC goes away or retargets. */
@@ -513,33 +1195,38 @@ static void drawInternalPreedit(_XIC *ic, const char *text, int len)
     XFreeGC(ic->display, gc);
 }
 
-static void applyTextInputRectForIC(_XIC *ic)
+/* The place the IC asks for, in the window it is given in. */
+static CandidateArea candidateAreaOf(const _XIC *ic)
 {
+    CandidateArea area = {None, {0, 0, 0, 0}};
     if (!ic->inputRect)
-        return;
+        return area;
     Window source = (ic->style & XIMPreeditArea) ? ic->client : ic->focus;
     if (source == None || !IS_TYPE(source, WINDOW))
         source = ic->focus != None ? ic->focus : ic->client;
-    if (source == None || !IS_TYPE(source, WINDOW))
+    area.window = source;
+    area.rect = *ic->inputRect;
+    if (area.rect.w <= 0)
+        area.rect.w = 1;
+    if (area.rect.h <= 0)
+        area.rect.h = 18;
+    return area;
+}
+
+/* Place the candidate rectangle on the window that holds keyboard focus. */
+static void applyTextInputRectForIC(XIC inputConnection)
+{
+    TextInputRequest request = {
+        .change = CHANGE_NOTHING,
+        .area = candidateAreaOf(GET_XIC_STRUCT(inputConnection))};
+    if (request.area.window == None)
         return;
-    Window top = source;
-    while (GET_PARENT(top) != None && GET_PARENT(top) != SCREEN_WINDOW)
-        top = GET_PARENT(top);
-    SDL_Rect rect = *ic->inputRect;
-    if (rect.w <= 0)
-        rect.w = 1;
-    if (rect.h <= 0)
-        rect.h = 18;
-    translateWindowPoint(source, top, rect.x, rect.y, &rect.x, &rect.y);
-    SDL_SetTextInputRect(&rect);
-#ifdef __EMSCRIPTEN__
-    char script[160];
-    snprintf(script, sizeof(script),
-             "if(window.__libx11CompatSetImeRect)"
-             "window.__libx11CompatSetImeRect(%d,%d,%d,%d)",
-             rect.x, rect.y, rect.w, rect.h);
-    emscripten_run_script(script);
-#endif
+    if (inputConnection == focusedInputConnection) {
+        pthread_mutex_lock(&hostTextInputLock);
+        wantedTextInput.area = request.area;
+        pthread_mutex_unlock(&hostTextInputLock);
+    }
+    askHostTextInput(&request);
 }
 
 static void handlePreeditImpl(const char *text, int caret)
@@ -697,10 +1384,12 @@ char *XmbResetIC(XIC inputConnection)
         /* Cancel even before an editing event has reached the IC. Do this
          * before the preedit callbacks can transfer focus to another IC.
          */
-        xc_ClearComposition();
+        TextInputRequest clear = {.change = CHANGE_NOTHING,
+                                  .clearComposition = True};
+        askHostTextInput(&clear);
         if (focusedInputConnection != inputConnection)
             return text;
-        applyTextInputRectForIC(ic);
+        applyTextInputRectForIC(inputConnection);
         if (focusedInputConnection != inputConnection)
             return text;
         inputMethodDiscardQueuedPreedit();
@@ -757,20 +1446,17 @@ void inputMethodReset(void)
      */
     if (focusedInputConnection)
         inputMethodUnsetFocus(focusedInputConnection);
-    departureCount = 0;
+    if (textInputActive())
+        runOnMainThread(endHostTextInputOnMain, NULL);
+    forgetDepartures();
+    pthread_mutex_lock(&hostTextInputLock);
     while (pendingCommits)
         removePendingCommit(&pendingCommits);
+    pthread_mutex_unlock(&hostTextInputLock);
 }
 
-Status XCloseIM(XIM inputMethod)
+static void dropCommitsOfLocked(XIM inputMethod)
 {
-    if (!inputMethod || inputMethod->closing)
-        return 0;
-    inputMethod->closing = True;
-    if (XIMOfIC(focusedInputConnection) == inputMethod)
-        inputMethodUnsetFocus(focusedInputConnection);
-    forgetDepartures(inputMethod);
-
     PendingCommit **link = &pendingCommits;
     while (*link) {
         if ((*link)->owner == inputMethod)
@@ -778,8 +1464,11 @@ Status XCloseIM(XIM inputMethod)
         else
             link = &(*link)->next;
     }
+}
 
-    /* ICs can still be explicitly destroyed after their IM is closed. */
+/* ICs can still be explicitly destroyed after their IM is closed. */
+static void detachContextsLocked(XIM inputMethod)
+{
     for (XIC context = inputMethod->contexts; context;) {
         _XIC *ic = GET_XIC_STRUCT(context);
         XIC next = ic->next;
@@ -788,6 +1477,33 @@ Status XCloseIM(XIM inputMethod)
         ic->im = NULL;
         ic->next = NULL;
         context = next;
+    }
+}
+
+Status XCloseIM(XIM inputMethod)
+{
+    if (!inputMethod)
+        return 0;
+    pthread_mutex_lock(&hostTextInputLock);
+    Bool closing = inputMethod->closing;
+    inputMethod->closing = True;
+    Bool focused = XIMOfIC(focusedInputConnection) == inputMethod;
+    pthread_mutex_unlock(&hostTextInputLock);
+    if (closing)
+        return 0;
+    if (focused)
+        inputMethodUnsetFocus(focusedInputConnection);
+
+    /* All at once, so no other thread finds the method half removed. */
+    Bool keysWait = inputMethodKeydownAwaitsConversion();
+    pthread_mutex_lock(&hostTextInputLock);
+    Bool ranForIt = disownHostTextInputLocked(inputMethod, keysWait);
+    dropCommitsOfLocked(inputMethod);
+    detachContextsLocked(inputMethod);
+    pthread_mutex_unlock(&hostTextInputLock);
+    if (ranForIt) {
+        TextInputRequest request = {.methodClosed = True};
+        askHostTextInput(&request);
     }
     free(inputMethod->locale);
     free(inputMethod);
@@ -871,12 +1587,14 @@ void XDestroyIC(XIC inputConnection)
     if (pendingFocusTarget == inputConnection)
         pendingFocusTarget = NULL;
     inputMethodUnsetFocus(inputConnection);
+    pthread_mutex_lock(&hostTextInputLock);
     if (ic->im) {
         XIC *link = &ic->im->contexts;
         while (*link != inputConnection)
             link = &GET_XIC_STRUCT(*link)->next;
         *link = ic->next;
     }
+    pthread_mutex_unlock(&hostTextInputLock);
     discardPreedit(ic);
     destroyInternalPreeditWindow(ic);
     free(ic->inputRect);
@@ -928,7 +1646,7 @@ static Bool parseCommonICAttributes(XIC inputConnection,
                 inputRect->y = rect->y;
                 inputRect->w = rect->width;
                 inputRect->h = rect->height;
-                applyTextInputRectForIC(GET_XIC_STRUCT(inputConnection));
+                applyTextInputRectForIC(inputConnection);
             }
         } else if (!strcmp(key, XNAreaNeeded)) {
             consumeICAttributeValue(attrs, &i);
@@ -948,7 +1666,7 @@ static Bool parseCommonICAttributes(XIC inputConnection,
                 inputRect->y = point->y;
                 inputRect->w = 0;
                 inputRect->h = 0;
-                applyTextInputRectForIC(GET_XIC_STRUCT(inputConnection));
+                applyTextInputRectForIC(inputConnection);
             }
         } else if (!strcmp(key, XNColormap) || !strcmp(key, XNStdColormap) ||
                    !strcmp(key, XNBackgroundPixmap) ||
@@ -1164,14 +1882,8 @@ static char *setICListValues(XIC inputConnection,
                  * focus; reconfiguring an unfocused IC must not retarget or
                  * stop the focused one's IME.
                  */
-                if (focusedInputConnection == inputConnection) {
-                    if (GET_XIC_STRUCT(inputConnection)->inputRect)
-                        applyTextInputRectForIC(
-                            GET_XIC_STRUCT(inputConnection));
-                    inputMethodNoteTextInputStopped();
-                    xc_StopTextInputKeepingQueue();
-                    restartTextInputIfFocused(inputConnection);
-                }
+                if (focusedInputConnection == inputConnection)
+                    askStartForFocusedIC(RESTART_ON_FOCUS);
             }
             GET_XIC_STRUCT(inputConnection)->client = clientWindow;
             if (GET_XIC_STRUCT(inputConnection)->focus == None)
@@ -1236,17 +1948,11 @@ static char *setICValues(XIC inputConnection,
 
                 /* Retarget SDL's IM window only for the IC that owns focus, so
                  * reconfiguring an unfocused IC does not move or stop the
-                 * focused one's host text input. The restart keeps printable
-                 * keydowns paired with TEXTINPUT.
+                 * focused one's host text input. The restart keeps the host
+                 * making text for the IC's window.
                  */
-                if (focusedInputConnection == inputConnection) {
-                    if (GET_XIC_STRUCT(inputConnection)->inputRect)
-                        applyTextInputRectForIC(
-                            GET_XIC_STRUCT(inputConnection));
-                    inputMethodNoteTextInputStopped();
-                    xc_StopTextInputKeepingQueue();
-                    restartTextInputIfFocused(inputConnection);
-                }
+                if (focusedInputConnection == inputConnection)
+                    askStartForFocusedIC(RESTART_ON_FOCUS);
             }
             GET_XIC_STRUCT(inputConnection)->client = clientWindow;
             if (GET_XIC_STRUCT(inputConnection)->focus == None)
@@ -1291,11 +1997,13 @@ XIC XCreateIC(XIM inputMethod, ...)
     *inputConnection = (_XIC) {
         .display = inputMethod->display,
         .im = inputMethod,
-        .next = inputMethod->contexts,
         .style = XIMUndefined,
         .eventFilter = KeyPressMask | KeyReleaseMask,
     };
+    pthread_mutex_lock(&hostTextInputLock);
+    GET_XIC_STRUCT(inputConnection)->next = inputMethod->contexts;
     inputMethod->contexts = inputConnection;
+    pthread_mutex_unlock(&hostTextInputLock);
     va_list argumentList;
     va_start(argumentList, inputMethod);
     char *key;
@@ -1393,12 +2101,21 @@ char *XGetICValues(XIC inputConnection, ...)
     return key;
 }
 
+static Bool methodIsOpen(XIC inputConnection)
+{
+    pthread_mutex_lock(&hostTextInputLock);
+    XIM im = XIMOfIC(inputConnection);
+    Bool open = im && !im->closing;
+    pthread_mutex_unlock(&hostTextInputLock);
+    return open;
+}
+
 void XSetICFocus(XIC inputConnection)
 {
     // http://www.x.org/archive/X11R7.6/doc/man/man3/XSetICFocus.3. Nothing to
     // do beyond enabling SDL's host IME while this IC owns focus.
-    XIM im = XIMOfIC(inputConnection);
-    if (!im || im->closing || GET_XIC_STRUCT(inputConnection)->destroying)
+    if (!methodIsOpen(inputConnection) ||
+        GET_XIC_STRUCT(inputConnection)->destroying)
         return;
 
     /* Switching focus directly from another IC (no XUnsetICFocus in between)
@@ -1421,9 +2138,7 @@ void XSetICFocus(XIC inputConnection)
             discardPreedit(GET_XIC_STRUCT(previous));
     }
     focusedInputConnection = inputConnection;
-    applyTextInputRectForIC(GET_XIC_STRUCT(inputConnection));
-    SDL_StartTextInput();
-    focusedTextInputActive = True;
+    askStartForFocusedIC(START_ON_FOCUS);
 }
 
 char *XGetIMValues(XIM inputMethod, ...)
@@ -1612,8 +2327,8 @@ int Xutf8LookupString(XIC inputConnection,
          * commit so out-of-order delivery cannot fetch the wrong one.
          */
         unsigned long commitId = (unsigned long) event->subwindow;
-        const char *pendingText =
-            inputMethodPendingTextForIC(commitId, inputConnection);
+        char *pendingText =
+            inputMethodCopyPendingTextForIC(commitId, inputConnection);
         if (!pendingText) {
             if (status_return)
                 *status_return = XLookupNone;
@@ -1632,6 +2347,7 @@ int Xutf8LookupString(XIC inputConnection,
             textLen > (size_t) bytes_buffer) {
             if (status_return)
                 *status_return = XBufferOverflow;
+            free(pendingText);
             return textLen > (size_t) INT_MAX ? INT_MAX : (int) textLen;
         }
 
@@ -1651,6 +2367,7 @@ int Xutf8LookupString(XIC inputConnection,
                 *keysym_return = NoSymbol;
         }
         memcpy(buffer_return, pendingText, textLen);
+        free(pendingText);
         inputMethodConsumePendingText(commitId);
         return (int) textLen;
     }

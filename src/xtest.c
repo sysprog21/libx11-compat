@@ -5,10 +5,15 @@
  * XTestFakeXxxEvent and the server distributes the resulting events to every
  * connected client. libx11-compat is single-process, so there is no server and
  * no IPC; fake events here are injected directly into the calling process's SDL
- * event queue via SDL_PushEvent. The synthesized SDL_Event then flows through
+ * event queue via SDL_PushEvent. A synthesized pointer event then flows through
  * the same onSdlEvent filter and convertEvent() path that real user input
- * takes, so resulting ButtonPress/KeyPress/MotionNotify is indistinguishable
- * from a real one downstream.
+ * takes, so the resulting ButtonPress/MotionNotify is indistinguishable from a
+ * real one downstream.
+ *
+ * A key does not take that path to the end: it is an event of the library's own
+ * type, which shares the routing of a real key and nothing else. No input
+ * method sees it, so a client with a focused input context gets the KeyPress
+ * where real typing would give it a commit.
  *
  * This is what overcomes the macOS NSEvent-injection limitation: the synthetic
  * SDL_Event lives inside the libx11-compat process and never has to cross the
@@ -26,7 +31,6 @@
 #include "extension.h"
 #include "window.h"
 #include "events.h"
-#include "input-method.h"
 #include "replay-target.h"
 #include "util.h"
 
@@ -246,59 +250,12 @@ static Uint16 kmodForModifierKeycode(Display *display, unsigned int keycode)
  */
 static Uint16 fakeHeldMods = 0;
 
-/* A real keyboard emits SDL_TEXTINPUT alongside the keydown for a printable
- * key; the IM path turns that into the committed character, and when an IC owns
- * focus the bare keydown is suppressed in favor of it. XTest only fakes the
- * keydown, so without a companion text event the character would be lost under
- * a focused IC (and text widgets that read the commit see nothing). Emit it for
- * printable keys so synthetic typing reaches widgets the same way real typing
- * does.
- *
- * Only when an IC owns focus: that is the only case where the keydown is
- * suppressed, so it is the only case that needs the commit. With no focused IC
- * the raw keydown is delivered and looked up directly, so a text event would
- * just be dropped. Deliver to winId, the same target the keydown used.
- *
- * keycode is this layer's X keycode (the SDL keysym low byte), so it doubles as
- * the character for the printable ranges. SDL2 copies the text into the event
- * at push; SDL3 keeps the pointer, so the string must outlive the push. Hold
- * recent ones in a static ring sized well past the depth the serialized,
- * delay-paced replay ever leaves unprocessed.
+/* The key is posted as a user event of the library's own type, not as an
+ * SDL_KEYDOWN or SDL_KEYUP: the converter then needs no state to tell it from a
+ * host key, which an input method may own, and no text follows it. A client
+ * that types through XTest gets the key it asked for, as it does from a server
+ * whose XTest keyboard no input method reads.
  */
-static void pushFakeTextForKey(Display *display,
-                               Uint32 winId,
-                               unsigned int keycode)
-{
-    if (!inputMethodHasActiveTextInput())
-        return;
-    if (fakeHeldMods & (KMOD_CTRL | KMOD_ALT | KMOD_GUI))
-        return;
-    KeySym cp = NoSymbol;
-    XkbLookupKeySym(display, (KeyCode) keycode,
-                    convertModifierState(fakeHeldMods), NULL, &cp);
-    if (!((cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff)))
-        return;
-    enum { TEXT_RING_SLOTS = 64 };
-    static char ring[TEXT_RING_SLOTS][4];
-    static unsigned int ringIndex;
-    char *buf = ring[ringIndex++ % TEXT_RING_SLOTS];
-    int n = 0;
-    if (cp < 0x80) {
-        buf[n++] = (char) cp;
-    } else {
-        buf[n++] = (char) (0xc0 | (cp >> 6));
-        buf[n++] = (char) (0x80 | (cp & 0x3f));
-    }
-    buf[n] = '\0';
-    SDL_Event ev;
-    SDL_zero(ev);
-    ev.type = SDL_TEXTINPUT;
-    ev.text.timestamp = XC_NOW_EVENT_TS();
-    ev.text.windowID = winId;
-    XC_SET_TEXT_EVENT(ev, buf);
-    pushFakeEvent(display, &ev);
-}
-
 int XTestFakeKeyEvent(Display *display,
                       unsigned int keycode,
                       Bool is_press,
@@ -328,22 +285,13 @@ int XTestFakeKeyEvent(Display *display,
         return 0;
     }
     SDL_Event ev;
-    SDL_zero(ev);
-    ev.type = is_press ? SDL_KEYDOWN : SDL_KEYUP;
-    ev.key.timestamp = XC_NOW_EVENT_TS();
-    ev.key.windowID = winId;
-    XC_EVENT_SET_KEY_PRESSED(&ev, is_press);
-    XC_EVENT_SET_KEYMOD(&ev, fakeHeldMods);
     int sdlKeycode = sdlKeycodeForKeycode((KeyCode) keycode);
-    XC_EVENT_SET_KEYSYM(&ev, (SDL_Keycode) sdlKeycode);
-    XC_EVENT_SET_SCANCODE(&ev,
-                          SDL_GetScancodeFromKey((SDL_Keycode) sdlKeycode));
+    if (!makeInjectedKeyEvent(&ev, winId, (SDL_Keycode) sdlKeycode,
+                              fakeHeldMods, is_press))
+        return 0;
     int rc = pushFakeEvent(display, &ev);
-    if (rc) {
+    if (rc)
         fakeHeldMods = nextMods;
-        if (is_press)
-            pushFakeTextForKey(display, winId, keycode);
-    }
     return rc;
 }
 

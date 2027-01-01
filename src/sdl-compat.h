@@ -649,9 +649,10 @@ static inline void xc_StopTextInput(void)
 }
 
 /* SDL3 leaves queued text events in place when input stops. */
-static inline void xc_StopTextInputKeepingQueue(void)
+static inline bool xc_StopTextInputKeepingQueue(void)
 {
     xc_StopTextInput();
+    return true;
 }
 
 static inline void xc_StartTextInput(void)
@@ -666,6 +667,25 @@ static inline void xc_SetTextInputRect(const SDL_Rect *rect)
     SDL_Window *w = SDL_GetKeyboardFocus();
     if (w)
         SDL_SetTextInputArea(w, rect, 0);
+}
+
+/* Per-window forms for the text-input owner in input-method.c. They sit
+ * before the zero-argument SDL_StartTextInput/SDL_StopTextInput macros below,
+ * which would reject a one-argument call.
+ */
+static inline bool xc_StartTextInputOn(SDL_Window *w)
+{
+    return SDL_StartTextInput(w);
+}
+
+static inline void xc_StopTextInputOn(SDL_Window *w)
+{
+    SDL_StopTextInput(w);
+}
+
+static inline void xc_SetTextInputRectOn(SDL_Window *w, const SDL_Rect *rect)
+{
+    SDL_SetTextInputArea(w, rect, 0);
 }
 
 static inline void xc_ClearComposition(void)
@@ -809,6 +829,7 @@ static inline int xc_GetDesktopDisplayMode(int displayIndex,
 #define XC_EVENT_SET_KEYMOD(ev, v) ((ev)->key.mod = (v))
 #define XC_EVENT_SET_KEYSYM(ev, v) ((ev)->key.key = (v))
 #define XC_EVENT_SET_SCANCODE(ev, v) ((ev)->key.scancode = (v))
+#define XC_EVENT_SCANCODE(ev) ((ev)->key.scancode)
 #define XC_EVENT_SET_KEY_PRESSED(ev, p) ((ev)->key.down = (p))
 #define XC_EVENT_SET_BUTTON_PRESSED(ev, p) ((ev)->button.down = (p))
 #define XC_EVENT_TIME_MS(ts) ((Uint32) SDL_NS_TO_MS(ts))
@@ -871,6 +892,7 @@ static inline SDL_Renderer *xc_CreateRenderer(SDL_Window *win, Uint32 flags)
 #define XC_EVENT_SET_KEYMOD(ev, v) ((ev)->key.keysym.mod = (v))
 #define XC_EVENT_SET_KEYSYM(ev, v) ((ev)->key.keysym.sym = (v))
 #define XC_EVENT_SET_SCANCODE(ev, v) ((ev)->key.keysym.scancode = (v))
+#define XC_EVENT_SCANCODE(ev) ((ev)->key.keysym.scancode)
 #define XC_EVENT_SET_KEY_PRESSED(ev, p) \
     ((ev)->key.state = (p) ? SDL_PRESSED : SDL_RELEASED)
 #define XC_EVENT_SET_BUTTON_PRESSED(ev, p) \
@@ -920,15 +942,19 @@ static inline void xc_ClearComposition(void)
     SDL_ClearComposition();
 #endif
 }
-static inline void xc_StopTextInputKeepingQueue(void)
+static inline SDL_bool xc_StopTextInputKeepingQueue(void)
 {
     /* Stopping flushes queued text, so leave input running while some waits. */
-    if (!SDL_HasEvent(SDL_TEXTINPUT))
-        SDL_StopTextInput();
+    if (SDL_HasEvent(SDL_TEXTINPUT))
+        return SDL_FALSE;
+    SDL_StopTextInput();
+    return SDL_TRUE;
 }
 #else
 void xc_ClearComposition(void);
-void xc_StopTextInputKeepingQueue(void);
+
+/* False when it left text input running, to keep the queued text. */
+SDL_bool xc_StopTextInputKeepingQueue(void);
 #endif
 
 #endif /* LIBX11_COMPAT_SDL3 */

@@ -46,6 +46,24 @@
  */
 #define MAIN_DISPATCH_EVENT_CODE 7
 
+/* A key XTest injects, posted with the library's registered event type.
+ * user.windowID is the window it is for. user.data1 holds the SDL keycode and
+ * user.data2 the modifier mask, with INJECTED_KEY_PRESSED set for a press, each
+ * stored through uintptr_t. No host input method saw the key, so it is
+ * delivered as typed and never read as a host key.
+ */
+#define INJECTED_KEY_EVENT_CODE 8
+#define INJECTED_KEY_PRESSED 0x10000u
+
+/* Fill event with the injected key described above. Returns False when the
+ * library's event type could not be registered.
+ */
+Bool makeInjectedKeyEvent(SDL_Event *event,
+                          Uint32 windowId,
+                          SDL_Keycode key,
+                          Uint16 modifiers,
+                          Bool pressed);
+
 #define HAS_EVENT_MASK(window, mask) \
     ((GET_WINDOW_STRUCT(window)->eventMask & mask) == mask)
 
@@ -178,6 +196,11 @@ void libx11CompatSetOptionAsMeta(int sides);
  * run on the dummy driver, so they force it: 1 on, 0 off, -1 detect again.
  */
 void libx11CompatForceOptionPolicyForTest(int mode);
+
+/* Test hook: the X events the calling thread's last conversion queued behind
+ * its first and no retrieval path has read yet. Zero between conversions.
+ */
+int libx11CompatFollowingEventCountForTest(void);
 
 /* Event-queue hooks for a sibling shim that shares this Display. The owner hook
  * reports whether Xlib may still consume events; the cancel hook lets a pending

@@ -1,3 +1,4 @@
+#include <assert.h>
 #include <stdatomic.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -108,6 +109,11 @@ static SDL_mutex *wakeLock = NULL;
  *
  * Lock order (outermost first); acquire only left-to-right, never the reverse:
  *   LockDisplay > eventPipeGlobalLock > putBackEventsLock > wakeLock
+ * drainedKeydownsLock sits below LockDisplay and above SDL's own queue lock
+ * (and the SDL2 wrapper's native queue lock). The library never takes it while
+ * eventPipeGlobalLock, putBackEventsLock or wakeLock is held. Under it only
+ * SDL_PeepEvents runs, which calls no filter and no watcher. The wake
+ * accounting for what a drain took follows after it is released.
  * activePointerWindowLock is never held with the last two. wakeLock is a true
  * leaf: onSdlEvent takes it with SDL's watcher lock held, and a client
  * predicate, which runs under putBackEventsLock, can push an SDL event. So
@@ -330,6 +336,7 @@ void pumpEventsSafe(void)
         return;
     }
 
+    inputMethodSettleTextInput();
     SDL_PumpEvents();
 #ifdef __EMSCRIPTEN__
     drainBrowserDomQueue();
@@ -417,11 +424,72 @@ int convertEvent(Display *display,
                  XEvent *xEvent,
                  Bool freeInternalEvents);
 
+static void finishInputConversion(const SDL_Event *event, Bool counted);
+static void releaseUnconvertedInput(const SDL_Event *batch, int count);
+
 static COMPAT_THREAD_LOCAL int sdlPeepEventsXlibDrainDepth;
 
 int libx11CompatSdlPeepEventsIsXlibDrain(void)
 {
     return sdlPeepEventsXlibDrainDepth > 0;
+}
+
+/* Host keydowns a retrieval path took out of SDL's queue and has not converted
+ * yet, on any thread. With the keydowns still in SDL's queue these are the keys
+ * made under the text input state that runs now. Committed texts are counted
+ * the same way, for the wait after a method is closed.
+ *
+ * drainedKeydownsLock makes "in SDL's queue or counted here" hold at every
+ * moment the reader can look: the drain holds it across taking events out and
+ * raising the number, the reader across its peek and its read. Lowering needs
+ * no lock. It is a leaf: display lock, then this lock, then SDL's own queue
+ * lock. Nothing is called under it but SDL_PeepEvents.
+ */
+static SDL_mutex *drainedKeydownsLock = NULL;
+static atomic_int drainedKeydowns;
+static atomic_int drainedTexts;
+
+static void lockDrainedKeydowns(void)
+{
+    if (drainedKeydownsLock)
+        SDL_LockMutex(drainedKeydownsLock);
+}
+
+static void unlockDrainedKeydowns(void)
+{
+    if (drainedKeydownsLock)
+        SDL_UnlockMutex(drainedKeydownsLock);
+}
+
+static int countEventsOfType(const SDL_Event *events, int count, Uint32 type)
+{
+    int found = 0;
+    for (int i = 0; i < count; i++)
+        if (events[i].type == type)
+            found++;
+    return found;
+}
+
+static void countDrainedInput(const SDL_Event *events, int count)
+{
+    atomic_fetch_add(&drainedKeydowns,
+                     countEventsOfType(events, count, SDL_KEYDOWN));
+    atomic_fetch_add(&drainedTexts,
+                     countEventsOfType(events, count, SDL_TEXTINPUT));
+}
+
+/* Whether events of the type are in SDL's queue or drained and not converted.
+ * While the lock is held every one SDL has made is in one of the two. Only the
+ * main thread pumps host input, so on it the answer stays true; for another
+ * thread it covers the input made before the call.
+ */
+static Bool inputAwaitsConversion(Uint32 type, atomic_int *drainedOfType)
+{
+    lockDrainedKeydowns();
+    int drained = atomic_load(drainedOfType);
+    int queued = SDL_PeepEvents(NULL, 0, SDL_PEEKEVENT, type, type);
+    unlockDrainedKeydowns();
+    return drained > 0 || queued > 0;
 }
 
 /* Guards trackedDisplays, each Display's qlen, sdlWakes, pumpWakePending and
@@ -525,15 +593,20 @@ static void removeSdlWakes(int count)
         reconcileEventWakeups();
 }
 
-/* Take events out of SDL's queue for conversion. */
+/* Take events out of SDL's queue for conversion. Every retrieval path does it
+ * here, so the keydowns it now holds are counted as they leave the queue.
+ */
 static int takeSdlEvents(SDL_Event *events,
                          int count,
                          Uint32 minType,
                          Uint32 maxType)
 {
+    lockDrainedKeydowns();
     sdlPeepEventsXlibDrainDepth++;
     int taken = SDL_PeepEvents(events, count, SDL_GETEVENT, minType, maxType);
     sdlPeepEventsXlibDrainDepth--;
+    countDrainedInput(events, taken);
+    unlockDrainedKeydowns();
     if (taken > 0)
         removeSdlWakes(taken);
     return taken;
@@ -1507,6 +1580,94 @@ static Bool discardedSince(Display *display, unsigned int count)
     return discarded;
 }
 
+/* The X events the SDL event being converted makes after the one it returns,
+ * in the order the client must read them. Filled by a converter after its last
+ * callback, emptied by the retrieval path before it converts the next SDL
+ * event. The press of a typed commit is returned and its release follows here,
+ * so every retrieval path reads one conversion in order. Per reading thread:
+ * the X events of SDL event n are offered to that thread, or to its predicate,
+ * before any X event of SDL event n+1.
+ */
+enum { FOLLOWING_EVENT_SLOTS = 2 };
+static COMPAT_THREAD_LOCAL XEvent followingEvents[FOLLOWING_EVENT_SLOTS];
+static COMPAT_THREAD_LOCAL int followingEventCount;
+
+/* True when a conversion can still queue an event behind its first. Says so on
+ * stderr when it cannot, in every build: a caller that does not read what the
+ * conversions queue has a defect no other sign would show.
+ */
+static Bool followingSlotIsFree(void)
+{
+    if (followingEventCount < FOLLOWING_EVENT_SLOTS)
+        return True;
+    fprintf(stderr, "libx11-compat: no slot for a following event\n");
+    return False;
+}
+
+/** Queue an event the converter makes after the one it returns. It is
+ * addressed here, to the display that owns its window, as a converted event is.
+ */
+static void queueFollowingEvent(Display *display, const XEvent *event)
+{
+    if (!followingSlotIsFree())
+        return;
+    XEvent *slot = &followingEvents[followingEventCount++];
+    *slot = *event;
+    slot->xany.display = eventOwner(slot->type, slot->xany.window, display);
+}
+
+/** Hand out the oldest queued follower, tapped once, as a converted event is.
+ * Every consumer then treats it as tapped. False when none is left.
+ */
+static Bool takeFollowingEvent(XEvent *event)
+{
+    if (followingEventCount == 0)
+        return False;
+    *event = followingEvents[0];
+    followingEventCount--;
+    for (int i = 0; i < followingEventCount; i++)
+        followingEvents[i] = followingEvents[i + 1];
+    timelineTapXEvent(event);
+    return True;
+}
+
+/* A retrieval path leaves a conversion without reading its followers: they
+ * belong to an event that is dropped, so they are dropped with it.
+ */
+static void dropFollowingEvents(void)
+{
+    followingEventCount = 0;
+}
+
+/* Append what the last conversion queued behind its first event, each already
+ * tapped, to the put-back queue, in order.
+ */
+static void appendFollowingEvents(Display *display)
+{
+    XEvent following;
+    while (takeFollowingEvent(&following))
+        appendPutBackEventWithTap(display, &following, True);
+}
+
+/* Put what the last conversion queued behind its first event, each already
+ * tapped, in front of everything put back, in order. XNextEvent returns the
+ * first event itself, so its followers are the next to be read, before what a
+ * callback put back during the conversion.
+ */
+static void putFollowingEventsFirst(Display *display)
+{
+    XEvent following[FOLLOWING_EVENT_SLOTS];
+    int count = 0;
+    while (count < FOLLOWING_EVENT_SLOTS &&
+           takeFollowingEvent(&following[count]))
+        count++;
+    while (count-- > 0) {
+        Display *owner = following[count].xany.display;
+        enqueuePutBackEvent(isTrackedDisplay(owner) ? owner : display,
+                            &following[count], True, False);
+    }
+}
+
 static int convertDrainedEvent(Display *display,
                                SDL_Event *batch,
                                int count,
@@ -1528,11 +1689,31 @@ static int convertDrainedEvent(Display *display,
     int result = convertEventBehind(display, &event, converted, True,
                                     tail.events, tail.count);
     drainedEventTail = tail.previous;
+    finishInputConversion(&event, True);
     if (result == 0 && discardedSince(converted->xany.display, before)) {
         releaseDiscardedImCommit(converted);
+        dropFollowingEvents();
         return -1;
     }
     return result;
+}
+
+/** The next X event batch[index] converts to: the event itself, then what it
+ * queued behind itself. False when it has no more. The slot is claimed by the
+ * first conversion, so the second call for the same index falls through to the
+ * followers. The retrieval paths loop on this instead of calling
+ * convertDrainedEvent, so one SDL event is read in the order it made its
+ * events.
+ */
+static Bool nextEventOfDrained(Display *display,
+                               SDL_Event *batch,
+                               int count,
+                               int index,
+                               XEvent *converted)
+{
+    return takeFollowingEvent(converted) ||
+           convertDrainedEvent(display, batch, count, index, converted) == 0 ||
+           takeFollowingEvent(converted);
 }
 
 static void discardPreeditEvent(SDL_Event *event)
@@ -1564,9 +1745,10 @@ static void noteCompositionEvent(const SDL_Event *event,
                                  Bool *cleared,
                                  Bool *committed)
 {
-    /* Text still queued for another method says nothing about this one. */
-    XIM owner = inputMethodTextOwner(event);
-    if (owner && owner != method)
+    /* Text still queued for another method, or for one that was closed, says
+     * nothing about this one.
+     */
+    if (inputMethodTextOwner(event) != method)
         return;
     if (event->type == SDL_TEXTINPUT)
         *committed = True;
@@ -1604,6 +1786,48 @@ Bool inputMethodQueuedCommitEndsPreedit(XIM method)
     if (events != fixed)
         free(events);
     return cleared && committed;
+}
+
+Bool inputMethodKeydownAwaitsConversion(void)
+{
+    return inputAwaitsConversion(SDL_KEYDOWN, &drainedKeydowns);
+}
+
+Bool inputMethodTextAwaitsConversion(void)
+{
+    return inputAwaitsConversion(SDL_TEXTINPUT, &drainedTexts);
+}
+
+/** A host keydown has been converted. Lower the number when the keydown was
+ * taken out of SDL by a retrieval path, then let a text input change that
+ * waited for it apply. A user who types after a client stops text input finds
+ * it stopped once the last waiting key is read. A text is only counted: a
+ * change that waited for it applies before the next pump.
+ */
+static void finishInputConversion(const SDL_Event *event, Bool counted)
+{
+    if (event->type == SDL_TEXTINPUT && counted)
+        atomic_fetch_sub(&drainedTexts, 1);
+    if (event->type != SDL_KEYDOWN)
+        return;
+    if (counted)
+        atomic_fetch_sub(&drainedKeydowns, 1);
+    inputMethodSettleTextInput();
+}
+
+/** A retrieval path gives up a drained batch with input not converted. It is
+ * lost, so it no longer waits: lower the numbers for it and settle once. Slots
+ * already converted have another type.
+ */
+static void releaseUnconvertedInput(const SDL_Event *batch, int count)
+{
+    atomic_fetch_sub(&drainedTexts,
+                     countEventsOfType(batch, count, SDL_TEXTINPUT));
+    int lost = countEventsOfType(batch, count, SDL_KEYDOWN);
+    if (lost == 0)
+        return;
+    atomic_fetch_sub(&drainedKeydowns, lost);
+    inputMethodSettleTextInput();
 }
 
 void inputMethodDiscardQueuedPreedit(void)
@@ -1658,7 +1882,7 @@ static int drainSdlEventsToPutBack(Display *display)
 
     for (int i = 0; i < qlen; i++) {
         XEvent converted;
-        if (convertDrainedEvent(display, events, qlen, i, &converted) == 0)
+        while (nextEventOfDrained(display, events, qlen, i, &converted))
 
             /* convertEvent already ran its terminal timelineTapXEvent for these
              * events; mark them so popPutBackEvent does not tap a second time
@@ -2411,16 +2635,16 @@ void discardQueuedEventsForWindow(Display *display, Window window)
 
     for (int i = 0; i < qlen; i++) {
         XEvent converted;
-        if (convertDrainedEvent(display, events, qlen, i, &converted) != 0)
-            continue;
-        if (converted.xany.window == window) {
-            /* Discarded with the window: release any IM commit it carried so
-             * its entry does not linger until eviction.
-             */
-            releaseDiscardedImCommit(&converted);
-            continue;
+        while (nextEventOfDrained(display, events, qlen, i, &converted)) {
+            if (converted.xany.window == window) {
+                /* Discarded with the window: release any IM commit it carried
+                 * so its entry does not linger until eviction.
+                 */
+                releaseDiscardedImCommit(&converted);
+                continue;
+            }
+            appendPutBackEventWithTap(display, &converted, True);
         }
-        appendPutBackEventWithTap(display, &converted, True);
     }
     reconcileEventWakeups();
     free(events);
@@ -2560,6 +2784,7 @@ int initEventPipe(Display *display)
     SDL_AtomicLock(&eventPipeGlobalLock);
     if (!ensureNamedMutex(&wakeLock, "event wake") ||
         !ensureNamedMutex(&putBackEventsLock, "put-back events") ||
+        !ensureNamedMutex(&drainedKeydownsLock, "drained keydowns") ||
         !ensureNamedMutex(&activePointerWindowLock, "active-pointer-window")) {
         SDL_AtomicUnlock(&eventPipeGlobalLock);
         return -1;
@@ -2635,6 +2860,9 @@ void closeEventPipe(Display *display)
         libx11CompatStopLiveResizeObserver();
         SDL_AtomicSet(&pumpWakePending, 0);
         destroyMutexSlot(&putBackEventsLock);
+        destroyMutexSlot(&drainedKeydownsLock);
+        atomic_store(&drainedKeydowns, 0);
+        atomic_store(&drainedTexts, 0);
         destroyMutexSlot(&activePointerWindowLock);
     }
     SDL_AtomicUnlock(&eventPipeGlobalLock);
@@ -3019,10 +3247,6 @@ static long motionMaskForButtonState(unsigned int buttonState)
     return mask;
 }
 
-static char pendingAsciiRing[4];
-static unsigned pendingAsciiHead, pendingAsciiTail;
-static char committedAscii;
-
 /* An Alt chord on a text key (Option-f on macOS) reaches the shim as a keydown
  * with KMOD_ALT, and the platform also commits the composed character as
  * SDL_TEXTINPUT for the same press. Which of the two the client gets depends
@@ -3037,9 +3261,10 @@ static char committedAscii;
  *    Mod1Mask and the commit for the same press is dropped, which this flag
  *    does. It is set when the chord is delivered, consumed by the next
  *    SDL_TEXTINPUT, and cleared by the next key transition so a stale flag
- *    never eats later typing.
+ *    never eats later typing. Atomic because any client thread that reads
+ *    events can convert the key or the text.
  */
-static Bool altChordTextPending;
+static atomic_bool altChordTextPending;
 
 /* The sides of the Option key that act as Meta, a LIBX11_COMPAT_OPTION_META_*
  * mask. OPTION_META_UNSET until a client call or the environment decides.
@@ -3152,11 +3377,17 @@ void libx11CompatForceOptionPolicyForTest(int mode)
     optionPolicyForced = mode;
 }
 
-/* The Option policy (commit wins, or the Meta opt-in) is a macOS one: Cocoa is
- * the backend that commits composed text for an Option chord. Other backends
- * keep delivering the Alt chord as a KeyPress with Mod1Mask.
+int libx11CompatFollowingEventCountForTest(void)
+{
+    return followingEventCount;
+}
+
+/* Two rules are for macOS only. The Option policy (commit wins, or the Meta
+ * opt-in): Cocoa is the backend that commits composed text for an Option chord,
+ * and other backends keep delivering the Alt chord as a KeyPress with Mod1Mask.
+ * And the keypad, which has no Num Lock there.
  */
-static Bool optionPolicyApplies(void)
+static Bool hostIsCocoa(void)
 {
     if (optionPolicyForced >= 0)
         return optionPolicyForced != 0;
@@ -3185,25 +3416,14 @@ static Bool wasmTextInputPending;
 static char wasmTextInputChar;
 #endif
 
-static void clearPendingAsciiRing(void)
+/* A composition transition (SDL_TEXTEDITING) or an injected commit ends the
+ * state an Option chord or a wasm text-input token left for the next commit.
+ */
+static void clearTransientCommitState(void)
 {
-    pendingAsciiHead = pendingAsciiTail = 0;
-}
-
-static void clearCommittedAsciiRing(void)
-{
-    committedAscii = 0;
-}
-
-static void clearAsciiDedupRings(void)
-{
-    clearPendingAsciiRing();
-    clearCommittedAsciiRing();
     altChordTextPending = False;
 #ifdef __EMSCRIPTEN__
-    /* A composition transition (SDL_TEXTEDITING) or an injected commit resets
-     * the ascii dedup rings; retire the wasm text-input token with them.
-     * Otherwise a token left set by an earlier same-character event that saw no
+    /* Otherwise a token left set by an earlier same-character event that saw no
      * matching SDL_KEYUP would wrongly suppress a later legitimate one-char
      * commit.
      */
@@ -3211,55 +3431,72 @@ static void clearAsciiDedupRings(void)
 #endif
 }
 
-static void pushPendingAsciiChar(char c)
+/* The keys the input method took, by SDL scancode. A key it took gives the
+ * client its text at the commit, as a whole press and release, so the physical
+ * release of the same key is not delivered. SDL gives a keydown and its keyup
+ * the same scancode. Only host keys read or write it: an owned keydown that is
+ * not a repeat sets it, a raw keydown of the scancode clears it, an owned
+ * repeat leaves it as it is, and the keyup of a marked key is dropped and
+ * clears it.
+ *
+ * Any client thread that reads events converts keys, so the slots are atomic:
+ * a release is taken once. That does not order two threads that split one key
+ * between them. When the release is converted before its press, it is delivered
+ * and the slot stays set until the next event of the key. A client that reads
+ * keys on several threads has no order between them on X11 either.
+ */
+enum { SCANCODE_SLOTS = 512 };
+static atomic_uchar ownedKeys[SCANCODE_SLOTS];
+
+/* The slot of the event's key, or -1 when it has no scancode. */
+static int ownedKeySlot(const SDL_Event *event)
 {
-    unsigned next = (pendingAsciiTail + 1) % 4;
-    if (next != pendingAsciiHead) {
-        pendingAsciiRing[pendingAsciiTail] = c;
-        pendingAsciiTail = next;
+    int scancode = (int) XC_EVENT_SCANCODE(event);
+    return scancode > 0 && scancode < SCANCODE_SLOTS ? scancode : -1;
+}
+
+static void setKeyOwned(const SDL_Event *event, Bool owned)
+{
+    int slot = ownedKeySlot(event);
+    if (slot >= 0)
+        atomic_store(&ownedKeys[slot], owned ? 1 : 0);
+}
+
+/* True once for the release of a key the input method took. */
+static Bool takeOwnedKeyRelease(const SDL_Event *event)
+{
+    int slot = ownedKeySlot(event);
+    return slot >= 0 && atomic_exchange(&ownedKeys[slot], 0) != 0;
+}
+
+/* The one ASCII character a commit carries, or 0 for any other text. */
+static char singleAsciiChar(const char *text)
+{
+    unsigned char c = (unsigned char) text[0];
+    return c >= XK_space && c <= XK_asciitilde && !text[1] ? (char) c : '\0';
+}
+
+/* The keycode and state of the key that types @c on this layer's keymap:
+ * ShiftMask when the character is on the shifted level. False when no key
+ * does.
+ */
+static Bool keyThatTypesAscii(Display *display,
+                              char c,
+                              KeyCode *keycode,
+                              unsigned int *state)
+{
+    KeySym wanted = (KeySym) (unsigned char) c;
+    *keycode = XKeysymToKeycode(display, wanted);
+    if (!*keycode)
+        return False;
+    for (unsigned int level = 0; level < 2; level++) {
+        KeySym got = NoSymbol;
+        *state = level ? ShiftMask : 0;
+        XkbLookupKeySym(display, *keycode, *state, NULL, &got);
+        if (got == wanted)
+            return True;
     }
-}
-
-static Bool popMatchingPendingAsciiChar(char c)
-{
-    if (pendingAsciiHead == pendingAsciiTail || !c)
-        return False;
-    if (pendingAsciiRing[pendingAsciiHead] != c)
-        return False;
-    pendingAsciiHead = (pendingAsciiHead + 1) % 4;
-    return True;
-}
-
-static void pushCommittedAsciiChar(char c)
-{
-    committedAscii = c;
-}
-
-static Bool popMatchingCommittedAsciiChar(char c)
-{
-    if (!committedAscii || !c)
-        return False;
-    if (committedAscii != c) {
-        committedAscii = 0;
-        return False;
-    }
-    committedAscii = 0;
-    return True;
-}
-
-static char asciiTextForKeydown(Display *display, const SDL_Event *event)
-{
-    SDL_Keycode keycode = XC_EVENT_KEYSYM(event);
-    unsigned int state = convertModifierState(XC_EVENT_KEYMOD(event));
-    if (keycode >= SDLK_a && keycode <= SDLK_z) {
-        Bool upper = !!(state & ShiftMask) != !!(state & LockMask);
-        return upper ? (char) ('A' + keycode - SDLK_a) : (char) keycode;
-    }
-    KeySym keysym = NoSymbol;
-    if (XkbLookupKeySym(display, (KeyCode) keycode, state, NULL, &keysym) &&
-        keysym >= XK_space && keysym <= XK_asciitilde)
-        return (char) keysym;
-    return '\0';
+    return False;
 }
 
 #ifdef __EMSCRIPTEN__
@@ -3359,7 +3596,7 @@ void libx11CompatInjectTextInput(const char *text)
     SDL_Window *focus = SDL_GetKeyboardFocus();
     Uint32 windowID = focus ? SDL_GetWindowID(focus) : 0;
     wasmTextInputPending = False;
-    clearAsciiDedupRings();
+    clearTransientCommitState();
     while (*text) {
         char chunk[SDL_TEXTINPUTEVENT_TEXT_SIZE];
         size_t len = 0;
@@ -3384,9 +3621,16 @@ void libx11CompatInjectTextInput(const char *text)
     wakeEventPipeForExternalEvent(NULL);
 }
 
+/* scancode is the physical key, which tells keys held at once apart. When the
+ * browser does not name it (an on-screen keyboard) pass 0, and SDL's own table
+ * gives the key. A character that is not in that table then stays without one,
+ * and the release of its key reaches the client even when its text did.
+ */
 EMSCRIPTEN_KEEPALIVE
-void libx11CompatInjectKey(int keycode, int down, int modifiers)
+void libx11CompatInjectKey(int keycode, int down, int modifiers, int scancode)
 {
+    if (scancode == SDL_SCANCODE_UNKNOWN)
+        scancode = SDL_GetScancodeFromKey((SDL_Keycode) keycode);
     SDL_Event event;
     SDL_zero(event);
     event.type = down ? SDL_KEYDOWN : SDL_KEYUP;
@@ -3395,7 +3639,7 @@ void libx11CompatInjectKey(int keycode, int down, int modifiers)
         event.key.windowID = SDL_GetWindowID(focus);
     XC_EVENT_SET_KEYSYM(&event, (SDL_Keycode) keycode);
     XC_EVENT_SET_KEYMOD(&event, (SDL_Keymod) modifiers);
-    XC_EVENT_SET_SCANCODE(&event, SDL_SCANCODE_UNKNOWN);
+    XC_EVENT_SET_SCANCODE(&event, (SDL_Scancode) scancode);
     XC_EVENT_SET_KEY_PRESSED(&event, down);
     SDL_PushEvent(&event);
     wakeEventPipeForExternalEvent(NULL);
@@ -3458,7 +3702,7 @@ static void drainBrowserDomQueue(void)
         if (item[0] == 1)
             wasmInjectMouseEvent(item[1], item[2], item[3], item[4]);
         else if (item[0] == 2)
-            libx11CompatInjectKey(item[1], item[2], item[3]);
+            libx11CompatInjectKey(item[1], item[2], item[3], item[4]);
         else if (item[0] == 3)
             wasmInjectWheelEvent(item[1], item[2], item[3]);
     }
@@ -3478,8 +3722,27 @@ void libx11CompatInjectMouse(int kind, int x, int y, int button)
 
 #endif
 
-static Bool shouldSuppressIMTextKeydown(Display *display,
-                                        const SDL_Event *event,
+/* True for a text key that host text input made text for: the focused input
+ * method owns it, the client gets its text from the commit and never the key.
+ * A key with Ctrl, Alt or Cmd held is a shortcut and goes to the client as
+ * typed. The text input state the key was generated under is the state now,
+ * because it changes only while no keydown waits.
+ *
+ * This relies on the host: while text input runs on a window, SDL sends an
+ * SDL_TEXTINPUT for every plain text key typed in it. A host that reports text
+ * input running and sends no text makes such keys dead (the dummy video driver
+ * does; the tests send the text themselves).
+ */
+static Bool keydownBelongsToInputMethod(const SDL_Event *event,
+                                        Bool textKey,
+                                        SDL_Keymod modifiers)
+{
+    if (!textKey || (modifiers & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)))
+        return False;
+    return inputMethodOwnsKeysOf(event->key.windowID);
+}
+
+static Bool shouldSuppressIMTextKeydown(const SDL_Event *event,
                                         const SDL_Event *behind,
                                         int behindCount)
 {
@@ -3515,11 +3778,20 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
     case SDLK_KP_7:
     case SDLK_KP_8:
     case SDLK_KP_9:
+    case SDLK_KP_PERIOD:
+        /* With Num Lock off they are End, Delete and the like, and the host
+         * makes no text, but SDL keeps the keycode. macOS has no Num Lock:
+         * there the text already queued says the key typed a digit. Elsewhere
+         * that text can be another key's, such as a composition that ends when
+         * End moves the caret.
+         */
+        textKey = (modifiers & KMOD_NUM) ||
+                  (hostIsCocoa() && textCommitIsQueued(behind, behindCount));
+        break;
     case SDLK_KP_DIVIDE:
     case SDLK_KP_MULTIPLY:
     case SDLK_KP_MINUS:
     case SDLK_KP_PLUS:
-    case SDLK_KP_PERIOD:
     case SDLK_KP_EQUALS:
     case SDLK_KP_COMMA:
     case SDLK_KP_EQUALSAS400:
@@ -3555,7 +3827,7 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
      * ordinary characters on the Option layer stay reachable. With no commit
      * queued the chord is delivered as before.
      */
-    if (optionPolicyApplies() && textKey && (modifiers & KMOD_ALT) &&
+    if (hostIsCocoa() && textKey && (modifiers & KMOD_ALT) &&
         !(modifiers & (KMOD_CTRL | KMOD_GUI)) && inputMethodTextOwner(event)) {
         if (optionKeyActsAsMeta(modifiers))
             altChordTextPending = True;
@@ -3565,33 +3837,27 @@ static Bool shouldSuppressIMTextKeydown(Display *display,
 #ifdef __EMSCRIPTEN__
     Bool wasmComposing =
         emscripten_run_script_int("!!window.__libx11CompatComposing");
-    if (!(modifiers & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) && textKey) {
-        if (wasmComposing)
-            return True;
-        if (inputMethodHasActiveTextInput())
-            return True;
-    }
-#endif
-    if (!(modifiers & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) && textKey) {
-        char committedAscii = asciiTextForKeydown(display, event);
-        /* A commit left over from an IC that lost focus must not take a later
-         * key, which no method is waiting for.
-         */
-        if (!inputMethodTextOwner(event))
-            clearCommittedAsciiRing();
-        else if (popMatchingCommittedAsciiChar(committedAscii))
-            return True;
-    }
-
-    if (!inputMethodTextOwner(event) ||
-        (modifiers & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) || !textKey)
-        return False;
-    if (keycode < XK_space || keycode > XK_asciitilde)
+    if (!(modifiers & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) && textKey &&
+        wasmComposing)
         return True;
-    char ascii = asciiTextForKeydown(display, event);
-    if (ascii)
-        pushPendingAsciiChar(ascii);
-    return ascii == '\0';
+#endif
+    return keydownBelongsToInputMethod(event, textKey, modifiers);
+}
+
+/* True when the input method takes the key, so the client does not get it. The
+ * one place that notes it for the key's release: whatever the reason a press
+ * was not delivered, its release is not either. A repeat of a key the client
+ * holds raw, pressed before text input started, does not make the key owned:
+ * its press was never taken, so its release must still be delivered.
+ */
+static Bool inputMethodTakesKeydown(const SDL_Event *event,
+                                    const SDL_Event *behind,
+                                    int behindCount)
+{
+    Bool taken = shouldSuppressIMTextKeydown(event, behind, behindCount);
+    if (!taken || !event->key.repeat)
+        setKeyOwned(event, taken);
+    return taken;
 }
 
 static Window resolveKeyboardFocusWindow(Display *display)
@@ -4024,6 +4290,201 @@ static Bool convertMouseButtonEvent(Display *display,
     return True;
 }
 
+/** Route a key event and fill the fields that depend on where it goes.
+ *
+ * Every key the client gets, a key from the host, a key XTest injects or the
+ * key that types a commit, goes through here, so a grab, an explicit focus or a
+ * child under the pointer treats all alike. The caller has filled the standard
+ * values and
+ * root, state and keycode. Returns False when no window takes the key.
+ */
+static Bool routeKeyEvent(Display *display,
+                          XEvent *xEvent,
+                          int type,
+                          Uint32 sdlWindowId,
+                          Time timeMs,
+                          Window *eventWindowOut)
+{
+    Window eventWindow = None;
+    Window sdlKeyWindow = getWindowFromId(sdlWindowId);
+
+    /* Route priority for key events:
+     * 1. Active XGrabKeyboard. With owner_events=True, real X first tries
+     *    ordinary focus delivery for this client; Motif menus depend on
+     *    that after moving focus into a posted pulldown.
+     * 2. Passive XGrabKey match (Motif accelerators)
+     * 3. The keyboard-focus window
+     * 4. The event's root window as a last resort.
+     */
+    Window keyboardGrabWindow = getGrabbedKeyboardWindow();
+    Window passiveGrabWindow =
+        findKeyGrabWindow((int) xEvent->xkey.keycode, xEvent->xkey.state);
+    if (keyboardGrabWindow != None) {
+        if (getKeyboardGrabOwnerEvents())
+            eventWindow = resolveKeyboardFocusWindow(display);
+        if (eventWindow == None)
+            eventWindow = keyboardGrabWindow;
+    } else if (passiveGrabWindow != None) {
+        eventWindow = passiveGrabWindow;
+    } else {
+        eventWindow = resolveKeyboardFocusWindow(display);
+        eventWindow = eventWindow == None ? xEvent->xkey.root : eventWindow;
+    }
+
+    int pointerX = 0, pointerY = 0;
+
+    /* Injected/replay coordinates are already X11 physical pixels; only
+     * real SDL_GetMouseState points need scaling. Mirrors the
+     * button/motion/wheel synthetic handling; scaling twice would double
+     * the reported x/y on a promoted Retina window.
+     */
+    if (!replayTargetReadPointer(&pointerX, &pointerY)) {
+        SDL_GetMouseState(&pointerX, &pointerY);
+        scaleSdlPointToPixels(sdlKeyWindow, pointerX, pointerY, &pointerX,
+                              &pointerY);
+    }
+    translateSdlPointToRoot(display, sdlKeyWindow, pointerX, pointerY,
+                            &xEvent->xkey.x_root, &xEvent->xkey.y_root);
+    PointerHit keyHit =
+        resolvePointerHit(xEvent->xkey.root, sdlKeyWindow, xEvent->xkey.x_root,
+                          xEvent->xkey.y_root, False);
+    Bool useFocus = keyboardGrabWindow != None
+                        ? eventWindow != keyboardGrabWindow
+                        : passiveGrabWindow == None;
+    long keyMask = type == KeyPress ? KeyPressMask : KeyReleaseMask;
+    Bool blocked = False;
+    Window child =
+        useFocus
+            ? keySourceChild(eventWindow, keyHit.deepest, keyMask, &blocked)
+            : directChildFromDeepest(eventWindow, keyHit.deepest);
+    if (blocked) {
+        if (keyboardGrabWindow != None) {
+            eventWindow = keyboardGrabWindow;
+            child = directChildFromDeepest(eventWindow, keyHit.deepest);
+            blocked = False;
+        } else if (getKeyboardFocusKind() != FocusKindWindow ||
+                   !windowSelectsAny(eventWindow, keyMask)) {
+            return False;
+        } else {
+            /* An explicit focus still receives the key directly. */
+            child = None;
+        }
+    }
+    xEvent->xkey.window = eventWindow;
+    xEvent->xkey.time = timeMs;
+    translateRootPointToWindow(display, SCREEN_WINDOW, eventWindow,
+                               xEvent->xkey.x_root, xEvent->xkey.y_root,
+                               &xEvent->xkey.x, &xEvent->xkey.y);
+    if (child == None && !blocked)
+        child = getDirectChildContainingPoint(eventWindow, xEvent->xkey.x,
+                                              xEvent->xkey.y);
+    xEvent->xkey.subwindow = child;
+    xEvent->xkey.same_screen = True;
+    *eventWindowOut = eventWindow;
+    return True;
+}
+
+/* The key press and release that type a one-character ASCII commit, and
+ * whether each found a window to go to.
+ */
+typedef struct {
+    XEvent press;
+    XEvent release;
+    Bool pressRouted;
+    Bool releaseRouted;
+} AsciiCommitKeys;
+
+/** Route the press and the release of a commit's keys like raw keys: by grab,
+ * focus and the child under the pointer. The press by KeyPressMask, the
+ * release as a raw release is, by KeyReleaseMask.
+ */
+static void routeAsciiCommitKeys(Display *display,
+                                 const SDL_Event *textEvent,
+                                 AsciiCommitKeys *keys)
+{
+    Uint32 windowId = textEvent->text.windowID;
+    Time timeMs = XC_EVENT_TIME_MS(textEvent->text.timestamp);
+    Window window = None;
+    keys->pressRouted = routeKeyEvent(display, &keys->press, KeyPress, windowId,
+                                      timeMs, &window);
+    keys->releaseRouted = routeKeyEvent(display, &keys->release, KeyRelease,
+                                        windowId, timeMs, &window);
+}
+
+/** Build the key press and release that type c on this layer's keymap, and
+ * route them now, before the commit's preedit callback runs: that callback may
+ * move focus on, and the client must get the keys in the window the text was
+ * typed in. Returns False when no key types c: the commit then goes out in the
+ * commit form.
+ */
+static Bool prepareAsciiCommitKeys(Display *display,
+                                   const SDL_Event *textEvent,
+                                   char c,
+                                   Bool sendEvent,
+                                   unsigned long serial,
+                                   AsciiCommitKeys *keys)
+{
+    KeyCode keycode;
+    unsigned int state;
+    if (!keyThatTypesAscii(display, c, &keycode, &state))
+        return False;
+    memset(keys, 0, sizeof(*keys));
+    keys->press.xkey.type = KeyPress;
+    keys->press.xkey.serial = serial;
+    keys->press.xkey.send_event = sendEvent;
+    keys->press.xkey.display = display;
+    keys->press.xkey.root = SCREEN_WINDOW;
+    keys->press.xkey.state = state;
+    keys->press.xkey.keycode = keycode;
+    keys->release = keys->press;
+    keys->release.xkey.type = KeyRelease;
+    routeAsciiCommitKeys(display, textEvent, keys);
+    return True;
+}
+
+/* True when the commit's callback destroyed a window a key was routed to. */
+static Bool asciiCommitWindowGone(const AsciiCommitKeys *keys)
+{
+    Window pressWindow = keys->press.xkey.window;
+    Window releaseWindow = keys->release.xkey.window;
+    Bool pressGone = keys->pressRouted && pressWindow != SCREEN_WINDOW &&
+                     !IS_TYPE(pressWindow, WINDOW);
+    Bool releaseGone = keys->releaseRouted && releaseWindow != SCREEN_WINDOW &&
+                       !IS_TYPE(releaseWindow, WINDOW);
+    return pressGone || releaseGone;
+}
+
+/** Deliver a one-character ASCII commit as the key press and release that type
+ * it, once the commit's callback has run.
+ *
+ * A client that binds plain letters by keysym (Tk, Xt translations) keeps
+ * working while a context is focused, as it does with a real input method that
+ * hands back a key it does not take. The text is read from the keymap, so the
+ * commit id is consumed. The press is the event the converter returns and the
+ * release follows it, so every retrieval path reads them in the order typed.
+ * Keys routed to a window the callback destroyed are routed again. Returns
+ * False when no window takes the press: the commit is then still there to go
+ * out in the commit form, which always finds a window.
+ */
+static Bool finishAsciiCommitKeys(Display *display,
+                                  const SDL_Event *textEvent,
+                                  AsciiCommitKeys *keys,
+                                  unsigned long commitId,
+                                  XEvent *xEvent,
+                                  Window *eventWindowOut)
+{
+    if (asciiCommitWindowGone(keys))
+        routeAsciiCommitKeys(display, textEvent, keys);
+    if (!keys->pressRouted)
+        return False;
+    inputMethodConsumePendingText(commitId);
+    *xEvent = keys->press;
+    *eventWindowOut = keys->press.xkey.window;
+    if (keys->releaseRouted)
+        queueFollowingEvent(display, &keys->release);
+    return True;
+}
+
 /* SDL_TEXTINPUT carries committed IM text. It becomes a synthetic KeyPress
  * carrying the commit id so XmbLookupString can pair the text with the key
  * event.
@@ -4052,19 +4513,26 @@ static Bool convertTextInputEvent(Display *display,
             altChordTextPending = False;
             return False;
         }
-        if (!incomingText[1] && popMatchingPendingAsciiChar(incomingText[0]))
-            return False;
-        clearPendingAsciiRing();
-        if (!incomingText[1])
-            pushCommittedAsciiChar(incomingText[0]);
-        else
-            clearCommittedAsciiRing();
         type = KeyPress;
         FILL_STANDARD_VALUES(xkey);
 
         char *text = strdup(incomingText);
         if (!text)
             return False;
+
+        /* One ASCII character is the key that types it, not a commit. Its keys
+         * are routed now, with the commit form's window below, because the
+         * commit's preedit callback may move focus on to the next field. With
+         * no slot for the release it goes out in the commit form, which needs
+         * none: the letter is never lost.
+         */
+        AsciiCommitKeys keys;
+        Bool keyForm = False;
+        char ascii = singleAsciiChar(incomingText);
+        if (ascii && followingSlotIsFree())
+            keyForm = prepareAsciiCommitKeys(display, sdlEvent, ascii,
+                                             sendEvent, serial, &keys);
+
         /* Route the commit like a real key: an active keyboard grab wins over
          * the focus window so IM text composed during a modal grab still
          * reaches the grab holder. Chosen before the commit, whose preedit
@@ -4072,14 +4540,20 @@ static Bool convertTextInputEvent(Display *display,
          */
         Window imGrabWindow = getGrabbedKeyboardWindow();
         eventWindow = imGrabWindow != None ? imGrabWindow : getKeyboardFocus();
-        unsigned long commitId =
-            inputMethodCommitText(text, inputMethodTextOwner(sdlEvent));
+        unsigned long commitId = inputMethodCommitText(text, sdlEvent, keyForm);
 
         /* A preedit-done callback may close the owner before we can deliver the
          * event. Only publish a synthetic KeyPress for a live commit.
          */
         if (commitId == 0)
             return False;
+        if (keyForm && finishAsciiCommitKeys(display, sdlEvent, &keys, commitId,
+                                             xEvent, &eventWindow)) {
+            *eventWindowOut = eventWindow;
+            *typeOut = KeyPress;
+            return True;
+        }
+        inputMethodKeepPendingText(commitId);
 
         /* That callback may also have destroyed the window. */
         if (eventWindow != None && eventWindow != SCREEN_WINDOW &&
@@ -4653,6 +5127,7 @@ static Bool convertWindowEvent(Display *display,
                  !isParent(eventWindow, currentFocus)))
                 syncKeyboardFocusFromHost(eventWindow);
         }
+        inputMethodStartTextInputOnFocus(sdlEvent->window.windowID);
         /* fallthrough */
     case SDL_WINDOWEVENT_FOCUS_LOST:
         if (XC_WINDOW_SUBEVENT(sdlEvent) == SDL_WINDOWEVENT_FOCUS_LOST) {
@@ -4701,13 +5176,106 @@ static Bool convertWindowEvent(Display *display,
     return True;
 }
 
+/** Fill a key event from an SDL key and route it.
+ *
+ * Sets the root, the modifier state and the keycode the layer gives the SDL
+ * key, then routes the event like every other key. A host key and a key XTest
+ * injects share this and nothing else.
+ */
+static Bool fillAndRouteKey(Display *display,
+                            XEvent *xEvent,
+                            int type,
+                            SDL_Keycode key,
+                            Uint16 modifiers,
+                            Uint32 sdlWindowId,
+                            Time timeMs,
+                            Window *eventWindowOut)
+{
+    xEvent->xkey.root = SCREEN_WINDOW;
+    xEvent->xkey.state = convertModifierState(modifiers);
+    xEvent->xkey.keycode = keycodeForSdlKeycode(key);
+    return routeKeyEvent(display, xEvent, type, sdlWindowId, timeMs,
+                         eventWindowOut);
+}
+
+Bool makeInjectedKeyEvent(SDL_Event *event,
+                          Uint32 windowId,
+                          SDL_Keycode key,
+                          Uint16 modifiers,
+                          Bool pressed)
+{
+    Uint32 type = getInternalEventType();
+    if (type == (Uint32) -1)
+        return False;
+    Uint32 mask = modifiers;
+    if (pressed)
+        mask |= INJECTED_KEY_PRESSED;
+    SDL_zero(*event);
+    event->type = type;
+    event->user.timestamp = XC_NOW_EVENT_TS();
+    event->user.windowID = windowId;
+    event->user.code = INJECTED_KEY_EVENT_CODE;
+    event->user.data1 = (void *) (uintptr_t) (Uint32) key;
+    event->user.data2 = (void *) (uintptr_t) mask;
+    return True;
+}
+
+/** True for the event makeInjectedKeyEvent made. The type is checked as well
+ * as the code: a client that also uses SDL and posts a user event of its own
+ * with this code must not become a key.
+ */
+static Bool isInjectedKeyEvent(const SDL_Event *event)
+{
+    return event->type == getInternalEventType() &&
+           event->user.code == INJECTED_KEY_EVENT_CODE;
+}
+
+/** Make the key press or release an XTest client injected, routed like a host
+ * key. The event never passes the host key rules (input method ownership,
+ * release marks, Return under a preedit): no host input method saw it, so the
+ * client gets it as typed. Returns False when no window takes it.
+ */
+static Bool convertInjectedKeyEvent(Display *display,
+                                    const SDL_Event *sdlEvent,
+                                    XEvent *xEvent,
+                                    Window *eventWindowOut,
+                                    Bool sendEvent,
+                                    unsigned long serial,
+                                    int *typeOut)
+{
+    Uint32 key = (Uint32) (uintptr_t) sdlEvent->user.data1;
+    Uint32 mask = (Uint32) (uintptr_t) sdlEvent->user.data2;
+    Bool pressed = (mask & INJECTED_KEY_PRESSED) != 0;
+    int type = KeyRelease;
+    if (pressed)
+        type = KeyPress;
+    Uint16 modifiers = (Uint16) (mask & ~INJECTED_KEY_PRESSED);
+    FILL_STANDARD_VALUES(xkey);
+    *typeOut = type;
+    return fillAndRouteKey(display, xEvent, type, (SDL_Keycode) key, modifiers,
+                           sdlEvent->user.windowID,
+                           XC_EVENT_TIME_MS(sdlEvent->user.timestamp),
+                           eventWindowOut);
+}
+
 int convertEvent(Display *display,
                  SDL_Event *sdlEvent,
                  XEvent *xEvent,
                  Bool freeInternalEvents)
 {
-    return convertEventBehind(display, sdlEvent, xEvent, freeInternalEvents,
-                              NULL, 0);
+    int result = convertEventBehind(display, sdlEvent, xEvent,
+                                    freeInternalEvents, NULL, 0);
+
+    /* Callers of this wrapper took the event out of SDL themselves, so it is
+     * not in the number. What the conversion made after its event goes behind
+     * it in the put-back queue.
+     */
+    finishInputConversion(sdlEvent, False);
+    if (result == 0)
+        appendFollowingEvents(display);
+    else
+        dropFollowingEvents();
+    return result;
 }
 
 /* convertEvent for an event whose followers are already out of SDL's queue:
@@ -4723,6 +5291,13 @@ int convertEventBehind(Display *display,
                        const SDL_Event *behind,
                        int behindCount)
 {
+#ifdef DEBUG_LIBX11_COMPAT
+    /* The retrieval path read what the last conversion queued. A nested
+     * conversion meets an empty list, because the outer converter queues last.
+     */
+    assert(followingEventCount == 0);
+#endif
+
     /* Posted events were addressed when they were posted, while their window
      * still existed. SDL's own are addressed here.
      */
@@ -4760,8 +5335,14 @@ static int convertSdlEvent(Display *display,
         if (shouldSuppressDuplicateWasmKeydown(sdlEvent))
             return -1;
 #endif
-        if (shouldSuppressIMTextKeydown(display, sdlEvent, behind, behindCount))
+        if (inputMethodTakesKeydown(sdlEvent, behind, behindCount))
             return -1;
+        /* The key proves its window holds the host keyboard focus even when
+         * SDL sent no focus event for it, so a context still waiting for text
+         * input starts it now. This key was decided before the start and is
+         * delivered as typed.
+         */
+        inputMethodStartTextInputOnKey(sdlEvent->key.windowID);
         type = KeyPress;
         LOG("SDL_KEYDOWN for winId %d\n", sdlEvent->key.windowID);
     case SDL_KEYUP:
@@ -4771,88 +5352,20 @@ static int convertSdlEvent(Display *display,
 #endif
             altChordTextPending = False;
             LOG("SDL_KEYUP for winId %d\n", sdlEvent->key.windowID);
+
+            /* The client got this key as a whole press and release with its
+             * text, or will get it with the commit still to come.
+             */
+            if (takeOwnedKeyRelease(sdlEvent))
+                return -1;
             type = KeyRelease;
         }
         FILL_STANDARD_VALUES(xkey);
-        Window sdlKeyWindow = getWindowFromId(sdlEvent->key.windowID);
-        xEvent->xkey.root = SCREEN_WINDOW;
-        xEvent->xkey.state = convertModifierState(XC_EVENT_KEYMOD(sdlEvent));
-
-        xEvent->xkey.keycode = keycodeForSdlKeycode(XC_EVENT_KEYSYM(sdlEvent));
-
-        /* Route priority for key events:
-         * 1. Active XGrabKeyboard. With owner_events=True, real X first tries
-         *    ordinary focus delivery for this client; Motif menus depend on
-         *    that after moving focus into a posted pulldown.
-         * 2. Passive XGrabKey match (Motif accelerators)
-         * 3. The keyboard-focus window
-         * 4. The event's root window as a last resort.
-         */
-        Window keyboardGrabWindow = getGrabbedKeyboardWindow();
-        Window passiveGrabWindow =
-            findKeyGrabWindow((int) xEvent->xkey.keycode, xEvent->xkey.state);
-        if (keyboardGrabWindow != None) {
-            if (getKeyboardGrabOwnerEvents())
-                eventWindow = resolveKeyboardFocusWindow(display);
-            if (eventWindow == None)
-                eventWindow = keyboardGrabWindow;
-        } else if (passiveGrabWindow != None) {
-            eventWindow = passiveGrabWindow;
-        } else {
-            eventWindow = resolveKeyboardFocusWindow(display);
-            eventWindow = eventWindow == None ? xEvent->xkey.root : eventWindow;
-        }
-
-        int pointerX = 0, pointerY = 0;
-
-        /* Injected/replay coordinates are already X11 physical pixels; only
-         * real SDL_GetMouseState points need scaling. Mirrors the
-         * button/motion/wheel synthetic handling; scaling twice would double
-         * the reported x/y on a promoted Retina window.
-         */
-        if (!replayTargetReadPointer(&pointerX, &pointerY)) {
-            SDL_GetMouseState(&pointerX, &pointerY);
-            scaleSdlPointToPixels(sdlKeyWindow, pointerX, pointerY, &pointerX,
-                                  &pointerY);
-        }
-        translateSdlPointToRoot(display, sdlKeyWindow, pointerX, pointerY,
-                                &xEvent->xkey.x_root, &xEvent->xkey.y_root);
-        PointerHit keyHit =
-            resolvePointerHit(xEvent->xkey.root, sdlKeyWindow,
-                              xEvent->xkey.x_root, xEvent->xkey.y_root, False);
-        Bool useFocus = keyboardGrabWindow != None
-                            ? eventWindow != keyboardGrabWindow
-                            : passiveGrabWindow == None;
-        long keyMask = type == KeyPress ? KeyPressMask : KeyReleaseMask;
-        Bool blocked = False;
-        Window child =
-            useFocus
-                ? keySourceChild(eventWindow, keyHit.deepest, keyMask, &blocked)
-                : directChildFromDeepest(eventWindow, keyHit.deepest);
-        if (blocked) {
-            if (keyboardGrabWindow != None) {
-                eventWindow = keyboardGrabWindow;
-                child = directChildFromDeepest(eventWindow, keyHit.deepest);
-                blocked = False;
-            } else if (getKeyboardFocusKind() != FocusKindWindow ||
-                       !windowSelectsAny(eventWindow, keyMask)) {
-                return -1;
-            } else {
-                /* An explicit focus still receives the key directly. */
-                child = None;
-            }
-        }
-        xEvent->xkey.window = eventWindow;
-        xEvent->xkey.time = XC_EVENT_TIME_MS(sdlEvent->key.timestamp);
-        translateRootPointToWindow(display, SCREEN_WINDOW, eventWindow,
-                                   xEvent->xkey.x_root, xEvent->xkey.y_root,
-                                   &xEvent->xkey.x, &xEvent->xkey.y);
-        if (child == None && !blocked)
-            child = getDirectChildContainingPoint(eventWindow, xEvent->xkey.x,
-                                                  xEvent->xkey.y);
-        xEvent->xkey.subwindow = child;
-        // xEvent->xkey.keycode = (unsigned int) sdlEvent->key.keysym.scancode;
-        xEvent->xkey.same_screen = True;
+        if (!fillAndRouteKey(display, xEvent, type, XC_EVENT_KEYSYM(sdlEvent),
+                             XC_EVENT_KEYMOD(sdlEvent), sdlEvent->key.windowID,
+                             XC_EVENT_TIME_MS(sdlEvent->key.timestamp),
+                             &eventWindow))
+            return -1;
         break;
     case SDL_MOUSEBUTTONDOWN:
         LOG("SDL_MOUSEBUTTONDOWN\n");
@@ -4959,7 +5472,7 @@ static int convertSdlEvent(Display *display,
 #endif
     case SDL_TEXTEDITING: /**< Keyboard text editing (composition) */
         LOG("SDL_TEXTEDITING\n");
-        clearAsciiDedupRings();
+        clearTransientCommitState();
         inputMethodHandlePreedit(XC_EDITING_EVENT_TEXT(sdlEvent),
                                  sdlEvent->edit.start);
         return -1;
@@ -4969,7 +5482,7 @@ static int convertSdlEvent(Display *display,
                                  heap char* SDL hands us to free.
                                  */
         LOG("SDL_TEXTEDITING_EXT\n");
-        clearAsciiDedupRings();
+        clearTransientCommitState();
         inputMethodHandlePreedit(
             sdlEvent->editExt.text ? sdlEvent->editExt.text : "",
             sdlEvent->editExt.start);
@@ -5091,6 +5604,13 @@ static int convertSdlEvent(Display *display,
         if (sdlEvent->type >= SDL_USEREVENT &&
             sdlEvent->type <= SDL_LASTEVENT) {
             LOG("convertEvent USEREVENT code=%d\n", sdlEvent->user.code);
+            if (isInjectedKeyEvent(sdlEvent)) {
+                if (!convertInjectedKeyEvent(display, sdlEvent, xEvent,
+                                             &eventWindow, sendEvent, serial,
+                                             &type))
+                    return -1;
+                break;
+            }
             if (snapshotOwnsEventType(sdlEvent->type) &&
                 sdlEvent->user.code == SNAPSHOT_EVENT_CODE) {
                 /* Smoke snapshot pump: this branch runs on the main (X-client)
@@ -5427,6 +5947,8 @@ static Bool isPresentWakeEvent(const SDL_Event *event)
 
 static Bool isInteractiveSdlEvent(const SDL_Event *event)
 {
+    if (isInjectedKeyEvent(event))
+        return True;
     switch (event->type) {
     case SDL_MOUSEMOTION:
     case SDL_MOUSEBUTTONDOWN:
@@ -5492,13 +6014,13 @@ static void discardDrainedTails(Display *display, DrainedEventTail *tail)
     discardDrainedTails(display, tail->previous);
     for (int i = 0; i < tail->count; i++) {
         XEvent converted;
-        if (convertDrainedEvent(display, tail->events, tail->count, i,
-                                &converted) != 0)
-            continue;
-        if (converted.xany.display == display)
-            releaseDiscardedImCommit(&converted);
-        else
-            appendPutBackEventWithTap(display, &converted, True);
+        while (nextEventOfDrained(display, tail->events, tail->count, i,
+                                  &converted)) {
+            if (converted.xany.display == display)
+                releaseDiscardedImCommit(&converted);
+            else
+                appendPutBackEventWithTap(display, &converted, True);
+        }
     }
 }
 
@@ -5604,19 +6126,26 @@ int XNextEvent(Display *display, XEvent *event_return)
             }
         }
 
-        int convertResult = convertEvent(display, &event, event_return, True);
+        int convertResult =
+            convertEventBehind(display, &event, event_return, True, NULL, 0);
+        finishInputConversion(&event, True);
         if (convertResult == 0 && event_return->xany.display != display) {
             appendPutBackEventWithTap(display, event_return, True);
+            appendFollowingEvents(display);
             bumpEventSerial();
             continue;
         }
         if (convertResult == 0) {
             GET_DISPLAY(display)->last_request_read = event_return->xany.serial;
             printEventInfo(event_return);
+
+            /* What the conversion made after this event is read next. */
+            putFollowingEventsFirst(display);
             bumpEventSerial();
             LOG("Leaving XNextEvent\n");
             return 0;
         }
+        dropFollowingEvents();
         if (convertResult < 0) {
             /* Silently swallowed SDL event (e.g. exposed). */
             bumpEventSerial();
@@ -6574,18 +7103,19 @@ static Bool checkTypedEvent(Display *display,
         Bool foundMatch = False;
         for (int i = 0; i < qlen; i++) {
             XEvent convertedEvent;
-            if (convertDrainedEvent(display, tmp, qlen, i, &convertedEvent) !=
-                0)
-                continue;
-            if (!foundMatch && convertedEvent.xany.display == display &&
-                predicate(w, type, mask, &convertedEvent)) {
-                memcpy(event, &convertedEvent, sizeof(XEvent));
-                foundMatch = True;
-            } else if (!appendPutBackEventWithTap(display, &convertedEvent,
-                                                  True)) {
-                free(tmp);
-                UnlockDisplay(display);
-                return False;
+            while (nextEventOfDrained(display, tmp, qlen, i, &convertedEvent)) {
+                if (!foundMatch && convertedEvent.xany.display == display &&
+                    predicate(w, type, mask, &convertedEvent)) {
+                    memcpy(event, &convertedEvent, sizeof(XEvent));
+                    foundMatch = True;
+                } else if (!appendPutBackEventWithTap(display, &convertedEvent,
+                                                      True)) {
+                    dropFollowingEvents();
+                    releaseUnconvertedInput(tmp, qlen);
+                    free(tmp);
+                    UnlockDisplay(display);
+                    return False;
+                }
             }
         }
         reconcileEventWakeups();
@@ -6629,18 +7159,19 @@ static Bool checkIfEvent(Display *display,
         Bool foundMatch = False;
         for (int i = 0; i < qlen; i++) {
             XEvent convertedEvent;
-            if (convertDrainedEvent(display, tmp, qlen, i, &convertedEvent) !=
-                0)
-                continue;
-            if (!foundMatch && convertedEvent.xany.display == display &&
-                predicate(display, &convertedEvent, arg)) {
-                memcpy(event, &convertedEvent, sizeof(XEvent));
-                foundMatch = True;
-            } else if (!appendPutBackEventWithTap(display, &convertedEvent,
-                                                  True)) {
-                free(tmp);
-                UnlockDisplay(display);
-                return False;
+            while (nextEventOfDrained(display, tmp, qlen, i, &convertedEvent)) {
+                if (!foundMatch && convertedEvent.xany.display == display &&
+                    predicate(display, &convertedEvent, arg)) {
+                    memcpy(event, &convertedEvent, sizeof(XEvent));
+                    foundMatch = True;
+                } else if (!appendPutBackEventWithTap(display, &convertedEvent,
+                                                      True)) {
+                    dropFollowingEvents();
+                    releaseUnconvertedInput(tmp, qlen);
+                    free(tmp);
+                    UnlockDisplay(display);
+                    return False;
+                }
             }
         }
         reconcileEventWakeups();
