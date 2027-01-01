@@ -843,7 +843,9 @@ static CandidateArea candidateAreaOf(const _XIC *ic);
  * waits, unless it is abandoned: then the method starts after the keys that
  * wait. What is wanted and the request change under one lock, here and below,
  * so that calls from two threads leave both saying the same. The caller passes
- * the IC, because another thread can move the focus meanwhile.
+ * the IC, because another thread can move the focus meanwhile. That thread
+ * clears the focus before it asks for its stop, so an IC that is still focused
+ * under the lock has no stop behind it that this start would undo.
  */
 static void askStartForIC(XIC inputConnection, TextInputChange change)
 {
@@ -851,6 +853,10 @@ static void askStartForIC(XIC inputConnection, TextInputChange change)
         .change = change,
         .area = candidateAreaOf(GET_XIC_STRUCT(inputConnection))};
     pthread_mutex_lock(&hostTextInputLock);
+    if (focusedInputConnection != inputConnection) {
+        pthread_mutex_unlock(&hostTextInputLock);
+        return;
+    }
     XIM method = XIMOfIC(inputConnection);
     wantedTextInput.focused = True;
     wantedTextInput.method = method;
