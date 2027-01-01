@@ -260,10 +260,82 @@ int main(void)
         glBindTexture(GL_TEXTURE_2D, texture);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glEnable(GL_TEXTURE_2D);
+        glColor4f(1, 1, 1, 1);
+        glTexCoord2f(0.9f, 0.75f); /* Last texel of the second row. */
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 5, 2, 0, GL_RGB,
+                     GL_UNSIGNED_BYTE, NULL);
+        const GLenum stores[] = {
+            GL_PACK_ALIGNMENT,     GL_PACK_ROW_LENGTH,  GL_PACK_SKIP_PIXELS,
+            GL_PACK_SKIP_ROWS,     GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH,
+            GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS,
+        };
+        /* Five texels make 15 byte RGB and 20 byte RGBA rows: pack
+         * alignment 8 pads them while unpack alignment 1 keeps them
+         * tight, so a leaked alignment skews the second row. */
+        const GLint settings[] = {8, 11, 2, 1, 1, 9, 1, 2};
+        for (int full = 0; full < 2; ++full) {
+            if (full) {
+                glClearColor(0, 1, 0, 1);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glClearColor(0, 0, 0, 1);
+            }
+            const int nstores = (int) (sizeof stores / sizeof *stores);
+            GLint saved[sizeof stores / sizeof *stores];
+            for (int i = 0; i < nstores; ++i) {
+                glGetIntegerv(stores[i], &saved[i]);
+                glPixelStorei(stores[i], settings[i]);
+            }
+            if (full)
+                glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 12, 10, 5, 2, 0);
+            else
+                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 12, 10, 5, 2);
+            for (int i = 0; i < nstores; ++i) {
+                GLint actual;
+                glGetIntegerv(stores[i], &actual);
+                CHECK(actual == settings[i],
+                      "texture copy changed pixel store");
+                glPixelStorei(stores[i], saved[i]);
+            }
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glReadPixels(16, 12, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            CHECK(glGetError() == GL_NO_ERROR, "texture copy failed");
+            CHECK(pixel[full] > 200 && pixel[1 - full] < 20 && pixel[2] < 20,
+                  "texture copy used client row layout");
+        }
+
+        /* Only the LIBGL_TEXCOPY shadow keeps texels for glGetTexImage: the
+         * FBO readback fallback reads zeros on the surfaceless Mesa runner. */
+        const char *texcopy = getenv("LIBGL_TEXCOPY");
+        if (texcopy && !strcmp(texcopy, "1")) {
+            const GLuint rows[12] = {4, 4, 3, 4, 4, 6, 7, 7, 9, 7, 7, 12};
+            const GLuint patch[3] = {10, 0, 11};
+            GLuint result[16] = {0};
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 3, 4, 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, rows);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 8);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 2, 1, 1, 2, GL_RGBA,
+                            GL_UNSIGNED_BYTE, patch);
+            glPixelStorei(GL_PACK_ALIGNMENT, 8);
+            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, result);
+            CHECK(glGetError() == GL_NO_ERROR && result[3] == 0 &&
+                      result[4] == 4 && result[6] == 10 && result[8] == 7 &&
+                      result[10] == 11,
+                  "texture shadow changed layout with pixel alignment");
+            GLuint mip[4] = {0};
+            glGetTexImage(GL_TEXTURE_2D, 1, GL_RGBA, GL_UNSIGNED_BYTE, mip);
+            CHECK(glGetError() == GL_NO_ERROR && mip[0] == 4 && mip[1] == 0 &&
+                      mip[2] == 7,
+                  "mipmap readback ignored pack alignment");
+            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        }
+
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA,
                      GL_UNSIGNED_BYTE, texel);
         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
-        glEnable(GL_TEXTURE_2D);
         glColor4f(0.5f, 1, 1, 1);
         glTexCoord2f(0.5f, 0.5f);
         glClear(GL_COLOR_BUFFER_BIT);

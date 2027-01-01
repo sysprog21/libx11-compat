@@ -180,6 +180,10 @@ void APIENTRY_GL4ES gl4es_glBufferData(GLenum target,
         errorShim(GL_INVALID_ENUM);
         return;
     }
+    if (size < 0) {
+        errorShim(GL_INVALID_VALUE);
+        return;
+    }
     glbuffer_t *buff = getbuffer_buffer(target);
     if (buff == NULL) {
         errorShim(GL_INVALID_OPERATION);
@@ -222,6 +226,11 @@ void APIENTRY_GL4ES gl4es_glBufferData(GLenum target,
     }
     if (!buff->data)
         buff->data = malloc(size);
+    if (!buff->data && size) {
+        buff->size = 0;
+        errorShim(GL_OUT_OF_MEMORY);
+        return;
+    }
     buff->size = size;
     buff->usage = usage;
     DBG(printf("\t buff->data = %p (size=%zd)\n", buff->data, size);)
@@ -253,9 +262,12 @@ void APIENTRY_GL4ES gl4es_glNamedBufferData(GLuint buffer,
         errorShim(GL_INVALID_OPERATION);
         return;
     }
-    if (buff->data) {
-        free(buff->data);
+    if (size < 0) {
+        errorShim(GL_INVALID_VALUE);
+        return;
     }
+    free(buff->data);
+    buff->data = NULL;
     int go_real = 0;
     if ((buff->type == GL_ARRAY_BUFFER ||
          buff->type == GL_ELEMENT_ARRAY_BUFFER) &&
@@ -280,9 +292,14 @@ void APIENTRY_GL4ES gl4es_glNamedBufferData(GLuint buffer,
         gles_glBufferData(buff->type, size, data, usage);
     }
 
+    buff->data = malloc(size);
+    if (!buff->data && size) {
+        buff->size = 0;
+        errorShim(GL_OUT_OF_MEMORY);
+        return;
+    }
     buff->size = size;
     buff->usage = usage;
-    buff->data = malloc(size);
     buff->access = GL_READ_WRITE;
     if (data)
         memcpy(buff->data, data, size);

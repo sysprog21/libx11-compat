@@ -542,6 +542,7 @@ int resolveAttrib(sCurStatus_NewVar *newVar, int vertex)
         free(tok);
         return 1;
     }
+
     /* TODO: (* todo, V done, X unsupported) V "vertex" "." "position" X
      * "vertex" "." "weight" <vtxOptWeightNum> V "vertex" "." "normal" V
      * "vertex" "." "color" V "vertex" "." "color" "." "primary" V "vertex" "."
@@ -730,7 +731,7 @@ int resolveOutput(sCurStatus_NewVar *newVar,
             specialCases->isDepthReplacing = 1;
             pushArray((sArray *) &newVar->var->init,
                       strdup("gl4es_FragDepthTemp"));
-            newVar->var->init.strings_total_len = 12;
+            newVar->var->init.strings_total_len = 19;
         } else {
             ARBCONV_DBG_RE("Failed to get output: result.%s\n", tok)
             free(tok);
@@ -741,6 +742,7 @@ int resolveOutput(sCurStatus_NewVar *newVar,
         free(tok);
         return 1;
     }
+
     /* TODO: (V done) V "result" "." "position" V "result" "." "color" V
      * "result" "." "color" "." "primary" V "result" "." "color" "." "secondary"
      * V "result" "." "color" "." "front" V "result" "." "color" "." "front" "."
@@ -853,10 +855,11 @@ char **resolveParam(sCurStatus_NewVar *newVar, int vertex, int type)
                 free(popFIFO((sArray *) newVar));
                 char *sln = popFIFO((sArray *) newVar);
 
-                if ((sln[0] >= '0') && (sln[0] <= '9')) {
+                if (sln && (sln[0] >= '0') && (sln[0] <= '9')) {
                     if (newVar->strParts[0][0] != ']') {
                         ARBCONV_DBG_RE(
                             "Failed to get param: state.light[%s(not ])\n", sln)
+                        free(sln);
                         return NULL;
                     }
                     free(popFIFO((sArray *) newVar));
@@ -866,6 +869,7 @@ char **resolveParam(sCurStatus_NewVar *newVar, int vertex, int type)
                         ARBCONV_DBG_RE(
                             "Failed to get param: state.light[%s](tok NULL)\n",
                             sln)
+                        free(sln);
                         return NULL;
                     } else if (!strcmp(tok, "ambient")) {
                         free(tok);
@@ -893,6 +897,7 @@ char **resolveParam(sCurStatus_NewVar *newVar, int vertex, int type)
                                 "gl_LightSource[%s].quadraticAttenuation, "
                                 "gl_LightSource[%s].spotExponent)",
                                 sln, sln, sln, sln);
+                        free(sln);
                         char **r = (char **) calloc(2, sizeof(char *));
                         r[0] = matrixNameMallocd;
                         r[1] = NULL;
@@ -905,9 +910,11 @@ char **resolveParam(sCurStatus_NewVar *newVar, int vertex, int type)
                                 "Failed to get param: state.light[%s].spot(tok "
                                 "NULL)\n",
                                 sln)
+                            free(sln);
                             return NULL;
                         } else if (!strcmp(tok, "direction")) {
-                            mtxNameLen = 9;
+                            free(tok);
+                            mtxNameLen = 13;
                             matrixName = "spotDirection";
                         } else {
                             ARBCONV_DBG_RE(
@@ -915,6 +922,7 @@ char **resolveParam(sCurStatus_NewVar *newVar, int vertex, int type)
                                 "state.light[%s].spot.%s\n",
                                 sln, tok)
                             free(tok);
+                            free(sln);
                             return NULL;
                         }
                     } else if (!strcmp(tok, "half")) {
@@ -926,11 +934,13 @@ char **resolveParam(sCurStatus_NewVar *newVar, int vertex, int type)
                             "Failed to get param: state.light[%s].%s\n", sln,
                             tok)
                         free(tok);
+                        free(sln);
                         return NULL;
                     }
 
+                    // "gl_LightSource[" + sln + "]." + name + NUL
                     matrixNameMallocd = (char *) malloc(
-                        (mtxNameLen + strlen(sln) + 8) * sizeof(char));
+                        (mtxNameLen + strlen(sln) + 18) * sizeof(char));
                     sprintf(matrixNameMallocd, "gl_LightSource[%s].%s", sln,
                             matrixName);
                     free(sln);
@@ -1738,6 +1748,7 @@ char **resolveParam(sCurStatus_NewVar *newVar, int vertex, int type)
         free(tok);
         return NULL;
     }
+
     /* TODO: (* todo, V done, ! todo but only in vertex/fragment shaders, ?
      * todo?) <paramSingleItemDecl> \ V "state" "." "material" "." "ambient" \ V
      * "state" "." "material" "." "diffuse" \ V "state" "." "material" "."

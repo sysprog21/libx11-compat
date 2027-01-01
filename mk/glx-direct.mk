@@ -116,10 +116,12 @@ check-glx-direct:
 	    set -e; $(MAKE) --no-print-directory $(GL4ES_UPSTREAM_BIN); \
 	    $(GLX_DIRECT_RUNNER) \
 	    echo "  CHECK   gl4es translator regressions"; \
-	    LD_LIBRARY_PATH=$(abspath $(OUT)):$(abspath $(OUT)/gl4es)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} \
-	        LIBX11_COMPAT_EGL="$$egl" EGL_PLATFORM=surfaceless \
-	        LIBGL_NOTEST=1 MESA_GLES_VERSION_OVERRIDE=2.0 \
-	        $$runner $(GL4ES_UPSTREAM_BIN)
+	    for copy in 0 1; do \
+	        LD_LIBRARY_PATH=$(abspath $(OUT)):$(abspath $(OUT)/gl4es)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} \
+	            LIBX11_COMPAT_EGL="$$egl" EGL_PLATFORM=surfaceless \
+	            LIBGL_NOTEST=1 MESA_GLES_VERSION_OVERRIDE=2.0 \
+	            LIBGL_TEXCOPY=$$copy $$runner $(GL4ES_UPSTREAM_BIN); \
+	    done
 else
 check-glx-direct:
 	@echo "  SKIP    glx-direct (needs Linux + GLX=1)"

@@ -855,19 +855,20 @@ void APIENTRY_GL4ES gl4es_glProgramEnvParameters4fvEXT(GLenum target,
     int nmax = 0;
     switch (target) {
     case GL_VERTEX_PROGRAM_ARB:
-        f = glstate->glsl->vtx_env_params + index * 4;
+        f = glstate->glsl->vtx_env_params;
         nmax = MAX_VTX_PROG_ENV_PARAMS;
         break;
     case GL_FRAGMENT_PROGRAM_ARB:
-        f = glstate->glsl->frg_env_params + index * 4;
+        f = glstate->glsl->frg_env_params;
         nmax = MAX_FRG_PROG_ENV_PARAMS;
         break;
     default:
         errorShim(GL_INVALID_ENUM);
+        return;
     }
-    if (f && index + count <= nmax && count >= 0) {
+    if (count >= 0 && index <= nmax && count <= nmax - index) {
         noerrorShimNoPurge();
-        memcpy(f, params, count * 4 * sizeof(float));
+        memcpy(f + index * 4, params, count * 4 * sizeof(float));
     } else
         errorShim(GL_INVALID_VALUE);
 }
@@ -896,7 +897,8 @@ void APIENTRY_GL4ES gl4es_glProgramLocalParameters4fvEXT(GLenum target,
         errorShim(GL_INVALID_OPERATION);
         return;
     }
-    if (index + count < old->max_local_params && count >= 0) {
+    if (count >= 0 && index <= old->max_local_params &&
+        count <= old->max_local_params - index) {
         noerrorShimNoPurge();
         memcpy(old->prog_local_params + index * 4, params,
                count * 4 * sizeof(float));

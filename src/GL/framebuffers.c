@@ -520,6 +520,7 @@ void APIENTRY_GL4ES gl4es_glFramebufferTexture2D(GLenum target,
             LOGE("texture for FBO not found, name=%u\n", texture);
         } else {
             texture = tex->glname;
+            texture_drop_shadow(tex);
             tex->fbtex_ratio =
                 (globals4es.fbtexscale > 0.0f) ? globals4es.fbtexscale : 0.0f;
 
@@ -684,6 +685,7 @@ void APIENTRY_GL4ES gl4es_glFramebufferTexture2D(GLenum target,
             tex->sampler.wrap_s = tex->sampler.wrap_t = GL_CLAMP_TO_EDGE;
             tex->adjust = 0;
         }
+
         // npot==2 and 3 should support that, but let's ignore that for now and
         // force no mipmap for texture attached to fbo...
         if (!tex->actual.min_filter || !minmag_npot(tex->actual.min_filter) ||
@@ -765,6 +767,7 @@ void APIENTRY_GL4ES gl4es_glFramebufferTexture2D(GLenum target,
         noerrorShim();
         if (level != 0)
             return;
+
         // this one is tricky, as it can be GL_DEPTH_STENCIL with
         // DEPTH+DEPTH_STENCIL extension of GL_STENCIL_INDEX8 with STENCIL
         // extension and having DEPTH+DEPTH_STENCIL extension doesn't grant
@@ -871,6 +874,7 @@ void APIENTRY_GL4ES gl4es_glFramebufferTexture2D(GLenum target,
         noerrorShim();
         if (level != 0)
             return;
+
         // let's create a renderbuffer and attach it instead of the (presumably)
         // depth texture
         if (hardext.depthstencil /*&& !(hardext.depthtex && tex)*/) {
@@ -1468,6 +1472,7 @@ gl4es_glGetFramebufferAttachmentParameteriv(GLenum target,
                                // bits here...
             return;
         }
+
         // check if it's depth/stencil 16/8, in that case, lie by spoofing 24/8
         // or some FNA game will fail
         int depth, stencil;
@@ -1930,6 +1935,7 @@ void APIENTRY_GL4ES gl4es_glClearBufferiv(GLenum buffer,
             if (hardext.drawbuffers)
                 gles_glDrawBuffers(1, (const GLenum *) &drawbuffer);
             gl4es_glGetFloatv(GL_COLOR_CLEAR_VALUE, oldclear);
+
             // how to convert the value? Most FB will be 8bits / component for
             // now...
             gl4es_glClearColor(value[0] / 127.0f, value[1] / 127.0f,
@@ -1983,6 +1989,7 @@ void APIENTRY_GL4ES gl4es_glClearBufferuiv(GLenum buffer,
             if (hardext.drawbuffers)
                 gles_glDrawBuffers(1, (const GLenum *) &drawbuffer);
             gl4es_glGetFloatv(GL_COLOR_CLEAR_VALUE, oldclear);
+
             // how to convert the value? Most FB will be 8bits / component for
             // now...
             gl4es_glClearColor(value[0] / 255.0f, value[1] / 255.0f,
@@ -2024,6 +2031,7 @@ void APIENTRY_GL4ES gl4es_glClearBufferfv(GLenum buffer,
             if (hardext.drawbuffers)
                 gles_glDrawBuffers(1, (const GLenum *) &drawbuffer);
             gl4es_glGetFloatv(GL_COLOR_CLEAR_VALUE, oldclear);
+
             // how to convert the value? Most FB will be 8bits / component for
             // now...
             gl4es_glClearColor(value[0], value[1], value[2], value[3]);

@@ -128,6 +128,7 @@ GLvoid *uncompressDXTc(GLsizei width,
     // uncompress a DXTc image get pixel size of uncompressed image => fixed
     // RGBA
     int pixelsize = 4;
+
     // check with the size of the input data stream if the stream is in fact
     // uncompressed
     if (imageSize == width * height * pixelsize || data == NULL) {
@@ -323,9 +324,11 @@ void APIENTRY_GL4ES gl4es_glCompressedTexImage2D(GLenum target,
                     format = bound->format;
                     type = bound->type;
                 }
+
+                // Decompressed rows are tight and the upload below runs at
+                // unpack alignment 1.
                 if (!pixel_convert(pixels, &half, width, height, GL_RGBA,
-                                   GL_UNSIGNED_BYTE, format, type, 0,
-                                   glstate->texture.unpack_align)) {
+                                   GL_UNSIGNED_BYTE, format, type, 0, 1)) {
                     format = GL_RGBA;
                     type = GL_UNSIGNED_BYTE;
                 }

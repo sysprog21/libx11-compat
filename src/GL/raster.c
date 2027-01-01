@@ -6,6 +6,7 @@
 #include "hardext.h"
 #include "blit.h"
 #include "debug.h"
+#include "enum_info.h"
 #include "gl4es.h"
 #include "glstate.h"
 #include "init.h"
@@ -100,7 +101,8 @@ void APIENTRY_GL4ES gl4es_glViewport(GLint x,
         gles_glViewport(x, y, width, height);
         if (width >= 0 && height >= 0) {
             /* rPos is stored relative to the viewport for the blitter; its
-             * window-space position must not move when the viewport changes. */
+             * window-space position must not move when the viewport changes.
+             */
             glstate->raster.rPos.x += (GLfloat) glstate->raster.viewport.x - x;
             glstate->raster.rPos.y += (GLfloat) glstate->raster.viewport.y - y;
             glstate->raster.viewport.x = x;
@@ -215,6 +217,7 @@ void APIENTRY_GL4ES gl4es_glPixelTransferf(GLenum pname, GLfloat param)
     case GL_MAP_COLOR:
         glstate->raster.map_color = param ? 1 : 0;
         break;
+
         /* default: printf("LIBGL: stubbed glPixelTransferf(%04x, %f)\n", pname,
          * param);
          */
@@ -650,9 +653,16 @@ void APIENTRY_GL4ES gl4es_glDrawPixels(GLsizei width,
                             ? glstate->texture.unpack_row_length
                             : width;
 
-    if (!pixel_convert(data, &dst, bmp_width, height, format, type, GL_RGBA,
-                       GL_UNSIGNED_BYTE, 0,
-                       1)) {  // pack_align is forced to 1 when drawing
+    // Client rows follow GL_UNPACK_ALIGNMENT; start past the skipped ones and
+    // convert to tight RGBA rows.
+    const GLvoid *first =
+        (const char *) data +
+        glstate->texture.unpack_skip_rows *
+            widthalign((size_t) bmp_width * pixel_sizeof(format, type),
+                       glstate->texture.unpack_align);
+    if (!pixel_convert_aligned(first, &dst, bmp_width, height, format, type,
+                               GL_RGBA, GL_UNSIGNED_BYTE, 0,
+                               glstate->texture.unpack_align, 1)) {
         return;
     }
 
@@ -664,8 +674,7 @@ void APIENTRY_GL4ES gl4es_glDrawPixels(GLsizei width,
             to = glstate->raster.data +
                  4 * (GLint) (y * glstate->raster.raster_width);
             from = pixels +
-                   4 * (glstate->texture.unpack_skip_pixels +
-                        (y + glstate->texture.unpack_skip_rows) * bmp_width);
+                   4 * (glstate->texture.unpack_skip_pixels + y * bmp_width);
             for (int x = 0; x < width; x++) {
                 *to++ = raster_transform(*from++, 0);
                 *to++ = raster_transform(*from++, 1);
@@ -678,8 +687,7 @@ void APIENTRY_GL4ES gl4es_glDrawPixels(GLsizei width,
             to = glstate->raster.data +
                  4 * (GLint) (y * glstate->raster.raster_width);
             from = pixels +
-                   4 * (glstate->texture.unpack_skip_pixels +
-                        (y + glstate->texture.unpack_skip_rows) * bmp_width);
+                   4 * (glstate->texture.unpack_skip_pixels + y * bmp_width);
             for (int x = 0; x < width; x++) {
                 *to++ = *from++;
                 *to++ = *from++;
@@ -688,7 +696,7 @@ void APIENTRY_GL4ES gl4es_glDrawPixels(GLsizei width,
             }
         }
     }
-    if (pixels != data)
+    if (pixels != first)
         free(pixels);
 
     rasterlist_t *r;

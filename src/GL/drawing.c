@@ -663,6 +663,7 @@ void APIENTRY_GL4ES gl4es_glDrawRangeElements(GLenum mode,
             if (list->vert) {
                 glstate->list.active = arrays_add_renderlist(
                     list, mode, start, end + 1, sindices, count);
+                free(sindices);
                 NewStage(glstate->list.active, STAGE_POSTDRAW);
                 return;
             }
@@ -809,6 +810,7 @@ void APIENTRY_GL4ES gl4es_glDrawElements(GLenum mode,
             list = NewDrawStage(list, mode);
             glstate->list.active = arrays_add_renderlist(
                 list, mode, min, max + 1, sindices, count);
+            free(sindices);
             NewStage(glstate->list.active, STAGE_POSTDRAW);
             return;
         }

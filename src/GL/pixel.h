@@ -29,6 +29,18 @@ bool pixel_convert(const GLvoid *src,
                    GLuint stride,
                    GLuint align);
 
+bool pixel_convert_aligned(const GLvoid *src,
+                           GLvoid **dst,
+                           GLuint width,
+                           GLuint height,
+                           GLenum src_format,
+                           GLenum src_type,
+                           GLenum dst_format,
+                           GLenum dst_type,
+                           GLuint stride,
+                           GLuint src_align,
+                           GLuint dst_align);
+
 bool pixel_transform(const GLvoid *src,
                      GLvoid **dst,
                      GLuint width,

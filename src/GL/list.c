@@ -15,6 +15,18 @@ KHASH_MAP_IMPL_INT(texgen, rendertexgen_t *);
 KHASH_MAP_IMPL_INT(texenv, rendertexenv_t *);
 KHASH_MAP_IMPL_INT(gllisthead, renderlist_t *);
 
+// Drop this list's reference to its index array, freeing it with its share
+// counter once no other list shares it.
+static void release_indices(renderlist_t *list)
+{
+    if (!list->shared_indices || ((*list->shared_indices)--) == 0) {
+        free(list->shared_indices);
+        free(list->indices);
+    }
+    list->shared_indices = NULL;
+    list->indices = NULL;
+}
+
 renderlist_t *alloc_renderlist()
 {
     renderlist_t *list = (renderlist_t *) malloc(sizeof(renderlist_t));
@@ -190,8 +202,6 @@ void renderlist_lineloop_lines(GLushort *ind,
                                GLushort *indices,
                                int count)
 {
-    int ilen = len * 2;  // new size is 2* + return
-
     if (len > 1) {
         int k = 0;
         indices[k++] = vind(0);
@@ -211,9 +221,6 @@ void renderlist_linestrip_lines(GLushort *ind,
                                 GLushort *indices,
                                 int count)
 {
-    int ilen = len * 2 - 2;  // new size is 2*
-    if (ilen < 1)
-        ilen = 0;
     if (len > 1) {
         int k = 0;
         indices[k++] = vind(0);
@@ -230,9 +237,6 @@ void renderlist_trianglestrip_triangles(GLushort *ind,
                                         GLushort *indices,
                                         int count)
 {
-    int ilen = (len - 2) * 3;
-    if (ilen < 0)
-        ilen = 0;
     for (int i = 2; i < len; i++) {
         indices[(i - 2) * 3 + (i % 2)] = vind(i - 2);
         indices[(i - 2) * 3 + 1 - (i % 2)] = vind(i - 1);
@@ -245,9 +249,6 @@ void renderlist_trianglefan_triangles(GLushort *ind,
                                       GLushort *indices,
                                       int count)
 {
-    int ilen = (len - 2) * 3;
-    if (ilen < 0)
-        ilen = 0;
     for (int i = 2; i < len; i++) {
         indices[(i - 2) * 3 + 0] = vind(0);
         indices[(i - 2) * 3 + 1] = vind(i - 1);
@@ -262,7 +263,6 @@ void renderlist_quads_triangles(GLushort *ind,
 {
     // len must be a multiple of 4 !
     len &= ~3;  // discard extra vertex...
-    int ilen = len * 3 / 2;
     for (int i = 0, j = 0; i + 3 < len; i += 4, j += 6) {
         indices[j + 0] = vind(i + 0);
         indices[j + 1] = vind(i + 1);
@@ -380,9 +380,21 @@ void list_add_modeinit(renderlist_t *list, GLenum mode)
                       : (list->cur_istart ? list->cur_istart : list->len);
 }
 
+// The share counters count the other lists holding the same arrays. Detaching
+// copies the arrays when others remain, else takes sole ownership by dropping
+// the counter.
 void unshared_renderlist(renderlist_t *a, int cap)
 {
-    if (a->shared_arrays && ((*a->shared_arrays)--) > 0) {
+    if (!a->shared_arrays)
+        return;
+    if (!*a->shared_arrays) {
+        free(a->shared_arrays);
+        a->shared_arrays = NULL;
+        return;
+    }
+    (*a->shared_arrays)--;
+    a->shared_arrays = NULL;
+    {
         a->cap = cap;
         GLfloat *tmp;
         tmp = a->vert;
@@ -418,15 +430,20 @@ void unshared_renderlist(renderlist_t *a, int cap)
             }
         }
     }
-    if (a->shared_arrays && (*a->shared_arrays) == 0) {
-        free(a->shared_arrays);
-        a->shared_arrays = NULL;
-    }
 }
 
 void unsharedindices_renderlist(renderlist_t *a, int cap)
 {
-    if (a->shared_indices && ((*a->shared_indices)--) > 0) {
+    if (!a->shared_indices)
+        return;
+    if (!*a->shared_indices) {
+        free(a->shared_indices);
+        a->shared_indices = NULL;
+        return;
+    }
+    (*a->shared_indices)--;
+    a->shared_indices = NULL;
+    {
         if (a->indices) {
             GLushort *tmpi = a->indices;
             a->indice_cap = cap;
@@ -435,10 +452,6 @@ void unsharedindices_renderlist(renderlist_t *a, int cap)
             a->indices = (GLushort *) malloc(a->indice_cap * sizeof(GLushort));
             memcpy(a->indices, tmpi, a->ilen * sizeof(GLushort));
         }
-    }
-    if (a->shared_indices && (*a->shared_indices) == 0) {
-        free(a->shared_indices);
-        a->shared_indices = 0;
     }
 }
 
@@ -797,12 +810,7 @@ void free_renderlist(renderlist_t *list)
                     if (list->tex[a])
                         free(list->tex[a]);
             }
-            if (!list->shared_indices || ((*list->shared_indices)--) == 0) {
-                if (list->shared_indices)
-                    free(list->shared_indices);
-                if (list->indices)
-                    free(list->indices);
-            }
+            release_indices(list);
         } else
             glstate->merger_used = 0;
 
@@ -1028,6 +1036,8 @@ renderlist_t *recycle_renderlist(renderlist_t *list, GLenum mode)
     }
 #define post_expand                              \
     list->ilen = renderlist_getindicesize(list); \
+    if (!list->use_glstate)                      \
+        release_indices(list);                   \
     list->indices = indices
 
     list->merger_mode = mode;

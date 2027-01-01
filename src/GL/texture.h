@@ -291,10 +291,27 @@ typedef struct {
     int trace;     // internal use for debug
     GLvoid *data;  // in case we want to keep a copy of it (it that case, always
                    // RGBA/GL_UNSIGNED_BYTE
+    int data_width, data_height;  // size of data, tightly packed
     glsampler_t sampler;  // internal sampler if not superseded by glBindSampler
     glsampler_t actual;   // actual sampler
     float fbtex_ratio;    // Lower rendering resolution
 } gltexture_t;
+
+// Whether the LIBGL_TEXCOPY shadow still matches the texture: an FBO attach, a
+// depth resize or a streamed upload can change the size without rebuilding it.
+static inline int texture_shadow_current(const gltexture_t *t)
+{
+    return t->data && t->data_width == t->width && t->data_height == t->height;
+}
+
+// Forget the shadow when GLES writes the texture behind its back (a native
+// copy, rendering through an FBO, a streamed upload).
+static inline void texture_drop_shadow(gltexture_t *t)
+{
+    free(t->data);
+    t->data = NULL;
+    t->data_width = t->data_height = 0;
+}
 
 KHASH_MAP_DECLARE_INT(tex, gltexture_t *);
 

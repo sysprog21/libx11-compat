@@ -29,6 +29,63 @@ static int inline nlevel(int size, int level)
     return size;
 }
 
+// Scratch buffer for a width x height image of format/type with every row
+// padded to 8 bytes, the largest pack or unpack alignment, so it holds the
+// image whatever alignment the GLES read or upload applies to it. One spare
+// byte keeps an empty image from asking malloc for zero bytes. zeroed clears
+// it.
+static void *alloc_scratch(GLsizei width,
+                           GLsizei height,
+                           GLenum format,
+                           GLenum type,
+                           int zeroed)
+{
+    if (width < 0 || height < 0)
+        return NULL;
+    const size_t row =
+        widthalign((size_t) width * pixel_sizeof(format, type), 8);
+    if (height && row > (SIZE_MAX - 1) / (size_t) height)
+        return NULL;
+    return zeroed ? calloc(1, row * height + 1) : malloc(row * height + 1);
+}
+
+typedef struct {
+    GLuint pack_align, unpack_align;
+    GLuint pack_row_length, pack_skip_pixels, pack_skip_rows;
+    GLuint unpack_row_length, unpack_skip_pixels, unpack_skip_rows;
+} copy_layout_t;
+
+static void set_copy_layout(copy_layout_t layout)
+{
+    texture_state_t *t = &glstate->texture;
+    // Only alignment reaches GLES. Avoid clearing shim errors on restore.
+    LOAD_GLES(glPixelStorei);
+    if (t->pack_align != layout.pack_align)
+        gles_glPixelStorei(GL_PACK_ALIGNMENT, layout.pack_align);
+    if (t->unpack_align != layout.unpack_align)
+        gles_glPixelStorei(GL_UNPACK_ALIGNMENT, layout.unpack_align);
+    t->pack_align = layout.pack_align;
+    t->unpack_align = layout.unpack_align;
+    t->pack_row_length = layout.pack_row_length;
+    t->pack_skip_pixels = layout.pack_skip_pixels;
+    t->pack_skip_rows = layout.pack_skip_rows;
+    t->unpack_row_length = layout.unpack_row_length;
+    t->unpack_skip_pixels = layout.unpack_skip_pixels;
+    t->unpack_skip_rows = layout.unpack_skip_rows;
+}
+
+static copy_layout_t begin_copy_layout(void)
+{
+    const texture_state_t *t = &glstate->texture;
+    copy_layout_t saved = {
+        t->pack_align,         t->unpack_align,     t->pack_row_length,
+        t->pack_skip_pixels,   t->pack_skip_rows,   t->unpack_row_length,
+        t->unpack_skip_pixels, t->unpack_skip_rows,
+    };
+    set_copy_layout((copy_layout_t) {.pack_align = 1, .unpack_align = 1});
+    return saved;
+}
+
 void APIENTRY_GL4ES gl4es_glCopyTexImage2D(GLenum target,
                                            GLint level,
                                            GLenum internalformat,
@@ -49,6 +106,10 @@ void APIENTRY_GL4ES gl4es_glCopyTexImage2D(GLenum target,
     // actually bound if targeting shared TEX2D
     realize_bound(glstate->texture.active, target);
 
+    if (width < 0 || height < 0 || level < 0) {
+        errorShim(GL_INVALID_VALUE);
+        return;
+    }
     if (globals4es.skiptexcopies) {
         DBG(printf("glCopyTexImage2D skipped.\n"));
         return;
@@ -102,14 +163,21 @@ void APIENTRY_GL4ES gl4es_glCopyTexImage2D(GLenum target,
         }
         LOAD_GLES(glCopyTexImage2D);
         gles_glCopyTexImage2D(target, level, fmt, x, y, width, height, border);
+        if (level == 0)
+            texture_drop_shadow(bound);
     } else {
-        void *tmp = malloc(width * height * 4);
-        gl4es_glReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
-        gl4es_glTexImage2D(target, level, internalformat, width, height, border,
-                           GL_RGBA, GL_UNSIGNED_BYTE, tmp);
-        free(tmp);
+        void *tmp = alloc_scratch(width, height, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+        if (tmp) {
+            copy_layout_t saved = begin_copy_layout();
+            gl4es_glReadPixels(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE,
+                               tmp);
+            gl4es_glTexImage2D(target, level, internalformat, width, height,
+                               border, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+            set_copy_layout(saved);
+            free(tmp);
+        } else
+            errorShim(GL_OUT_OF_MEMORY);
     }
-
     readfboEnd();
     // "Remap" if buffer mapped...
     glstate->vao->pack = pack;
@@ -126,6 +194,7 @@ void APIENTRY_GL4ES gl4es_glCopyTexSubImage2D(GLenum target,
                                               GLsizei height)
 {
     const GLuint itarget = what_target(target);
+
     // WARNING: It seems glColorMask has an impact on what channel are actually
     // copied by this. The crude glReadPixel / glTexSubImage cannot emulate
     // that, and proper emulation will take need 2 read pixels. And using the
@@ -152,6 +221,10 @@ void APIENTRY_GL4ES gl4es_glCopyTexSubImage2D(GLenum target,
     // PUSH_IF_COMPILING(glCopyTexSubImage2D);
     FLUSH_BEGINEND;
 
+    if (width < 0 || height < 0 || level < 0) {
+        errorShim(GL_INVALID_VALUE);
+        return;
+    }
     if (globals4es.skiptexcopies) {
         DBG(printf("glCopyTexSubImage2D skipped.\n"));
         return;
@@ -188,6 +261,8 @@ void APIENTRY_GL4ES gl4es_glCopyTexSubImage2D(GLenum target,
             !glstate->colormask[2] || !glstate->colormask[3]) {
             gles_glCopyTexSubImage2D(target, level, xoffset, yoffset, x, y,
                                      width, height);
+            if (level == 0)
+                texture_drop_shadow(bound);
             if (((((bound->max_level == level) &&
                    (level || bound->mipmap_need)) &&
                   (globals4es.automipmap != 3) && (bound->mipmap_need != 0))) &&
@@ -198,14 +273,22 @@ void APIENTRY_GL4ES gl4es_glCopyTexSubImage2D(GLenum target,
                     gles_glGenerateMipmap(to_target(itarget));
             }
         } else {
-            void *tmp = malloc(width * height * 4);
             GLenum format = bound->format;
             GLenum type = bound->type;
-            gl4es_glReadPixels(x, y, width, height, format, type, tmp);
-            // mipmap will be calculated buy gl4es_glTexSubImage2D
-            gl4es_glTexSubImage2D(target, level, xoffset, yoffset, width,
-                                  height, format, type, tmp);
-            free(tmp);
+
+            // Zeroed: a readback whose conversion fails uploads black, not
+            // stale heap.
+            void *tmp = alloc_scratch(width, height, format, type, 1);
+            if (tmp) {
+                copy_layout_t saved = begin_copy_layout();
+                gl4es_glReadPixels(x, y, width, height, format, type, tmp);
+                // mipmap will be calculated buy gl4es_glTexSubImage2D
+                gl4es_glTexSubImage2D(target, level, xoffset, yoffset, width,
+                                      height, format, type, tmp);
+                set_copy_layout(saved);
+                free(tmp);
+            } else
+                errorShim(GL_OUT_OF_MEMORY);
         }
     }
     readfboEnd();
@@ -228,6 +311,10 @@ void APIENTRY_GL4ES gl4es_glReadPixels(GLint x,
     if (glstate->list.compiling && glstate->list.active) {
         errorShim(GL_INVALID_OPERATION);
         return;  // never in list
+    }
+    if (width < 0 || height < 0) {
+        errorShim(GL_INVALID_VALUE);
+        return;
     }
     LOAD_GLES(glReadPixels);
     errorGL();
@@ -256,7 +343,12 @@ void APIENTRY_GL4ES gl4es_glReadPixels(GLint x,
     if (glstate->readf == GL_BGRA && glstate->readt == GL_UNSIGNED_BYTE)
         use_bgra = 1;  // if IMPLEMENTATION_READ is BGRA, then use it as it's
                        // probably faster then RGBA.
-    GLvoid *pixels = malloc(width * height * 4);
+    GLvoid *pixels = alloc_scratch(width, height, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+    if (!pixels) {
+        readfboEnd();
+        errorShim(GL_OUT_OF_MEMORY);
+        return;
+    }
     gles_glReadPixels(x, y, width, height, use_bgra ? GL_BGRA : GL_RGBA,
                       GL_UNSIGNED_BYTE, pixels);
     if (!pixel_convert(pixels, &dst, width, height,
@@ -293,18 +385,45 @@ void APIENTRY_GL4ES gl4es_glGetTexImage(GLenum target,
     int nheight = bound->nheight;
     int shrink = bound->shrink;
     if (level != 0) {
-        void *tmp = malloc(width * height *
-                           pixel_sizeof(format, type));  // tmp space...
+        // Level 0 reads back tightly packed and into client memory whatever
+        // pack buffer the application has bound. The framebuffer readback
+        // returns the unshrunk size; the texcopydata shadow holds the shrunk
+        // texture, so only the former is scaled back up. Zeroed so a level 0
+        // that writes nothing yields black rather than stale heap.
+        if (!(globals4es.texcopydata && texture_shadow_current(bound))) {
+            width <<= shrink;
+            height <<= shrink;
+        }
+        void *tmp = alloc_scratch(width, height, format, type, 1);
+        if (!tmp) {
+            errorShim(GL_OUT_OF_MEMORY);
+            return;
+        }
         void *tmp2;
+        glbuffer_t *pack = glstate->vao->pack;
+        glstate->vao->pack = NULL;
+        copy_layout_t saved = begin_copy_layout();
         gl4es_glGetTexImage(map_tex_target(target), 0, format, type, tmp);
+        set_copy_layout(saved);
+        glstate->vao->pack = pack;
+        if (pack)
+            img = (char *) img + (uintptr_t) pack->data;
         for (int i = 0; i < level; i++) {
+            tmp2 = NULL;
             pixel_halfscale(tmp, &tmp2, width, height, format, type);
             free(tmp);
             tmp = tmp2;
+            if (!tmp) {
+                errorShim(GL_OUT_OF_MEMORY);
+                return;
+            }
             width = nlevel(width, 1);
             height = nlevel(height, 1);
         }
-        memcpy(img, tmp, width * height * pixel_sizeof(format, type));
+        if (!pixel_convert_aligned(tmp, &img, width, height, format, type,
+                                   format, type, 0, 1,
+                                   glstate->texture.pack_align))
+            errorShim(GL_OUT_OF_MEMORY);
         free(tmp);
         return;
     }
@@ -321,11 +440,11 @@ void APIENTRY_GL4ES gl4es_glGetTexImage(GLenum target,
     GLvoid *dst = img;
     if (glstate->vao->pack)
         dst = (char *) dst + (uintptr_t) glstate->vao->pack->data;
-    if (globals4es.texcopydata && bound->data) {
+    if (globals4es.texcopydata && texture_shadow_current(bound)) {
         noerrorShim();
-        if (!pixel_convert(bound->data, &dst, width, height, GL_RGBA,
-                           GL_UNSIGNED_BYTE, format, type, 0,
-                           glstate->texture.pack_align))
+        if (!pixel_convert_aligned(bound->data, &dst, width, height, GL_RGBA,
+                                   GL_UNSIGNED_BYTE, format, type, 0, 1,
+                                   glstate->texture.pack_align))
             printf("LIBGL: Error on pixel_convert while glGetTexImage\n");
     } else {
         // Setup an FBO the same size of the texture

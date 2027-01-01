@@ -257,6 +257,7 @@ static inline bool remap_pixel(const GLvoid *src,
                     color[dst_color->green] = pixel.g;
                     color[dst_color->blue] = pixel.b;
                     color[dst_color->alpha] = pixel.a;
+
                         // TODO: can I macro this or something? it follows a
                         // pretty strict form.
                             *d = (((GLuint) (color[3]) & 0x01)) |
@@ -418,6 +419,7 @@ static inline bool transform_pixel(const GLvoid *src,
                     color[src_color->green] = pixel.g;
                     color[src_color->blue] = pixel.b;
                     color[src_color->alpha] = pixel.a;
+
                         // TODO: can I macro this or something? it follows a
                         // pretty strict form.
                             *d = (((GLuint) (color[3]) & 0x01)) |
@@ -581,6 +583,7 @@ static inline bool half_pixel(const GLvoid *src0,
                     color[src_color->green] = pixel.g;
                     color[src_color->blue] = pixel.b;
                     color[src_color->alpha] = pixel.a;
+
                         // TODO: can I macro this or something? it follows a
                         // pretty strict form.
                             *d = (((GLuint) (color[3]) & 0x01)) |
@@ -762,6 +765,7 @@ static inline bool quarter_pixel(const GLvoid *src[16],
                     color[src_color->green] = pixel.g;
                     color[src_color->blue] = pixel.b;
                     color[src_color->alpha] = pixel.a;
+
                         // TODO: can I macro this or something? it follows a
                         // pretty strict form.
                             *d = (((GLuint) (color[3]) & 0x01)) |
@@ -804,22 +808,38 @@ bool pixel_convert(const GLvoid *src,
                    GLuint stride,
                    GLuint align)
 {
+    return pixel_convert_aligned(src, dst, width, height, src_format, src_type,
+                                 dst_format, dst_type, stride, align, align);
+}
+
+bool pixel_convert_aligned(const GLvoid *src,
+                           GLvoid **dst,
+                           GLuint width,
+                           GLuint height,
+                           GLenum src_format,
+                           GLenum src_type,
+                           GLenum dst_format,
+                           GLenum dst_type,
+                           GLuint stride,
+                           GLuint src_align,
+                           GLuint dst_align)
+{
     const colorlayout_t *src_color, *dst_color;
-    GLuint pixels = width * height;
     if (src_type == GL_INT8_REV)
         src_type = GL_UNSIGNED_BYTE;
     if (dst_type == GL_INT8_REV)
         dst_type = GL_UNSIGNED_BYTE;
-    GLuint dst_size =
-        height * widthalign(width * pixel_sizeof(dst_format, dst_type), align);
-    GLuint dst_width2 = widthalign(
-        (stride ? stride : width) * pixel_sizeof(dst_format, dst_type), align);
-    GLuint dst_width =
-        dst_width2 - (width * pixel_sizeof(dst_format, dst_type));
-    GLuint src_width =
-        widthalign(width * pixel_sizeof(src_format, src_type), align);
-    GLuint src_widthadj =
-        src_width - (width * pixel_sizeof(src_format, src_type));
+    const size_t dst_pixel = pixel_sizeof(dst_format, dst_type);
+    const size_t dst_pitch =
+        widthalign((stride ? stride : width) * dst_pixel, dst_align);
+    if (height && dst_pitch > SIZE_MAX / height)
+        return false;
+    const size_t dst_size = height * dst_pitch;
+    const size_t dst_pad = dst_pitch - width * dst_pixel;
+    const size_t src_bytes =
+        (size_t) width * pixel_sizeof(src_format, src_type);
+    const size_t src_pitch = widthalign(src_bytes, src_align);
+    const size_t src_widthadj = src_pitch - src_bytes;
 
     if (src_type == GL_HALF_FLOAT)
         src_type = GL_HALF_FLOAT_OES;
@@ -833,12 +853,14 @@ bool pixel_convert(const GLvoid *src,
             LOGE("pixel conversion, unknown format size, anticipated abort\n");
             return false;
         }
-        if (*dst == NULL)  // alloc dst only if dst==NULL
-            *dst = malloc(dst_size);
-        if (stride)  // for in-place conversion
+        // alloc dst only if dst==NULL
+        if (*dst == NULL && !(*dst = malloc(dst_size)))
+            return false;
+
+        if (src_widthadj || dst_pad)
             for (int yy = 0; yy < height; yy++)
-                memcpy((char *) (*dst) + yy * dst_width2,
-                       (char *) src + yy * src_width, src_width);
+                memcpy((char *) (*dst) + (size_t) yy * dst_pitch,
+                       (char *) src + (size_t) yy * src_pitch, src_bytes);
         else
             memcpy(*dst, src, dst_size);
         return true;
@@ -852,10 +874,15 @@ bool pixel_convert(const GLvoid *src,
     }
     GLsizei src_stride = pixel_sizeof(src_format, src_type);
     GLsizei dst_stride = pixel_sizeof(dst_format, dst_type);
-    if (*dst == src || *dst == NULL)
-        *dst = malloc(dst_size);
-    uintptr_t src_pos = widthalign((uintptr_t) src, align);
-    uintptr_t dst_pos = widthalign((uintptr_t) *dst, align);
+    if (*dst == src || *dst == NULL) {
+        GLvoid *buf = malloc(dst_size);
+        if (!buf)
+            return false;
+        *dst = buf;
+    }
+    uintptr_t src_pos = (uintptr_t) src;
+    uintptr_t dst_pos = (uintptr_t) *dst;
+
     // fast optimized loop for common conversion cases first... TODO: Rewrite
     // that with some Macro, it's obviously doable to simplify the reading (and
     // writing) of all this simple BGRA <-> RGBA / UNSIGNED_BYTE
@@ -872,7 +899,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -891,7 +918,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -910,7 +937,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -926,7 +953,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -941,7 +968,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -961,7 +988,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -981,7 +1008,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1000,7 +1027,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1019,7 +1046,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1036,7 +1063,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1053,7 +1080,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1069,7 +1096,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1087,7 +1114,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1105,7 +1132,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1124,7 +1151,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1143,7 +1170,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1162,7 +1189,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1181,7 +1208,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1200,7 +1227,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1219,7 +1246,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
         return true;
@@ -1257,7 +1284,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
     } else {
@@ -1268,7 +1295,7 @@ bool pixel_convert(const GLvoid *src,
                 src_pos += src_stride;
                 dst_pos += dst_stride;
             }
-            dst_pos += dst_width;
+            dst_pos += dst_pad;
             src_pos += src_widthadj;
         }
     }
@@ -1327,7 +1354,7 @@ bool pixel_scale(const GLvoid *old,
     uintptr_t src, pos, pixel;
 
     pixel_size = pixel_sizeof(format, type);
-    dst = malloc(pixel_size * new_width * new_height);
+    dst = malloc((size_t) pixel_size * new_width * new_height);
     src = (uintptr_t) old;
     pos = (uintptr_t) dst;
     for (int y = 0; y < new_height; y++) {
@@ -1371,7 +1398,11 @@ bool pixel_halfscale(const GLvoid *old,
     uintptr_t src, pos, pix0, pix1, pix2, pix3;
 
     pixel_size = pixel_sizeof(format, type);
-    dst = malloc(pixel_size * new_width * new_height);
+    dst = malloc((size_t) pixel_size * new_width * new_height);
+    if (!dst) {
+        *new = NULL;
+        return false;
+    }
     src = (uintptr_t) old;
     pos = (uintptr_t) dst;
     const int dx = (width > 1) ? 1 : 0;
@@ -1402,8 +1433,14 @@ bool pixel_halfscale(const GLvoid *old,
             pix1 = src + ((x * mx + dx) + (y * my) * width) * pixel_size;
             pix2 = src + ((x * mx) + (y * my + dy) * width) * pixel_size;
             pix3 = src + ((x * mx + dx) + (y * my + dy) * width) * pixel_size;
-            half_pixel((GLvoid *) pix0, (GLvoid *) pix1, (GLvoid *) pix2,
-                       (GLvoid *) pix3, (GLvoid *) pos, src_color, type);
+            if (!half_pixel((GLvoid *) pix0, (GLvoid *) pix1, (GLvoid *) pix2,
+                            (GLvoid *) pix3, (GLvoid *) pos, src_color, type)) {
+                // Unsupported type: hand back black rather than heap bytes,
+                // since callers upload *new without checking the result.
+                memset(dst, 0, (size_t) pixel_size * new_width * new_height);
+                *new = dst;
+                return false;
+            }
             pos += pixel_size;
         }
     }
@@ -1436,7 +1473,7 @@ bool pixel_thirdscale(const GLvoid *old,
 
     pixel_size = pixel_sizeof(format, type);
     dest_size = pixel_sizeof(format, GL_UNSIGNED_SHORT_4_4_4_4);
-    dst = malloc(dest_size * new_width * new_height);
+    dst = malloc((size_t) dest_size * new_width * new_height);
     src = (uintptr_t) old;
     pos = (uintptr_t) dst;
     const int dx = (width > 1) ? 1 : 0;
@@ -1483,7 +1520,7 @@ bool pixel_quarterscale(const GLvoid *old,
     uintptr_t src, pos, pix[16];
 
     pixel_size = pixel_sizeof(format, type);
-    dst = malloc(pixel_size * new_width * new_height);
+    dst = malloc((size_t) pixel_size * new_width * new_height);
     src = (uintptr_t) old;
     pos = (uintptr_t) dst;
     const int dxs[4] = {0, width > 1 ? 1 : 0, width > 2 ? 2 : 0,
@@ -1544,17 +1581,13 @@ bool pixel_doublescale(const GLvoid *old,
     GLuint pixel_size, new_width, new_height;
     new_width = width * 2;
     new_height = height * 2;
-    const colorlayout_t *src_color;
-    src_color = get_color_map(format);
     GLvoid *dst;
     uintptr_t src, pos, pix0;
 
     pixel_size = pixel_sizeof(format, type);
-    dst = malloc(pixel_size * new_width * new_height);
+    dst = malloc((size_t) pixel_size * new_width * new_height);
     src = (uintptr_t) old;
     pos = (uintptr_t) dst;
-    const int dx = (width > 1) ? 1 : 0;
-    const int dy = (height > 1) ? 1 : 0;
     for (int y = 0; y + 1 < new_height; y += 2) {
         for (int x = 0; x + 1 < new_width; x += 2) {
             pix0 = src + ((x / 2) + (y / 2) * width) * pixel_size;

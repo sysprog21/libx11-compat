@@ -365,9 +365,10 @@ void freeStatus(sCurStatus *curStatus)
 
 int appendString(sCurStatus *curStatusPtr, const char *str, size_t strLen)
 {
-    if (strLen == (size_t) -1) {
-        strLen = strlen(str);
-    }
+    // Append at most strLen bytes, never past the end of str. Callers pass
+    // (size_t)-1 for the whole string, and a prefix length such as 1 for
+    // &"0123456789"[i]; copying the whole tail there overran the buffer.
+    strLen = strnlen(str, strLen);
 
     if (curStatusPtr->outLeft < strLen) {
         char *oldOut = curStatusPtr->outputString;
@@ -400,7 +401,8 @@ int appendString(sCurStatus *curStatusPtr, const char *str, size_t strLen)
             return 1;
         })
 
-    strcpy(curStatusPtr->outputEnd, str);
+    memcpy(curStatusPtr->outputEnd, str, strLen);
+    curStatusPtr->outputEnd[strLen] = '\0';
     curStatusPtr->outLen += strLen;
     curStatusPtr->outLeft -= strLen;
     curStatusPtr->outputEnd += strLen;
