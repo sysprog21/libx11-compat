@@ -9984,8 +9984,8 @@ static int test_snap_axis_to_increment(Display *display)
           "snap: result below min should clamp to min");
 
     /* Base size (i == 0) is reachable: a size in [base, base+inc) rounds down
-     * to base, not up to base+inc. base 80 inc 8, current 84 -> 80 + (4/8)*8
-     * = 80.
+     * to base, not up to base+inc. With base 80 and inc 8, a current size of 84
+     * rounds to 80, since (4/8)*8 truncates to 0.
      */
     CHECK(libx11CompatSnapAxisToIncrement(84, 8, 80, 0) == 80,
           "snap: a size within one increment of base rounds down to base");
