@@ -117,7 +117,7 @@ define raster_reference
 $(OUT)/tests/probe-$(1)-system: tests/$(2).c tests/probe-hash.h | $(OUT)
 	@mkdir -p $$(dir $$@)
 	@echo "  CC      $$< (system X11 $(1))"
-	$$(Q)$$(CC) $$(CFLAGS_EXTRA) $(3) $$< $$$$($$(PKG_CONFIG) --cflags --libs x11) -o $$@
+	$$(Q)$$(CC) $$(CFLAGS_EXTRA) $(3) $$< $$$$($$(PKG_CONFIG) --cflags --libs x11) $(4) -o $$@
 
 $(OUT)/tests/probe-$(1)-compat: tests/$(2).c tests/probe-hash.h $(TARGET)
 	@mkdir -p $$(dir $$@)
@@ -163,7 +163,7 @@ $(eval $(call raster_reference,wide-dashed-groups,probe-polygon-reference,-DPROB
 $(eval $(call raster_reference,wide-joins,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_JOINS))
 $(eval $(call raster_reference,bitmap,test-bitmap-file))
 $(eval $(call raster_reference,draw-gaps,probe-draw-gaps))
-$(eval $(call raster_reference,copy-source,probe-copy-source))
+$(eval $(call raster_reference,copy-source,probe-copy-source,,-lXext))
 $(eval $(call raster_reference,clip-mask,probe-clip-mask))
 $(eval $(call raster_reference,wide-dashes,probe-dash))
 $(eval $(call raster_reference,wide-arcs,probe-arc-dash))

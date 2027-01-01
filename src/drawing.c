@@ -2829,30 +2829,10 @@ static Bool gcClipRegion(SDL_Renderer *renderer,
 
     const GraphicContext *gContext = gc ? GET_GC(gc) : NULL;
     if (gContext && gContext->clipRectanglesSet) {
-        enum { INLINE_BOXES = 16 };
-        pixman_box32_t inlineBoxes[INLINE_BOXES], *boxes = inlineBoxes;
-        int used = 0;
-        if (gContext->clipRectCount > INLINE_BOXES) {
-            boxes = malloc((size_t) gContext->clipRectCount * sizeof(*boxes));
-            if (!boxes)
-                return False;
-        }
-        for (int i = 0; i < gContext->clipRectCount; i++) {
-            const SDL_Rect *source = &gContext->clipRects[i];
-            int64_t left = (int64_t) gContext->clipOriginX + source->x;
-            int64_t top = (int64_t) gContext->clipOriginY + source->y;
-            int64_t right = MIN(left + source->w, base.x + base.w);
-            int64_t bottom = MIN(top + source->h, base.y + base.h);
-            left = MAX(left, base.x);
-            top = MAX(top, base.y);
-            if (left < right && top < bottom)
-                boxes[used++] = (pixman_box32_t) {(int) left, (int) top,
-                                                  (int) right, (int) bottom};
-        }
-        Bool ok = pixman_region32_init_rects(out, boxes, used);
-        if (boxes != inlineBoxes)
-            free(boxes);
-        if (!ok)
+        const pixman_box32_t request = {base.x, base.y, base.x + base.w,
+                                        base.y + base.h};
+        if (!regionCutMoved(&gContext->clipRegion, &request,
+                            gContext->clipOriginX, gContext->clipOriginY, out))
             return False;
     } else {
         pixman_region32_init_rect(out, base.x, base.y, (unsigned int) base.w,

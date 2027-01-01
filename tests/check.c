@@ -1325,7 +1325,8 @@ static int test_gc(Display *display)
     XUnionRectWithRegion(&clipRects[0], region, region);
     XUnionRectWithRegion(&clipRects[1], region, region);
     CHECK(XSetRegion(display, gc, region), "XSetRegion failed");
-    CHECK(gContext->clipRectanglesSet && gContext->clipRectCount == 2,
+    CHECK(gContext->clipRectanglesSet &&
+              pixman_region32_n_rects(&gContext->clipRegion) == 2,
           "XSetRegion did not preserve region rect count in GC clip");
     XDestroyRegion(region);
     CHECK(XSetClipMask(display, gc, None), "XSetClipMask(None) failed");
@@ -13813,8 +13814,13 @@ static int test_clip_mask(Display *display)
     GC gc = XCreateGC(display, window, 0, NULL);
     CHECK(XSetClipMask(display, gc, mask), "clip mask: not accepted");
     GraphicContext *context = GET_GC(gc);
-    CHECK(context->clipRectCount == 1 && context->clipRects[0].h == 3,
-          "clip mask: equal rows were not merged");
+    {
+        int boxCount;
+        pixman_box32_t *boxes =
+            pixman_region32_rectangles(&context->clipRegion, &boxCount);
+        CHECK(boxCount == 1 && boxes[0].y2 - boxes[0].y1 == 3,
+              "clip mask: equal rows were not merged");
+    }
     unsigned long next = NextRequest(display);
     XSetClipMask(display, gc, mask);
     CHECK(NextRequest(display) == next + 1,
@@ -13854,9 +13860,14 @@ static int test_clip_mask(Display *display)
     XSetErrorHandler(oldHandler);
     GET_GC(failing)->font = None;
     XFreeGC(display, failing);
-    CHECK(!copied && GET_GC(copy)->clipRects[0].w == 4 &&
-              GET_GC(copy)->clipOriginX == 5,
-          "clip mask: a failed XCopyGC changed the clip");
+    {
+        int boxCount;
+        pixman_box32_t *boxes =
+            pixman_region32_rectangles(&GET_GC(copy)->clipRegion, &boxCount);
+        CHECK(!copied && boxCount == 1 && boxes[0].x2 - boxes[0].x1 == 4 &&
+                  GET_GC(copy)->clipOriginX == 5,
+              "clip mask: a failed XCopyGC changed the clip");
+    }
 
     /* A copy from outside its source paints and reports only inside the clip.
      */
@@ -20492,6 +20503,24 @@ static int test_sibling_occlusion_respects_shape(Display *display)
     return 1;
 }
 
+/* Whether a fill of window reaches the pixel (x, y): fills it with a color
+ * and with another one, and sees if it changed.
+ */
+static Bool fill_reaches_pixel(Display *display,
+                               Window window,
+                               GC gc,
+                               int x,
+                               int y)
+{
+    unsigned long seen[2];
+    for (int i = 0; i < 2; i++) {
+        XSetForeground(display, gc, i ? 0xFF102030 : 0xFF405060);
+        XFillRectangle(display, window, gc, 0, 0, 32, 24);
+        seen[i] = pixel_at(display, window, x, y);
+    }
+    return seen[0] != seen[1];
+}
+
 /* A bounding shape hides nothing outside its own window, however far it
  * extends. Xvfb draws there too.
  */
@@ -20563,6 +20592,30 @@ static int test_sibling_occlusion_shape_ends_at_frame(Display *display)
           "shape extent: a shape hid pixels outside its window");
     CHECK(postOpen != preOpen,
           "shape extent: open lower pixel did not receive fill");
+
+    /* Move the upper window over the lower one and change its shape, which has
+     * to change what it hides: replaced, offset, then cleared. Lower pixels
+     * (8,2) and (13,2) lie under columns 12 and 17 of the parent, and (20,2)
+     * past the upper window's frame.
+     */
+    XMoveWindow(display, upper, 10, 8);
+    XRectangle part = {0, 0, 4, 16};
+    XShapeCombineRectangles(display, upper, ShapeBounding, 0, 0, &part, 1,
+                            ShapeSet, Unsorted);
+    CHECK(!fill_reaches_pixel(display, lower, gc, 8, 2) &&
+              fill_reaches_pixel(display, lower, gc, 13, 2) &&
+              fill_reaches_pixel(display, lower, gc, 20, 2),
+          "shape extent: a replaced shape hid the wrong pixels");
+    XShapeOffsetShape(display, upper, ShapeBounding, 4, 0);
+    CHECK(fill_reaches_pixel(display, lower, gc, 8, 2) &&
+              !fill_reaches_pixel(display, lower, gc, 13, 2) &&
+              fill_reaches_pixel(display, lower, gc, 20, 2),
+          "shape extent: an offset shape hid the wrong pixels");
+    XShapeCombineMask(display, upper, ShapeBounding, 0, 0, None, ShapeSet);
+    CHECK(!fill_reaches_pixel(display, lower, gc, 8, 2) &&
+              !fill_reaches_pixel(display, lower, gc, 13, 2) &&
+              fill_reaches_pixel(display, lower, gc, 20, 2),
+          "shape extent: a cleared shape did not hide the whole frame");
 
     XFreeGC(display, gc);
     XFreeGC(display, maskGC);

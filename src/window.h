@@ -296,10 +296,15 @@ typedef struct {
     long doNotPropagateMask;
     Bool overrideRedirect;
     Bool internal;
+    /* Each shape mask and its active pixels as a region in mask coordinates,
+     * built when the mask is installed. The offsets place both in the window.
+     */
     SDL_Surface *shapeBoundingMask;
+    pixman_region32_t shapeBoundingRegion;
     int shapeBoundingOffsetX;
     int shapeBoundingOffsetY;
     SDL_Surface *shapeClipMask;
+    pixman_region32_t shapeClipRegion;
     int shapeClipOffsetX;
     int shapeClipOffsetY;
 

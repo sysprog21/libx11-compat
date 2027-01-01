@@ -271,6 +271,29 @@ int main(void)
         XCopyGC(dpy, gc, GCClipMask, copy);
         draw("copied no clip", d, source, copy);
 
+        /* An empty clip hides everything, drawn on a GC of its own. */
+        GC hidden = XCreateGC(dpy, d, 0, NULL);
+        XSetClipRectangles(dpy, hidden, 0, 0, rects, 0, Unsorted);
+        draw("empty clip", d, source, hidden);
+        XFreeGC(dpy, hidden);
+
+        /* A copy keeps its own clip when the source and its mask are gone, and
+         * moving its origin moves that clip.
+         */
+        Pixmap shortLived = makeMask();
+        GC original = XCreateGC(dpy, d, 0, NULL);
+        XSetClipMask(dpy, original, shortLived);
+        GC kept = XCreateGC(dpy, d, 0, NULL);
+        XCopyGC(dpy, original, GCClipMask, kept);
+        XFreeGC(dpy, original);
+        XFreePixmap(dpy, shortLived);
+        draw("copy after source freed", d, source, kept);
+        XSetClipOrigin(dpy, kept, 4, 1);
+        draw("copy origin moved after source freed", d, source, kept);
+        XSetClipOrigin(dpy, kept, -3, 2);
+        draw("copy origin moved again", d, source, kept);
+        XFreeGC(dpy, kept);
+
         mask = makeMask();
         XGCValues values = {.clip_mask = mask, .clip_x_origin = 3};
         GC made = XCreateGC(dpy, d, GCClipMask | GCClipXOrigin, &values);

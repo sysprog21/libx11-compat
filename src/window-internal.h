@@ -176,6 +176,24 @@ void computeUnobscuredRegion(Window window,
                              pixman_region32_t *out);
 const pixman_region32_t *ensureUnobscuredRegion(Window window);
 
+/* The active pixels of a shape mask as a region in mask coordinates. Returns
+ * False when out of memory, with out empty and safe to finalize.
+ */
+Bool initShapeMaskRegion(SDL_Surface *mask, pixman_region32_t *out);
+
+/* The part of a region kept in coordinates based at (baseX, baseY) that lies
+ * inside within, given in the coordinates of the result, into the
+ * uninitialized out. Regions are banded, so the rows are found by bisection and
+ * the cost follows the result and not the size of region. The math is 64-bit,
+ * so a far-away base cannot overflow; the result must fit in ints. Returns
+ * False when out of memory, with out empty and safe to finalize.
+ */
+Bool regionCutMoved(const pixman_region32_t *region,
+                    const pixman_box32_t *within,
+                    int64_t baseX,
+                    int64_t baseY,
+                    pixman_region32_t *out);
+
 /* Cut a region in window coordinates to the window's own bounding and clip
  * shapes, which the cached regions above leave out.
  */

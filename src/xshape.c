@@ -379,6 +379,19 @@ Status XShapeQueryVersion(Display *dpy,
     return 1;
 }
 
+/* Either kind of shape changes what the window and its descendants may draw
+ * in: their visible regions are stale, and so is any text recorded as drawn
+ * where the shape hid it.
+ */
+static void invalidateShapeDependents(Window window)
+{
+    invalidateVisibleRegionForTopLevel(window);
+    WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
+    SDL_Rect frame = {0, 0, (int) MIN(windowStruct->w, (unsigned) INT_MAX),
+                      (int) MIN(windowStruct->h, (unsigned) INT_MAX)};
+    invalidateTextStampsForDrawableRect(window, &frame);
+}
+
 /* Combine an already-rasterized source mask (srcSurface, at window-relative
  * offset srcOffsetX/Y) into the window's bounding or clip slot. srcSurface may
  * be NULL: with ShapeSet that clears the slot, with any other op it is the
@@ -412,16 +425,29 @@ static void installShapeCombine(Display *dpy,
     if (!newMask && !(!srcSurface && op == ShapeSet))
         return;
 
+    /* Read the new mask's active pixels before anything is replaced, so that
+     * running out of memory keeps the shape the window has.
+     */
+    pixman_region32_t *regionSlot = destKind == ShapeBounding
+                                        ? &window->shapeBoundingRegion
+                                        : &window->shapeClipRegion;
+    pixman_region32_t newRegion;
+    pixman_region32_init(&newRegion);
+    if (newMask && !initShapeMaskRegion(newMask, &newRegion)) {
+        SDL_FreeSurface(newMask);
+        return;
+    }
+
     if (*maskSlot)
         SDL_FreeSurface(*maskSlot);
     *maskSlot = newMask;
+    pixman_region32_fini(regionSlot);
+    *regionSlot = newRegion;
     *offsetXSlot = newMask ? newOffsetX : 0;
     *offsetYSlot = newMask ? newOffsetY : 0;
 
-    if (destKind != ShapeBounding)
-        return;
-    invalidateVisibleRegionForTopLevel(dest);
-    if (*maskSlot)
+    invalidateShapeDependents(dest);
+    if (destKind == ShapeBounding && *maskSlot)
         repaintBoundingMask(dpy, dest);
 }
 
@@ -730,10 +756,9 @@ void XShapeOffsetShape(Display *dpy, XID dest, int destKind, int xOff, int yOff)
     *offsetXSlot = newX;
     *offsetYSlot = newY;
 
-    if (destKind != ShapeBounding)
-        return;
-    invalidateVisibleRegionForTopLevel(dest);
-    repaintBoundingMask(dpy, dest);
+    invalidateShapeDependents(dest);
+    if (destKind == ShapeBounding)
+        repaintBoundingMask(dpy, dest);
 }
 
 Status XShapeQueryExtents(Display *dpy,

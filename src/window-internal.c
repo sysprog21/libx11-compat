@@ -239,9 +239,11 @@ void initWindowStruct(WindowStruct *windowStruct,
     windowStruct->overrideRedirect = False;
     windowStruct->internal = False;
     windowStruct->shapeBoundingMask = NULL;
+    pixman_region32_init(&windowStruct->shapeBoundingRegion);
     windowStruct->shapeBoundingOffsetX = 0;
     windowStruct->shapeBoundingOffsetY = 0;
     windowStruct->shapeClipMask = NULL;
+    pixman_region32_init(&windowStruct->shapeClipRegion);
     windowStruct->shapeClipOffsetX = 0;
     windowStruct->shapeClipOffsetY = 0;
     windowStruct->deferredTransientParent = None;
@@ -320,6 +322,8 @@ static void freeWindowStructStorage(WindowStruct *windowStruct)
         SDL_FreeSurface(windowStruct->shapeBoundingMask);
     if (windowStruct->shapeClipMask)
         SDL_FreeSurface(windowStruct->shapeClipMask);
+    pixman_region32_fini(&windowStruct->shapeBoundingRegion);
+    pixman_region32_fini(&windowStruct->shapeClipRegion);
     free(windowStruct->colormapWindows);
     free(windowStruct->presentReadback);
     free(windowStruct->glxCompositeFlip);
@@ -1683,64 +1687,156 @@ static Bool shapeMaskPixelActive(SDL_Surface *mask, int x, int y)
     return r || g || b;
 }
 
-/* The active pixels of a shape mask placed at (baseX, baseY), cut to "within".
- * Only that part of the mask is read. The math is 64-bit so a far-away mask
- * cannot overflow the ints pixman expects.
+/* The active pixels of a shape mask as a region in mask coordinates, read once
+ * when the mask is installed. Each run of a row is one box.
+ *
+ * Returns False when out of memory, leaving out empty.
  */
-static void initShapeMaskRegion(SDL_Surface *mask,
-                                int64_t baseX,
-                                int64_t baseY,
-                                const pixman_box32_t *within,
-                                pixman_region32_t *out)
+Bool initShapeMaskRegion(SDL_Surface *mask, pixman_region32_t *out)
 {
     pixman_region32_init(out);
-    int64_t left = within->x1 - baseX, right = within->x2 - baseX;
-    int64_t top = within->y1 - baseY, bottom = within->y2 - baseY;
-    if (left < 0)
-        left = 0;
-    if (top < 0)
-        top = 0;
-    if (right > mask->w)
-        right = mask->w;
-    if (bottom > mask->h)
-        bottom = mask->h;
-    for (int64_t y = top; y < bottom; y++) {
-        int64_t x = left;
-        while (x < right) {
-            while (x < right && !shapeMaskPixelActive(mask, (int) x, (int) y))
+    pixman_box32_t *boxes = NULL;
+    size_t count = 0, capacity = 0;
+    size_t above = 0; /* first box of the previous row with new runs */
+    for (int y = 0; y < mask->h; y++) {
+        size_t rowStart = count;
+        int x = 0;
+        while (x < mask->w) {
+            while (x < mask->w && !shapeMaskPixelActive(mask, x, y))
                 x++;
-            int64_t start = x;
-            while (x < right && shapeMaskPixelActive(mask, (int) x, (int) y))
+            int start = x;
+            while (x < mask->w && shapeMaskPixelActive(mask, x, y))
                 x++;
-            if (x > start)
-                pixman_region32_union_rect(out, out, (int) (baseX + start),
-                                           (int) (baseY + y),
-                                           (unsigned int) (x - start), 1);
+            if (x == start)
+                continue;
+            if (count == capacity) {
+                size_t grown = capacity ? capacity * 2 : 64;
+                pixman_box32_t *bigger =
+                    grown <= INT_MAX && grown <= SIZE_MAX / sizeof(*boxes)
+                        ? realloc(boxes, grown * sizeof(*boxes))
+                        : NULL;
+                if (!bigger) {
+                    free(boxes);
+                    return False;
+                }
+                boxes = bigger;
+                capacity = grown;
+            }
+            boxes[count++] = (pixman_box32_t) {start, y, x, y + 1};
+        }
+
+        /* A row with the runs of the one above only makes it taller. */
+        size_t runs = count - rowStart;
+        Bool same = runs > 0 && rowStart - above == runs;
+        for (size_t i = 0; same && i < runs; i++)
+            same = boxes[above + i].x1 == boxes[rowStart + i].x1 &&
+                   boxes[above + i].x2 == boxes[rowStart + i].x2 &&
+                   boxes[above + i].y2 == y;
+        if (same) {
+            for (size_t i = 0; i < runs; i++)
+                boxes[above + i].y2++;
+            count = rowStart;
+        } else {
+            above = rowStart;
         }
     }
+    Bool ok = pixman_region32_init_rects(out, boxes, (int) count);
+    free(boxes);
+    return ok;
 }
 
-void intersectWindowShape(Window window, pixman_region32_t *region)
+Bool regionCutMoved(const pixman_region32_t *region,
+                    const pixman_box32_t *within,
+                    int64_t baseX,
+                    int64_t baseY,
+                    pixman_region32_t *out)
 {
-    WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
+    const int64_t left = within->x1 - baseX, right = within->x2 - baseX;
+    const int64_t top = within->y1 - baseY, bottom = within->y2 - baseY;
+    int count = 0;
+    const pixman_box32_t *source =
+        pixman_region32_rectangles((pixman_region32_t *) region, &count);
+    int first = 0, end = count;
+    while (first < end) { /* the first box reaching below top */
+        int middle = first + (end - first) / 2;
+        if (source[middle].y2 > top)
+            end = middle;
+        else
+            first = middle + 1;
+    }
+    int last = count;
+    for (int low = first; low < last;) { /* the first box starting at bottom */
+        int middle = low + (last - low) / 2;
+        if (source[middle].y1 >= bottom)
+            last = middle;
+        else
+            low = middle + 1;
+    }
+
+    /* At most one box for each in the rows, so no growing. */
+    enum { INLINE_BOXES = 16 };
+    pixman_box32_t inlineBoxes[INLINE_BOXES], *boxes = inlineBoxes;
+    if (last - first > INLINE_BOXES) {
+        boxes = malloc((size_t) (last - first) * sizeof(*boxes));
+        if (!boxes) {
+            pixman_region32_init(out);
+            return False;
+        }
+    }
+    int used = 0;
+    for (int i = first; i < last; i++) {
+        if (source[i].x2 <= left || source[i].x1 >= right)
+            continue;
+        boxes[used++] = (pixman_box32_t) {
+            (int) (MAX((int64_t) source[i].x1, left) + baseX),
+            (int) (MAX((int64_t) source[i].y1, top) + baseY),
+            (int) (MIN((int64_t) source[i].x2, right) + baseX),
+            (int) (MIN((int64_t) source[i].y2, bottom) + baseY)};
+    }
+    Bool ok = pixman_region32_init_rects(out, boxes, used);
+    if (boxes != inlineBoxes)
+        free(boxes);
+    return ok;
+}
+
+/* Cut region to the bounding and clip shapes of a window whose origin lies at
+ * (originX, originY) in the region's coordinates.
+ */
+static void intersectShapesAt(const WindowStruct *windowStruct,
+                              int64_t originX,
+                              int64_t originY,
+                              pixman_region32_t *region)
+{
     struct {
         SDL_Surface *mask;
+        const pixman_region32_t *shape;
         int x, y;
     } shapes[] = {
-        {windowStruct->shapeBoundingMask, windowStruct->shapeBoundingOffsetX,
+        {windowStruct->shapeBoundingMask, &windowStruct->shapeBoundingRegion,
+         windowStruct->shapeBoundingOffsetX,
          windowStruct->shapeBoundingOffsetY},
-        {windowStruct->shapeClipMask, windowStruct->shapeClipOffsetX,
-         windowStruct->shapeClipOffsetY},
+        {windowStruct->shapeClipMask, &windowStruct->shapeClipRegion,
+         windowStruct->shapeClipOffsetX, windowStruct->shapeClipOffsetY},
     };
     for (size_t i = 0; i < 2; i++) {
         if (!shapes[i].mask || !pixman_region32_not_empty(region))
             continue;
         pixman_region32_t shape;
-        initShapeMaskRegion(shapes[i].mask, shapes[i].x, shapes[i].y,
-                            pixman_region32_extents(region), &shape);
+        /* Out of memory draws nothing, and not outside the shape. */
+        if (!regionCutMoved(shapes[i].shape, pixman_region32_extents(region),
+                            originX + shapes[i].x, originY + shapes[i].y,
+                            &shape)) {
+            pixman_region32_clear(region);
+            continue;
+        }
         pixman_region32_intersect(region, region, &shape);
         pixman_region32_fini(&shape);
     }
+}
+
+void intersectWindowShape(Window window, pixman_region32_t *region)
+{
+    intersectShapesAt(GET_WINDOW_STRUCT(window), 0, 0, region);
 }
 
 /* See the declaration in window-internal.h for why the range guard exists. */
@@ -1780,12 +1876,12 @@ static void subtractOccluder(pixman_region32_t *region,
     pixman_box32_t frame = {clampToInt(x1), clampToInt(y1), clampToInt(x2),
                             clampToInt(y2)};
     pixman_region32_t covered;
-    SDL_Surface *mask = occluder->shapeBoundingMask;
-    if (mask)
-        initShapeMaskRegion(mask, rx + occluder->shapeBoundingOffsetX,
-                            ry + occluder->shapeBoundingOffsetY, &frame,
-                            &covered);
-    else
+    if (occluder->shapeBoundingMask) {
+        if (!regionCutMoved(&occluder->shapeBoundingRegion, &frame,
+                            rx + occluder->shapeBoundingOffsetX,
+                            ry + occluder->shapeBoundingOffsetY, &covered))
+            return;
+    } else
         pixman_region32_init_rect(&covered, frame.x1, frame.y1,
                                   (unsigned int) (frame.x2 - frame.x1),
                                   (unsigned int) (frame.y2 - frame.y1));
@@ -1843,6 +1939,11 @@ void computeVisibleRegion(Window window, pixman_region32_t *out)
                              (int64_t) siblingStruct->y - winOY,
                              windowStruct->w, windowStruct->h);
         }
+
+        /* A window is cut to the shapes of its ancestors too. The parent's
+         * origin lies at minus the window's own in the window's frame.
+         */
+        intersectShapesAt(parentStruct, -winOX, -winOY, out);
 
         winOX += (int64_t) parentStruct->x;
         winOY += (int64_t) parentStruct->y;
@@ -2643,6 +2744,11 @@ Bool configureWindow(Display *display,
                 repositionAnchoredPopup(window);
             if (moveSnapshot.surface)
                 SDL_FreeSurface(moveSnapshot.surface);
+
+            /* Descendants clipped by ancestors' shapes cached their visible
+             * regions at the old origin.
+             */
+            invalidateVisibleRegionForTopLevel(window);
             return False;
         }
         if (HAS_VALUE(value_mask, CWWidth))

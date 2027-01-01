@@ -1,6 +1,8 @@
 #include <X11/Xlib.h>
+#include <X11/extensions/shape.h>
 #include "sdl-compat.h"
 #include <stdio.h>
+#include <string.h>
 #include <sys/time.h>
 #include "window.h"
 
@@ -174,6 +176,107 @@ static void bench_next_event_with_queued_motion(Display *display, Window root)
     XDestroyWindow(display, window);
 }
 
+/* A 512x512 checkerboard clip: one tiny request each, so the time is the cost
+ * of applying the clip and not of painting. The origin moves on every request
+ * to show that moving it is cheap. Setup stays outside the timed loop.
+ */
+static void bench_checkerboard_clip_draw_point(Display *display, Window root)
+{
+    enum { SIZE = 512 };
+    static char bits[SIZE * SIZE / 8];
+    for (int y = 0; y < SIZE; y++)
+        memset(bits + y * (SIZE / 8), y & 1 ? 0xAA : 0x55, SIZE / 8);
+    Pixmap mask = XCreateBitmapFromData(display, root, bits, SIZE, SIZE);
+    Pixmap target =
+        XCreatePixmap(display, root, SIZE, SIZE, DefaultDepth(display, 0));
+    GC gc = XCreateGC(display, target, 0, NULL);
+    XSetForeground(display, gc, 0xFF00FF00);
+    XSetClipMask(display, gc, mask);
+    XSync(display, False);
+
+    const int operations = 1000;
+    double start = now_seconds();
+    for (int i = 0; i < operations; i++) {
+        XSetClipOrigin(display, gc, i & 7, (i >> 3) & 7);
+        XDrawPoint(display, target, gc, 100 + (i % 200), 100 + (i / 5) % 200);
+    }
+    XSync(display, False);
+    double elapsed = now_seconds() - start;
+    printf("checkerboard-clip-XDrawPoint %.6f sec %.3f usec/op\n", elapsed,
+           elapsed * 1000000.0 / operations);
+
+    /* Half of the points land on set bits, so a clip that hid or ignored them
+     * would show here and not in the time.
+     */
+    XImage *image =
+        XGetImage(display, target, 0, 0, SIZE, SIZE, AllPlanes, ZPixmap);
+    int painted = 0;
+    if (image) {
+        for (int y = 0; y < SIZE; y++)
+            for (int x = 0; x < SIZE; x++)
+                painted += (XGetPixel(image, x, y) & 0xFFFFFF) == 0x00FF00;
+        XDestroyImage(image);
+    } else {
+        fprintf(stderr, "checkerboard-clip-XDrawPoint: XGetImage failed\n");
+    }
+    printf("checkerboard-clip-XDrawPoint painted %d pixels from %d requests\n",
+           painted, operations);
+
+    XFreeGC(display, gc);
+    XFreePixmap(display, target);
+    XFreePixmap(display, mask);
+}
+
+/* A copy out of a window with a 1000x1000 round shape, which has to cut the
+ * copy to the shape every time. Setup stays outside the timed loop.
+ */
+static void bench_shaped_window_copy(Display *display, Window root)
+{
+    enum { SIZE = 1000 };
+    Window window =
+        XCreateSimpleWindow(display, root, 0, 0, SIZE, SIZE, 0, 0, 0xFFFFFFFF);
+    Pixmap bitmap = XCreatePixmap(display, root, SIZE, SIZE, 1);
+    GC bits = XCreateGC(display, bitmap, 0, NULL);
+    XSetForeground(display, bits, 0);
+    XFillRectangle(display, bitmap, bits, 0, 0, SIZE, SIZE);
+    XSetForeground(display, bits, 1);
+    XFillArc(display, bitmap, bits, 0, 0, SIZE, SIZE, 0, 360 * 64);
+    XShapeCombineMask(display, window, ShapeBounding, 0, 0, bitmap, ShapeSet);
+    XMapWindow(display, window);
+    Pixmap target =
+        XCreatePixmap(display, root, SIZE, SIZE, DefaultDepth(display, 0));
+    GC gc = XCreateGC(display, window, 0, NULL);
+    XSetForeground(display, gc, 0xFF3366CC);
+    XFillRectangle(display, window, gc, 0, 0, SIZE, SIZE);
+    XSync(display, False);
+
+    const int operations = 20;
+    double start = now_seconds();
+    for (int i = 0; i < operations; i++)
+        XCopyArea(display, window, target, gc, 0, 0, SIZE, SIZE, 0, 0);
+    XSync(display, False);
+    double elapsed = now_seconds() - start;
+    printf("shaped-window-XCopyArea %.6f sec %.3f usec/op\n", elapsed,
+           elapsed * 1000000.0 / operations);
+
+    /* The same copy once the shape is cleared, for what the shape costs. */
+    XShapeCombineMask(display, window, ShapeBounding, 0, 0, None, ShapeSet);
+    XSync(display, False);
+    start = now_seconds();
+    for (int i = 0; i < operations; i++)
+        XCopyArea(display, window, target, gc, 0, 0, SIZE, SIZE, 0, 0);
+    XSync(display, False);
+    elapsed = now_seconds() - start;
+    printf("unshaped-window-XCopyArea %.6f sec %.3f usec/op\n", elapsed,
+           elapsed * 1000000.0 / operations);
+
+    XFreeGC(display, gc);
+    XFreeGC(display, bits);
+    XFreePixmap(display, target);
+    XFreePixmap(display, bitmap);
+    XDestroyWindow(display, window);
+}
+
 int main(void)
 {
     Display *display = XOpenDisplay(NULL);
@@ -195,6 +298,8 @@ int main(void)
     bench_visible_window_fill_rectangles(display, root);
     bench_visible_window_draw_strings(display, root);
     bench_next_event_with_queued_motion(display, root);
+    bench_checkerboard_clip_draw_point(display, root);
+    bench_shaped_window_copy(display, root);
     XFreeGC(display, gc);
     XFreePixmap(display, pixmap);
     XCloseDisplay(display);
