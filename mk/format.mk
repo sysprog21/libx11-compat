@@ -6,6 +6,14 @@ SHELL_FORMAT_FILES := $(shell find .ci -type f -name '*.sh' 2>/dev/null | sort)
 
 BLACK ?= black
 
+# Comment reflow. clang-format breaks an over-long comment line but never
+# refills a short-wrapped one, so commentflow settles comment width and runs
+# first; clang-format then normalizes the indentation it produced. Required
+# rather than best-effort: a run that skips it formats to a different standard
+# than the last one did. .ci/check-commentflow.sh holds the file list for both
+# targets and the lint job, so the set rewritten is the set checked.
+COMMENTFLOW ?= commentflow
+
 .PHONY: indent check-format _clang_format_guard _shfmt_guard
 
 # Fail early if mk/toolchain.mk could not locate a clang-format that
@@ -36,8 +44,9 @@ ifneq ($(SHELL_FORMAT_FILES),)
 	fi
 endif
 
-## Format C sources, headers, Python scripts, and shell scripts
+## Reflow comments, then format C sources, headers, Python and shell scripts
 indent: _clang_format_guard _shfmt_guard
+	$(Q)COMMENTFLOW=$(COMMENTFLOW) bash .ci/check-commentflow.sh --write
 	@echo "  FMT     include/ src/ tests/ compat/ ($(CLANG_FORMAT))"
 	$(Q)$(CLANG_FORMAT) -i $(C_FORMAT_FILES)
 ifneq ($(PYTHON_FORMAT_FILES),)
@@ -49,8 +58,9 @@ ifneq ($(SHELL_FORMAT_FILES),)
 	$(Q)$(SHFMT) -w $(SHELL_FORMAT_FILES)
 endif
 
-## Check C, Python, and shell formatting
+## Check comment reflow, C, Python, and shell formatting
 check-format: _clang_format_guard _shfmt_guard
+	$(Q)COMMENTFLOW=$(COMMENTFLOW) bash .ci/check-commentflow.sh
 	@echo "  FMT     include/ src/ tests/ compat/ (check, $(CLANG_FORMAT))"
 	$(Q)$(CLANG_FORMAT) --dry-run --Werror $(C_FORMAT_FILES)
 ifneq ($(PYTHON_FORMAT_FILES),)
