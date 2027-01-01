@@ -171,7 +171,7 @@ $(MOTIF_SRC_STAMP): mk/motif.mk $(MOTIF_PATCHES) $(MOTIF_PATCH_LIST_FILE)
 	      git fetch $(GIT_Q) origin; } && \
 	    git checkout $(GIT_Q) -f --detach $(MOTIF_COMMIT) && \
 	    git reset --hard $(GIT_Q) $(MOTIF_COMMIT) >/dev/null && \
-	    git clean $(GIT_Q) -fdx >/dev/null
+	    git clean $(GIT_Q) -ffdx >/dev/null
 	$(Q)set -e; for patch in $(abspath $(MOTIF_PATCHES)); do \
 	    cd $(abspath $(MOTIF_SRC_DIR)); \
 	    if git apply --check "$$patch"; then \

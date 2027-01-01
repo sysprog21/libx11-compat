@@ -104,7 +104,7 @@ $(Q)cd $(2) && { git fetch $(GIT_Q) origin $(3) || \
 $(Q)cd $(2) && \
     git checkout $(GIT_Q) --detach $(3) && \
     git reset --hard $(GIT_Q) $(3) >/dev/null && \
-    git clean $(GIT_Q) -fdx >/dev/null
+    git clean $(GIT_Q) -ffdx >/dev/null
 endef
 
 # $(call git_apply_patches,DIR,PATCHES,GIT_APPLY_FLAGS)

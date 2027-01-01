@@ -8,11 +8,13 @@
 # adds build/ to the loader path, the headless SDL driver, the replay, and a
 # watchdog. On Linux it runs under Xvfb when there is no DISPLAY.
 #
-# Usage: glx-snapshot.sh <binary> <out.png> Env: GLX_EXTRA_LIBS extra
-# colon-separated loader dirs (e.g. ANGLE, Motif libs)
-#        GLX_SNAPSHOT_SECONDS watchdog ceiling in seconds (default 14)
-#        GLX_SNAPSHOT_EXIT_KEYCODE key the demo handles as a clean exit
-#        GLX_SNAPSHOT_RENDERER_PATTERN extended regex required in the demo log
+# Usage: glx-snapshot.sh <binary> <out.png>
+#
+# Env:
+#   GLX_EXTRA_LIBS                 extra colon-separated loader dirs (e.g. ANGLE)
+#   GLX_SNAPSHOT_SECONDS           watchdog ceiling in seconds (default 14)
+#   GLX_SNAPSHOT_EXIT_KEYCODE      key the demo handles as a clean exit
+#   GLX_SNAPSHOT_RENDERER_PATTERN  extended regex required in the demo log
 set -eu
 
 demo=${1:?usage: glx-snapshot.sh <binary> <out.png>}

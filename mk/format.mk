@@ -46,7 +46,7 @@ endif
 
 ## Reflow comments, then format C sources, headers, Python and shell scripts
 indent: _clang_format_guard _shfmt_guard
-	$(Q)COMMENTFLOW=$(COMMENTFLOW) bash .ci/check-commentflow.sh --write
+	$(Q)COMMENTFLOW="$(COMMENTFLOW)" bash .ci/check-commentflow.sh --write
 	@echo "  FMT     include/ src/ tests/ compat/ ($(CLANG_FORMAT))"
 	$(Q)$(CLANG_FORMAT) -i $(C_FORMAT_FILES)
 ifneq ($(PYTHON_FORMAT_FILES),)
@@ -60,7 +60,7 @@ endif
 
 ## Check comment reflow, C, Python, and shell formatting
 check-format: _clang_format_guard _shfmt_guard
-	$(Q)COMMENTFLOW=$(COMMENTFLOW) bash .ci/check-commentflow.sh
+	$(Q)COMMENTFLOW="$(COMMENTFLOW)" bash .ci/check-commentflow.sh
 	@echo "  FMT     include/ src/ tests/ compat/ (check, $(CLANG_FORMAT))"
 	$(Q)$(CLANG_FORMAT) --dry-run --Werror $(C_FORMAT_FILES)
 ifneq ($(PYTHON_FORMAT_FILES),)
