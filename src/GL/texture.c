@@ -247,12 +247,12 @@ static GLvoid *unpack_subimage(const GLvoid *data,
 
 // Repack pixels from src_align to dst_align row padding, freeing pixels unless
 // it is the caller's datab. The scalers walk tight rows and the GLES upload
-// walks rows padded to GL_UNPACK_ALIGNMENT, so every scaler call sits between a
-// repack to 1 and a repack back.
+// walks rows padded to GL_UNPACK_ALIGNMENT, so the shrink and NPOT resizes sit
+// between a repack to 1 and a repack back.
 //
-// Returns pixels unchanged when the rows already agree, and NULL when out of
-// memory: a shorter buffer must never reach a reader that expects the longer
-// rows.
+// Returns pixels unchanged when the rows already agree, and NULL when pixels is
+// NULL (a scaler that ran out of memory) or the copy cannot be made: a shorter
+// buffer must never reach a reader that expects the longer rows.
 static GLvoid *repack_rows(GLvoid *pixels,
                            const GLvoid *datab,
                            GLsizei width,
@@ -262,6 +262,8 @@ static GLvoid *repack_rows(GLvoid *pixels,
                            GLuint src_align,
                            GLuint dst_align)
 {
+    if (!pixels)
+        return NULL;
     const size_t row = (size_t) width * pixel_sizeof(format, type);
     if (widthalign(row, src_align) == widthalign(row, dst_align))
         return pixels;
@@ -1533,8 +1535,13 @@ void APIENTRY_GL4ES gl4es_glTexImage2D(GLenum target,
                         errorShim(GL_OUT_OF_MEMORY);
                         return;
                     }
-                    pixel_scale(pixels, &out, width, height, nwidth, nheight,
-                                format, type);
+                    if (!pixel_scale(pixels, &out, width, height, nwidth,
+                                     nheight, format, type)) {
+                        if (pixels != datab)
+                            free(pixels);
+                        errorShim(GL_OUT_OF_MEMORY);
+                        return;
+                    }
                 }
                 if (out != pixels && pixels != datab)
                     free(pixels);
@@ -1664,7 +1671,11 @@ void APIENTRY_GL4ES gl4es_glTexImage2D(GLenum target,
                 while (leveln) {
                     if (pixels) {
                         GLvoid *out = ndata;
-                        pixel_doublescale(ndata, &out, nw, nh, format, type);
+                        if (!pixel_doublescale(ndata, &out, nw, nh, format,
+                                               type)) {
+                            errorShim(GL_OUT_OF_MEMORY);
+                            break;
+                        }
                         if (out != ndata && ndata != pixels)
                             free(ndata);
                         ndata = out;
@@ -1968,7 +1979,10 @@ void APIENTRY_GL4ES gl4es_glTexSubImage2D(GLenum target,
             while (leveln) {
                 if (pixels) {
                     GLvoid *out = ndata;
-                    pixel_doublescale(ndata, &out, nw, nh, format, type);
+                    if (!pixel_doublescale(ndata, &out, nw, nh, format, type)) {
+                        errorShim(GL_OUT_OF_MEMORY);
+                        break;
+                    }
                     if (out != ndata && ndata != pixels)
                         free(ndata);
                     ndata = out;

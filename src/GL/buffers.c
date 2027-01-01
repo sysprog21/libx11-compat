@@ -197,12 +197,11 @@ void APIENTRY_GL4ES gl4es_glBufferData(GLenum target,
      * memory leaves the buffer, its GLES store and the VAO as they were.
      */
     if (!buff->data || buff->size < size) {
-        void *grown = malloc(size ? (size_t) size : 1);
+        void *grown = realloc(buff->data, size ? (size_t) size : 1);
         if (!grown) {
             errorShim(GL_OUT_OF_MEMORY);
             return;
         }
-        free(buff->data);
         buff->data = grown;
     }
     if (target == GL_ARRAY_BUFFER)

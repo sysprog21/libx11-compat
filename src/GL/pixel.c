@@ -1355,6 +1355,10 @@ bool pixel_scale(const GLvoid *old,
 
     pixel_size = pixel_sizeof(format, type);
     dst = malloc((size_t) pixel_size * new_width * new_height);
+    if (!dst) {
+        *new = NULL;
+        return false;
+    }
     src = (uintptr_t) old;
     pos = (uintptr_t) dst;
     for (int y = 0; y < new_height; y++) {
@@ -1521,6 +1525,10 @@ bool pixel_quarterscale(const GLvoid *old,
 
     pixel_size = pixel_sizeof(format, type);
     dst = malloc((size_t) pixel_size * new_width * new_height);
+    if (!dst) {
+        *new = NULL;
+        return false;
+    }
     src = (uintptr_t) old;
     pos = (uintptr_t) dst;
     const int dxs[4] = {0, width > 1 ? 1 : 0, width > 2 ? 2 : 0,
@@ -1586,6 +1594,10 @@ bool pixel_doublescale(const GLvoid *old,
 
     pixel_size = pixel_sizeof(format, type);
     dst = malloc((size_t) pixel_size * new_width * new_height);
+    if (!dst) {
+        *new = NULL;
+        return false;
+    }
     src = (uintptr_t) old;
     pos = (uintptr_t) dst;
     for (int y = 0; y + 1 < new_height; y += 2) {
