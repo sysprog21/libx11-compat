@@ -161,6 +161,7 @@ void deleteProgram(program_t *glprogram, khint_t k_program)
     // clean cache
     if (glprogram->cache.cache)
         free(glprogram->cache.cache);
+    free(glprogram->default_need);
     // clean fpe cache if it exist
     if (glprogram->fpe_cache)
         fpe_disposeCache((fpe_cache_t *) glprogram->fpe_cache, 1);
@@ -183,6 +184,7 @@ void APIENTRY_GL4ES gl4es_glDeleteProgram(GLuint program)
         errorGL();
     } else
         noerrorShim();
+
     // TODO: check GL ERROR to not clean in case of error? clean attached
     // shaders
     for (int i = 0; i < glprogram->attach_size; i++) {
@@ -614,8 +616,9 @@ static void fill_program(program_t *glprogram)
                         malloc(sizeof(uniform_t));
                     memset(gluniform, 0, sizeof(uniform_t));
                     if (j) {
-                        gluniform->name = malloc(strlen(name) + 1 + 5);
-                        sprintf(gluniform->name, "%s[%d]", name, j);
+                        const size_t l = strlen(name) + sizeof("[2147483647]");
+                        gluniform->name = malloc(l);
+                        snprintf(gluniform->name, l, "%s[%d]", name, j);
                     } else
                         gluniform->name = strdup(name);
                     gluniform->id = id;
@@ -659,13 +662,23 @@ static void fill_program(program_t *glprogram)
     free(name);
     // reset uniform cache
     if (glprogram->cache.cap < uniform_cache) {
-        glprogram->cache.cap = uniform_cache;
-        glprogram->cache.cache = malloc(glprogram->cache.cap);
+        free(glprogram->cache.cache);
+        glprogram->cache.cache = malloc(uniform_cache);
+        glprogram->cache.cap = glprogram->cache.cache ? uniform_cache : 0;
     }
-    memset(glprogram->cache.cache, 0, glprogram->cache.cap);
+    if (glprogram->cache.cache) {
+        memset(glprogram->cache.cache, 0, glprogram->cache.cap);
+    } else if (uniform_cache && glprogram->uniform) {
+        // No cache to back the uniforms: drop them, so every uniform call
+        // misses with GL_INVALID_OPERATION instead of reading a NULL cache.
+        uniform_t *m;
+        kh_foreach_value(glprogram->uniform, m, free(m->name); free(m););
+        kh_clear(uniformlist, glprogram->uniform);
+    }
+
     // Maybe Sampler uniform should not be initialized to 0, but to -1, to be
     // sure the value is initialized?
-    if (glprogram->uniform) {
+    if (glprogram->uniform && glprogram->cache.cache) {
         uniform_t *m;
         khint_t k;
         kh_foreach(glprogram->uniform, k, m,
@@ -829,11 +842,13 @@ void APIENTRY_GL4ES gl4es_glLinkProgram(GLuint program)
     for (int i = 0; i < glprogram->attach_size; i++) {
         accumShaderNeeds(glprogram->attach[i], &needs);
     }
+    if ((!glprogram->last_vert || !glprogram->last_frag) &&
+        !glprogram->default_need)
+        glprogram->default_need = malloc(sizeof(shaderconv_need_t));
+    if (glprogram->default_need)
+        *glprogram->default_need = needs;
     // create one vertex shader if needed!
     if (!glprogram->last_vert) {
-        glprogram->default_need =
-            (shaderconv_need_t *) malloc(sizeof(shaderconv_need_t));
-        memcpy(glprogram->default_need, &needs, sizeof(shaderconv_need_t));
         glprogram->default_vertex = 1;
         GLenum vtx = gl4es_glCreateShader(GL_VERTEX_SHADER);
         gl4es_glShaderSource(vtx, 1, fpe_VertexShader(&needs, NULL), NULL);
@@ -842,9 +857,6 @@ void APIENTRY_GL4ES gl4es_glLinkProgram(GLuint program)
     }
     // create one fragment shader if needed!
     if (!glprogram->last_frag) {
-        glprogram->default_need =
-            (shaderconv_need_t *) malloc(sizeof(shaderconv_need_t));
-        memcpy(glprogram->default_need, &needs, sizeof(shaderconv_need_t));
         glprogram->default_fragment = 1;
         GLenum vtx = gl4es_glCreateShader(GL_FRAGMENT_SHADER);
         gl4es_glShaderSource(vtx, 1, fpe_FragmentShader(&needs, NULL), NULL);
@@ -863,6 +875,7 @@ void APIENTRY_GL4ES gl4es_glLinkProgram(GLuint program)
             redoShader(glprogram->attach[i], &needs);
         }
     }
+
     // check if Built-in VA are used, and if so, bind them to their proper
     // location
     if (glprogram->last_vert)
@@ -1123,6 +1136,7 @@ GLvoid APIENTRY_GL4ES gl4es_glGetObjectParameteriv(GLhandleARB obj,
         gl4es_glGetProgramiv(obj, pname, params);
     else
         gl4es_glGetShaderiv(obj, pname, params);
+
     // hack, some programs don't take into account that the length returned by
     // GL_OBJECT_INFO_LOG_LENGTH_ARB exclude the '\0'.. so adding it here
     if (pname == GL_INFO_LOG_LENGTH)

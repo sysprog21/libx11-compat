@@ -81,7 +81,6 @@ typedef struct {
     (GET_FONT_RESOURCE(fontXID) ? GET_FONT_RESOURCE(fontXID)->ttf : NULL)
 #define MIN_FONT_SIZE 6
 #define MAX_FONT_SIZE 72
-#define ASCII_RENDER_PROBE_TEXT "Aa0 "
 #define FIXED_BITMAP_WIDTH 6
 #define FIXED_BITMAP_HEIGHT 13
 
@@ -205,15 +204,7 @@ static Bool fontHasAsciiTextMetrics(TTF_Font *font)
         !fontHasPositiveAdvanceForChar(font, 'A') ||
         !fontHasPositiveAdvanceForChar(font, 'a'))
         return False;
-
-    SDL_Color black = {0, 0, 0, 255};
-    SDL_Surface *surface =
-        TTF_RenderUTF8_Solid(font, ASCII_RENDER_PROBE_TEXT, black);
-    if (!surface)
-        return False;
-    Bool renderable = surface->w > 0 && surface->h > 0;
-    SDL_FreeSurface(surface);
-    return renderable;
+    return compatFontCanRenderText(font);
 }
 
 static int compareCodepointToRange(const void *key, const void *element)
@@ -1585,20 +1576,6 @@ static FontCacheEntry *findAliasedFontForName(const char *name)
     return findAliasFace(compatFontClassifyFallback(name));
 }
 
-static Bool fontCanRenderText(TTF_Font *font)
-{
-    if (!font)
-        return False;
-    SDL_Color black = {0, 0, 0, 255};
-    SDL_Surface *surface =
-        TTF_RenderUTF8_Solid(font, ASCII_RENDER_PROBE_TEXT, black);
-    if (!surface)
-        return False;
-    Bool renderable = surface->w > 0 && surface->h > 0;
-    SDL_FreeSurface(surface);
-    return renderable;
-}
-
 static TTF_Font *recordOpenedPath(TTF_Font *font,
                                   const char *path,
                                   char **openedPath)
@@ -1615,7 +1592,7 @@ static TTF_Font *recordOpenedPath(TTF_Font *font,
 static Bool fallbackFontProvides(TTF_Font *font, Uint32 codepoint)
 {
     return codepoint == UINT32_MAX
-               ? fontCanRenderText(font)
+               ? compatFontCanRenderText(font)
                : xc_TTF_GlyphIsProvidedUcs4(font, codepoint);
 }
 
@@ -1858,7 +1835,7 @@ static Bool compatFontOpenFace(CompatFont *resource, const char *name)
     int index = resource->openedFilePath ? resource->openedFaceIndex
                                          : resource->faceIndex;
     TTF_Font *ttf = xc_TTF_OpenFontIndex(openPath, fontSize, index);
-    if (!ttf || !fontCanRenderText(ttf)) {
+    if (!ttf || !compatFontCanRenderText(ttf)) {
         /* Search for a renderable substitute whenever the opened face cannot
          * render, including on a reopen at a new scale: a face that rendered at
          * the load size can become unrenderable at another size (a bitmap-only

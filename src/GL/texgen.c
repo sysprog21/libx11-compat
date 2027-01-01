@@ -374,6 +374,7 @@ void gen_tex_coords(GLfloat *verts,
 {
     // TODO: do less work when called from glDrawElements?
     (*needclean) = 0;
+
     // special case : no texgen but texture activated, create a simple 1
     // repeated element
     if (!glstate->enable.texgen_s[texture] &&

@@ -282,6 +282,7 @@ void APIENTRY_GL4ES gl4es_glDeleteProgramsARB(GLsizei n, const GLuint *programs)
         k = kh_get(oldprograms, oldprograms, id);
         if (k != kh_end(oldprograms)) {
             oldprogram_t *old = kh_value(oldprograms, k);
+
             // drop the binding if this program is currently in use, else the
             // stale pointer/ids would reference freed memory later
             if (glstate->glsl->vtx_prog == old) {
@@ -784,6 +785,7 @@ void APIENTRY_GL4ES gl4es_glGetProgramivARB(GLenum target,
     case GL_MAX_PROGRAM_NATIVE_TEX_INDIRECTIONS_ARB:
         *params = 8;
         break;
+
     /* // bounded program stats... case GL_PROGRAM_NATIVE_INSTRUCTIONS_ARB: case
      * GL_PROGRAM_INSTRUCTIONS_ARB: case GL_PROGRAM_NATIVE_TEMPORARIES_ARB: case
      * GL_PROGRAM_TEMPORARIES_ARB: case GL_PROGRAM_NATIVE_PARAMETERS_ARB: case
@@ -855,19 +857,20 @@ void APIENTRY_GL4ES gl4es_glProgramEnvParameters4fvEXT(GLenum target,
     int nmax = 0;
     switch (target) {
     case GL_VERTEX_PROGRAM_ARB:
-        f = glstate->glsl->vtx_env_params + index * 4;
+        f = glstate->glsl->vtx_env_params;
         nmax = MAX_VTX_PROG_ENV_PARAMS;
         break;
     case GL_FRAGMENT_PROGRAM_ARB:
-        f = glstate->glsl->frg_env_params + index * 4;
+        f = glstate->glsl->frg_env_params;
         nmax = MAX_FRG_PROG_ENV_PARAMS;
         break;
     default:
         errorShim(GL_INVALID_ENUM);
+        return;
     }
-    if (f && index + count <= nmax && count >= 0) {
+    if (count >= 0 && index <= nmax && count <= nmax - index) {
         noerrorShimNoPurge();
-        memcpy(f, params, count * 4 * sizeof(float));
+        memcpy(f + index * 4, params, count * 4 * sizeof(float));
     } else
         errorShim(GL_INVALID_VALUE);
 }
@@ -896,7 +899,8 @@ void APIENTRY_GL4ES gl4es_glProgramLocalParameters4fvEXT(GLenum target,
         errorShim(GL_INVALID_OPERATION);
         return;
     }
-    if (index + count < old->max_local_params && count >= 0) {
+    if (count >= 0 && index <= old->max_local_params &&
+        count <= old->max_local_params - index) {
         noerrorShimNoPurge();
         memcpy(old->prog_local_params + index * 4, params,
                count * 4 * sizeof(float));

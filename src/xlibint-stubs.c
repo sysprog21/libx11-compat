@@ -6,7 +6,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Match libX11's own internal build: defining _XLIBINT_ before Xlibint.h
+/*
+ * Match libX11's own internal build: defining _XLIBINT_ before Xlibint.h
  * suppresses the WIN32 macro rewrites that would alias _XCreateMutex_fn (and
  * friends) to *_p indirections. On non-WIN32 platforms the define is a no-op
  * but it keeps the storage provided here in sync with whatever upstream emits.

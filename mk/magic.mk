@@ -112,17 +112,8 @@ MAGIC_CONFIGURE_FLAGS := \
     --disable-readline \
     --disable-compression
 
-$(MAGIC_SOURCE_STAMP): mk/magic.mk
-	@echo "  GIT     $(MAGIC_URL)"
-	$(Q)mkdir -p $(dir $(MAGIC_SRC_DIR))
-	$(Q)test -d $(MAGIC_SRC_DIR)/.git || \
-	    git clone $(MAGIC_URL) $(MAGIC_SRC_DIR)
-	$(Q)cd $(MAGIC_SRC_DIR) && git fetch -q origin $(MAGIC_REVISION) || \
-	    (cd $(MAGIC_SRC_DIR) && git fetch -q origin)
-	$(Q)cd $(MAGIC_SRC_DIR) && \
-	    git checkout -q --detach $(MAGIC_REVISION) && \
-	    git reset --hard -q $(MAGIC_REVISION) && \
-	    git clean -fdxq
+$(MAGIC_SOURCE_STAMP): mk/magic.mk mk/app-template.mk
+	$(call git_checkout_pin,$(MAGIC_URL),$(MAGIC_SRC_DIR),$(MAGIC_REVISION))
 	$(Q)printf '%s\n' '$(MAGIC_REVISION)' > $@
 
 .PHONY: magic check-magic-ogl-wrapper \
@@ -193,7 +184,7 @@ $(MAGIC_SMOKE_OUT)/.stamp: FORCE $(MAGIC_SMOKE_DEPS)
 	$(Q)touch $@
 
 $(MAGIC_BUILD_STAMP): $(MAGIC_SOURCE_STAMP) $(MAGIC_PATCHES) \
-    $(TCLTK_TK_BUILD_STAMP) $(MAGIC_GL_DEPS) mk/magic.mk
+    $(TCLTK_TK_BUILD_STAMP) $(MAGIC_GL_DEPS) mk/magic.mk mk/app-template.mk
 	@mkdir -p $(MAGIC_BUILD_DIR)
 	$(Q)rm -f $(MAGIC_LOG)
 	$(Q)rm -rf $(MAGIC_WORK_DIR)

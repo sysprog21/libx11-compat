@@ -124,8 +124,42 @@ jobs:
           clang-format-20 --version
           shfmt --version
 
+      # commentflow ships as a release binary under a rolling "latest" tag,
+      # so the asset moves under a fixed URL. The bytes are checked against
+      # the sha256 GitHub records for the asset, read from the API in the
+      # same step, which catches a truncated or tampered download. It does
+      # not freeze the version: a republished release shows up as a reflow
+      # diff in the check below, not as a silently wrong binary.
+      - name: Install commentflow
+        id: install_commentflow
+        env:
+          COMMENTFLOW_REPO: sysprog21/commentflow
+          COMMENTFLOW_ASSET: commentflow-x86_64-unknown-linux-gnu.tar.gz
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          meta=$(gh api "repos/$COMMENTFLOW_REPO/releases/tags/latest")
+          digest=$(jq -r --arg n "$COMMENTFLOW_ASSET" \
+            '.assets[] | select(.name == $n) | .digest // ""' <<< "$meta")
+          url=$(jq -r --arg n "$COMMENTFLOW_ASSET" \
+            '.assets[] | select(.name == $n) | .browser_download_url // ""' \
+            <<< "$meta")
+          if [ -z "$digest" ] || [ -z "$url" ]; then
+            echo "no digest or download URL recorded for $COMMENTFLOW_ASSET" >&2
+            exit 1
+          fi
+          curl -fsSL -o /tmp/commentflow.tar.gz "$url"
+          echo "${digest#sha256:}  /tmp/commentflow.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/commentflow.tar.gz -C /usr/local/bin commentflow
+
       - name: Check trailing newline
         run: .ci/check-newline.sh
+
+      # Gated on the install, so a broken download reads as that rather than
+      # as a missing tool.
+      - name: Check comment reflow (commentflow)
+        if: ${{ !cancelled() && steps.install_commentflow.outcome == 'success' }}
+        run: .ci/check-commentflow.sh
 
       - name: Check clang-format
         env:

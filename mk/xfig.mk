@@ -25,8 +25,7 @@
 XFIG_VERSION := 3.2.9a
 XFIG_URL := https://prdownloads.sourceforge.net/mcj/xfig-$(XFIG_VERSION).tar.xz
 XFIG_SHA256 := bc572a1881e5e20987ac590158b041ab7803845a9691036d3ba5e982f66d9ca3
-XFIG_CACHE_DIR := $(OUT)/upstream/.cache
-XFIG_TARBALL := $(XFIG_CACHE_DIR)/xfig-$(XFIG_VERSION).tar.xz
+XFIG_TARBALL := $(UPSTREAM_CACHE_DIR)/xfig-$(XFIG_VERSION).tar.xz
 XFIG_DIR := $(OUT)/upstream/xfig-$(XFIG_VERSION)
 XFIG_SOURCE_STAMP := $(XFIG_DIR)/.source-stamp
 XFIG_BUILD_DIR := $(OUT)/xfig
@@ -41,26 +40,23 @@ XFIG_PATCHES := $(sort $(wildcard compat/xfig-patches/*.patch))
 # resolves to the shim before any host /usr/lib copies.
 XFIG_LIB_ALIASES := $(XFIG_BUILD_DIR)/lib-aliases
 XFIG_LIB_ALIASES_STAMP := $(XFIG_LIB_ALIASES)/.stamp
+XFIG_LIB_ALIAS_PAIRS := \
+    libX11:libX11-compat.so \
+    libXt:libXt-compat.so \
+    libXmu:libXmu-compat.so \
+    libXaw:libXaw-compat.so \
+    libXaw7:libXaw-compat.so \
+    libXpm:libXpm-compat.so \
+    libXft:libXft-compat.so \
+    libXext:libXext-compat.so
 
+# Bake both build/ and the lib-aliases farm into the rpath: without the farm
+# on it, ld.so cannot resolve the canonical SONAMEs xfig's DT_NEEDED embeds
+# and xfig exits with 127 in CI.
 XFIG_LDFLAGS := \
     -L$(abspath $(XFIG_LIB_ALIASES)) \
-    -L$(abspath $(OUT))
-# Bake both build/ and the lib-aliases farm into the rpath. xfig's
-# DT_NEEDED list embeds the SONAMEs the linker saw (libXmu.so,
-# libXt.so, libXaw7.so, libXft.so, libX11.so) - those soname
-# resolutions only succeed at runtime when the symlinks under
-# lib-aliases/ are on the search path, not just the *-compat.so
-# files in build/. Without the second -rpath, ld.so prints
-# "cannot open shared object file" and xfig exits with 127 in CI.
-ifeq ($(UNAME_S),Linux)
-  XFIG_LDFLAGS += -Wl,-rpath,$(abspath $(OUT)) \
-                  -Wl,-rpath,$(abspath $(XFIG_LIB_ALIASES)) \
-                  -Wl,-rpath-link,$(abspath $(OUT))
-endif
-ifeq ($(UNAME_S),Darwin)
-  XFIG_LDFLAGS += -Wl,-rpath,$(abspath $(OUT)) \
-                  -Wl,-rpath,$(abspath $(XFIG_LIB_ALIASES))
-endif
+    -L$(abspath $(OUT)) \
+    $(call app_rpath_ldflags,$(XFIG_LIB_ALIASES))
 
 XFIG_CPPFLAGS := \
     -I$(abspath include) \
@@ -79,65 +75,22 @@ XFIG_CONFIGURE_FLAGS := \
     --without-xfig-libraries \
     --disable-tablet
 
-# XFIG_CACHE_DIR shares the build/upstream/.cache directory with
-# mk/xclock.mk; the directory rule lives in mk/xclock.mk so no duplicate
-# target warning is emitted.
-# SourceForge's prdownloads redirect intermittently serves HTTP 500 from an
-# unhealthy mirror, which failed the differential CI at random. Retry so a
-# re-rolled redirect can land on a healthy mirror; the sha256 check below still
-# rejects a truncated or corrupt download.
-$(XFIG_TARBALL): | $(XFIG_CACHE_DIR)
-	@echo "  FETCH   $(XFIG_URL)"
-	$(Q)curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o $@.tmp \
-	    $(XFIG_URL)
-	$(Q)echo "$(XFIG_SHA256)  $@.tmp" | shasum -a 256 -c -
-	$(Q)mv $@.tmp $@
+# The SourceForge prdownloads redirect is the flaky mirror fetch_tarball's
+# retries exist for.
+$(XFIG_TARBALL): | $(UPSTREAM_CACHE_DIR)
+	$(call fetch_tarball,$(XFIG_URL),$(XFIG_SHA256))
 
-$(XFIG_SOURCE_STAMP): $(XFIG_TARBALL) mk/xfig.mk
-	@echo "  EXTRACT xfig-$(XFIG_VERSION)"
-	$(Q)rm -rf $(XFIG_DIR)
-	$(Q)mkdir -p $(dir $(XFIG_DIR))
-	$(Q)tar -xJf $(XFIG_TARBALL) -C $(dir $(XFIG_DIR))
+$(XFIG_SOURCE_STAMP): $(XFIG_TARBALL) mk/xfig.mk mk/app-template.mk
+	$(call extract_tarball,$(XFIG_TARBALL),$(XFIG_DIR))
 	$(Q)touch $@
 
-# Build the symlink farm: -lXft -> libXft-compat.so, etc. Keeping this
-# stamp dependent on $(TARGET) etc means the symlinks always point at
-# fresh shim builds.
+# Depending on the shim targets keeps the symlinks pointing at fresh builds.
 $(XFIG_LIB_ALIASES_STAMP): $(LIBXAW_TARGET) $(LIBXT_TARGET) \
     $(XFT_COMPAT_TARGET) $(XMU_COMPAT_TARGET) $(LIBXPM_TARGET) \
-    $(XEXT_COMPAT_TARGET) $(TARGET) mk/xfig.mk
+    $(XEXT_COMPAT_TARGET) $(TARGET) mk/xfig.mk mk/app-template.mk
 	@mkdir -p $(XFIG_LIB_ALIASES)
 	$(Q)rm -f $(XFIG_LIB_ALIASES)/libX*.so $(XFIG_LIB_ALIASES)/libX*.dylib
-	$(Q)set -e; for pair in \
-	    libX11.so:libX11-compat.so \
-	    libXt.so:libXt-compat.so \
-	    libXmu.so:libXmu-compat.so \
-	    libXaw.so:libXaw-compat.so \
-	    libXaw7.so:libXaw-compat.so \
-	    libXpm.so:libXpm-compat.so \
-	    libXft.so:libXft-compat.so \
-	    libXext.so:libXext-compat.so; do \
-	    alias="$${pair%%:*}"; \
-	    target="$${pair##*:}"; \
-	    ln -sf "$(abspath $(OUT))/$$target" \
-	        "$(XFIG_LIB_ALIASES)/$$alias"; \
-	done
-ifeq ($(UNAME_S),Darwin)
-	$(Q)set -e; for pair in \
-	    libX11.dylib:libX11-compat.so \
-	    libXt.dylib:libXt-compat.so \
-	    libXmu.dylib:libXmu-compat.so \
-	    libXaw.dylib:libXaw-compat.so \
-	    libXaw7.dylib:libXaw-compat.so \
-	    libXpm.dylib:libXpm-compat.so \
-	    libXft.dylib:libXft-compat.so \
-	    libXext.dylib:libXext-compat.so; do \
-	    alias="$${pair%%:*}"; \
-	    target="$${pair##*:}"; \
-	    ln -sf "$(abspath $(OUT))/$$target" \
-	        "$(XFIG_LIB_ALIASES)/$$alias"; \
-	done
-endif
+	$(call lib_alias_links,$(XFIG_LIB_ALIASES),$(XFIG_LIB_ALIAS_PAIRS))
 	$(Q)touch $@
 
 .PHONY: xfig check-differential-xfig xfig-clean
@@ -147,12 +100,8 @@ xfig: $(XFIG_BIN)
 $(XFIG_BIN): $(XFIG_SOURCE_STAMP) $(XFIG_PATCHES) $(PKGCONFIG_FILES) \
     $(XFIG_LIB_ALIASES_STAMP)
 	@mkdir -p $(XFIG_BUILD_DIR)
-	$(Q)rm -rf $(XFIG_WORK_DIR)
-	$(Q)mkdir -p $(XFIG_WORK_DIR)
-	$(Q)tar -cf - -C $(XFIG_DIR) . | tar -xf - -C $(XFIG_WORK_DIR)
-	$(Q)set -e; for patch in $(XFIG_PATCHES); do \
-	    patch -d $(XFIG_WORK_DIR) -p1 < "$$patch"; \
-	done
+	$(call stage_work_tree,$(XFIG_DIR),$(XFIG_WORK_DIR))
+	$(call apply_patches,$(XFIG_WORK_DIR),$(XFIG_PATCHES))
 	@echo "  CONF    xfig"
 	$(Q)cd $(XFIG_WORK_DIR) && \
 	    PKG_CONFIG_PATH=$(abspath $(PKGCONFIG_DIR)) \
@@ -163,102 +112,40 @@ $(XFIG_BIN): $(XFIG_SOURCE_STAMP) $(XFIG_PATCHES) $(PKGCONFIG_FILES) \
 	    XCPPFLAGS='$(XFIG_CPPFLAGS)' \
 	    XLDFLAGS='-L$(abspath $(XFIG_LIB_ALIASES))' \
 	    ./configure --prefix=$(abspath $(XFIG_BUILD_DIR))/install \
-	        $(XFIG_CONFIGURE_FLAGS) \
-	        >> $(XFIG_LOG) 2>&1 || { \
-	            echo "  FAIL    see $(XFIG_LOG)" >&2; \
-	            tail -60 $(XFIG_LOG) >&2; \
-	            exit 1; \
-	        }
+	        $(XFIG_CONFIGURE_FLAGS) $(call app_log,$(XFIG_LOG))
 	@echo "  MAKE    xfig"
-	$(Q)$(MAKE) -C $(XFIG_WORK_DIR) >> $(XFIG_LOG) 2>&1 || { \
-	    echo "  FAIL    see $(XFIG_LOG)" >&2; \
-	    tail -60 $(XFIG_LOG) >&2; \
-	    exit 1; \
-	}
+	$(Q)$(MAKE) -C $(XFIG_WORK_DIR) $(call app_log,$(XFIG_LOG))
 
 xfig-clean:
 	@echo "  CLEAN   xfig"
 	$(Q)rm -rf $(XFIG_BUILD_DIR)
 
-XFIG_DIFF_REMOTE ?= node11
-XFIG_DIFF_REMOTE_ROOT ?= /tmp/libx11-compat-xfig-differential
 XFIG_DIFF_DISPLAY ?= 108
-XFIG_DIFF_JOBS ?= 1
-XFIG_DIFF_INSTALL_DEPS ?= 0
-XFIG_DIFF_LOCAL ?= 0
 XFIG_DIFF_MAE_THRESHOLD ?= 0.16
 XFIG_DIFF_CHANGED_THRESHOLD ?= 0.42
-XFIG_DIFF_GEOMETRY ?= 1280x1024x24
-XFIG_DIFF_TOP ?= 12
-XFIG_DIFF_COMPARE_LOCATION ?= $(if $(filter 1 yes true,$(XFIG_DIFF_LOCAL)),local,remote)
-XFIG_DIFF_OUT_ROOT ?= $(OUT)/xfig-differential
 XFIG_DIFF_SCREENSHOT_REGION ?= 0,0,1024,768
-
-xfig_diff_env = \
-    XFIG_DIFF_REMOTE='$(XFIG_DIFF_REMOTE)' \
-    XFIG_DIFF_REMOTE_ROOT='$(XFIG_DIFF_REMOTE_ROOT)' \
-    XFIG_DIFF_DISPLAY='$(XFIG_DIFF_DISPLAY)' \
-    XFIG_DIFF_JOBS='$(XFIG_DIFF_JOBS)' \
-    XFIG_DIFF_MAE_THRESHOLD='$(XFIG_DIFF_MAE_THRESHOLD)' \
-    XFIG_DIFF_CHANGED_THRESHOLD='$(XFIG_DIFF_CHANGED_THRESHOLD)' \
-    XFIG_DIFF_GEOMETRY='$(XFIG_DIFF_GEOMETRY)' \
-    XFIG_DIFF_TOP='$(XFIG_DIFF_TOP)' \
-    XFIG_DIFF_COMPARE_LOCATION='$(XFIG_DIFF_COMPARE_LOCATION)' \
-    XFIG_DIFF_OUT_ROOT='$(abspath $(XFIG_DIFF_OUT_ROOT))' \
-    XFIG_DIFF_SCREENSHOT_REGION='$(XFIG_DIFF_SCREENSHOT_REGION)'
+$(eval $(call app_differential_defaults,XFIG,xfig))
 
 ## Compare Xfig screenshots for system libX11 vs libx11-compat. Set
 ## XFIG_DIFF_LOCAL=1 to run the build / capture / compare pipeline on
 ## the current host (used by the GitHub Actions differential workflow);
 ## otherwise the script SSHes to XFIG_DIFF_REMOTE.
 check-differential-xfig:
-	$(Q)$(xfig_diff_env) $(PYTHON) scripts/run-xfig-differential-tests.py \
-	    $(if $(filter 1 yes true,$(XFIG_DIFF_INSTALL_DEPS)),--install-deps) \
-	    $(if $(filter 1 yes true,$(XFIG_DIFF_LOCAL)),--local)
+	$(call run_differential,XFIG,xfig,XFIG_DIFF_SCREENSHOT_REGION)
 
 XFIG_SMOKE_GEOMETRY ?= 1024x768+0+0
 XFIG_SMOKE_REGION   ?= 0,0,1024,768
+XFIG_SMOKE_STAMPS := $(patsubst %,$(UI_SMOKE_OUT_ROOT)/xfig-%/.stamp,startup draw-line)
+xfig_smoke_args = --app-arg=-geometry --app-arg=$(XFIG_SMOKE_GEOMETRY) \
+    $(UI_REPLAY_XVFB) $(call ui_lib_env,$(abspath $(OUT)))
 
 .PHONY: check-smoke-xfig
 ## Run replay-based xfig smoke checks against libx11-compat
 ## (startup paint + line-draw rubber-band). Opt-in for now: TODO.md
 ## "Athena widget stack" Tier 3 requires 20 consecutive runs across
 ## local + node11 before promotion into the main check-smoke flow.
-check-smoke-xfig: $(UI_SMOKE_OUT_ROOT)/xfig-startup/.stamp \
-                  $(UI_SMOKE_OUT_ROOT)/xfig-draw-line/.stamp
+check-smoke-xfig: $(XFIG_SMOKE_STAMPS)
 
-$(UI_SMOKE_OUT_ROOT)/xfig-startup/.stamp: FORCE $(XFIG_BIN)
-	$(Q)$(PYTHON) scripts/run-ui-replay.py \
-	    --name xfig-startup \
-	    --app $(abspath $(XFIG_BIN)) \
-	    --app-arg=-geometry --app-arg=$(XFIG_SMOKE_GEOMETRY) \
-	    --workdir $(abspath $(XFIG_WORK_DIR)) \
-	    --replay tests/ui/replays/xfig-startup.replay \
-	    --out-root $(abspath $(UI_SMOKE_OUT_ROOT))/xfig-startup \
-	    --display $(UI_REPLAY_DISPLAY) \
-	    --geometry $(UI_REPLAY_GEOMETRY) \
-	    --screenshot-command $(UI_REPLAY_SCREENSHOT_COMMAND) \
-	    --screenshot-region $(XFIG_SMOKE_REGION) \
-	    --in-process-snapshots \
-	    $(UI_REPLAY_XVFB) \
-	    --env DYLD_LIBRARY_PATH=$(abspath $(OUT))$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH} \
-	    --env LD_LIBRARY_PATH=$(abspath $(OUT))$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}
-	$(Q)touch $@
-
-$(UI_SMOKE_OUT_ROOT)/xfig-draw-line/.stamp: FORCE $(XFIG_BIN)
-	$(Q)$(PYTHON) scripts/run-ui-replay.py \
-	    --name xfig-draw-line \
-	    --app $(abspath $(XFIG_BIN)) \
-	    --app-arg=-geometry --app-arg=$(XFIG_SMOKE_GEOMETRY) \
-	    --workdir $(abspath $(XFIG_WORK_DIR)) \
-	    --replay tests/ui/replays/xfig-draw-line.replay \
-	    --out-root $(abspath $(UI_SMOKE_OUT_ROOT))/xfig-draw-line \
-	    --display $(UI_REPLAY_DISPLAY) \
-	    --geometry $(UI_REPLAY_GEOMETRY) \
-	    --screenshot-command $(UI_REPLAY_SCREENSHOT_COMMAND) \
-	    --screenshot-region $(XFIG_SMOKE_REGION) \
-	    --in-process-snapshots \
-	    $(UI_REPLAY_XVFB) \
-	    --env DYLD_LIBRARY_PATH=$(abspath $(OUT))$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH} \
-	    --env LD_LIBRARY_PATH=$(abspath $(OUT))$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}
+$(XFIG_SMOKE_STAMPS): $(UI_SMOKE_OUT_ROOT)/xfig-%/.stamp: FORCE $(XFIG_BIN)
+	$(call ui_replay,xfig-$*,$(abspath $(XFIG_BIN)),$(abspath $(XFIG_WORK_DIR)),$(XFIG_SMOKE_REGION),$(xfig_smoke_args))
 	$(Q)touch $@

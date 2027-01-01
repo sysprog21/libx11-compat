@@ -104,6 +104,65 @@ static void applyWindowBorderlessToSdl(Window window)
     SDL_SetWindowBordered(GET_WINDOW_STRUCT(window)->sdlWindow, SDL_FALSE);
 }
 
+/* Copy the largest usable image of a _NET_WM_ICON value (CARD32 width, height,
+ * then width * height ARGB pixels, repeated) into a surface the window owns,
+ * and push it to SDL. The pixels are copied rather than borrowed: the property
+ * buffer is freed by the next write to the property, and a format-32 element is
+ * a long, twice the width of a pixel on LP64 hosts. A value with no usable
+ * image leaves the current icon alone.
+ */
+static void updateWindowIconFromProperty(Window window,
+                                         const WindowProperty *prop)
+{
+    const unsigned long *pixelData = (const unsigned long *) prop->data;
+    size_t total = prop->dataLength;
+    const unsigned long *best = NULL;
+    size_t offset = 0;
+    while (offset + 2 <= total) {
+        unsigned long w = pixelData[offset], h = pixelData[offset + 1];
+
+        /* Both dimensions come straight from the client, so w * h plus the
+         * two-word header must be guarded against size_t wrap before it feeds
+         * the bounds check.
+         */
+        if (w > 0 && h > (SIZE_MAX - 2) / w)
+            break;
+        size_t iconLength = 2 + (size_t) w * (size_t) h;
+        if (iconLength > total - offset)
+            break;
+
+        /* SDL takes width, height and pitch as signed int. Reject candidates
+         * that would not fit before they can win: an oversized icon followed by
+         * a smaller valid one must still leave a usable surface.
+         */
+        Bool fitsSdl = w != 0 && h != 0 && h <= (unsigned long) INT_MAX &&
+                       w <= (unsigned long) INT_MAX / 4;
+        if (fitsSdl && (!best || w > best[0] || h > best[1]))
+            best = &pixelData[offset];
+        offset += iconLength;
+    }
+    if (!best)
+        return;
+
+    int w = (int) best[0], h = (int) best[1];
+    SDL_Surface *icon = SDL_CreateRGBSurface(
+        0, w, h, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
+    if (!icon)
+        return;
+    const unsigned long *src = best + 2;
+    for (int y = 0; y < h; y++) {
+        Uint32 *row =
+            (Uint32 *) ((Uint8 *) icon->pixels + (size_t) y * icon->pitch);
+        for (int x = 0; x < w; x++)
+            row[x] = (Uint32) *src++;
+    }
+    WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
+    if (windowStruct->icon)
+        SDL_FreeSurface(windowStruct->icon);
+    windowStruct->icon = icon;
+    applyWindowIconToSdl(window);
+}
+
 void applyNetWmWindowTypeFromProperty(Window window)
 {
     if (!IS_MAPPED_TOP_LEVEL_WINDOW(window))
@@ -163,204 +222,87 @@ int XChangeProperty(Display *display,
         handleError(0, display, type, 0, BadAtom, 0);
         return 0;
     }
-    WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
-    WindowProperty *windowProperty =
-        findProperty(&windowStruct->properties, property, NULL);
-    unsigned char *combinedData = NULL, *previousData = NULL;
-    unsigned int previousDataLength = 0;
-    Bool propertyIsNew = !windowProperty;
-    size_t dataTypeSize = format == 8
-                              ? sizeof(char)
-                              : (format == 16 ? sizeof(short) : sizeof(long));
-    if (!propertyIsNew) {
-        previousDataLength = windowProperty->dataLength;
-        previousData = windowProperty->data;
-    } else {
-        windowProperty = malloc(sizeof(WindowProperty));
-        if (!windowProperty) {
-            handleOutOfMemory(0, display, 0, 0);
-            return 0;
-        }
-        if (!insertArray(&windowStruct->properties, windowProperty)) {
-            free(windowProperty);
-            handleOutOfMemory(0, display, 0, 0);
-            return 0;
-        }
-        windowProperty->dataFormat = format;
-        windowProperty->data = NULL;
-        windowProperty->dataLength = 0;
-        windowProperty->property = property;
-        windowProperty->type = type;
-    }
-    switch (mode) {
-    case PropModeAppend:
-    case PropModePrepend:
-        if (format != windowProperty->dataFormat ||
-            type != windowProperty->type) {
-            if (propertyIsNew) {
-                removeArray(&windowStruct->properties,
-                            windowStruct->properties.length - 1, False);
-                free(windowProperty);
-            }
-            handleError(0, display, None, 0, BadMatch, 0);
-            return 0;
-        }
-
-        /* Checked add then checked multiply: a malicious caller can craft
-         * previousDataLength + numberOfElements to wrap u32, undersizing the
-         * allocation before the memcpy of dataTypeSize bytes per element would
-         * write past the buffer. The element count is then stored back into an
-         * unsigned int dataLength field, so it must fit in UINT_MAX as well.
-         */
-        if ((size_t) numberOfElements >
-                SIZE_MAX - (size_t) previousDataLength ||
-            (size_t) previousDataLength + (size_t) numberOfElements >
-                UINT_MAX ||
-            (size_t) previousDataLength + (size_t) numberOfElements >
-                SIZE_MAX / dataTypeSize) {
-            if (propertyIsNew) {
-                removeArray(&windowStruct->properties,
-                            windowStruct->properties.length - 1, False);
-                free(windowProperty);
-            }
-            handleError(0, display, None, 0, BadAlloc, 0);
-            return 0;
-        }
-        combinedData = malloc(dataTypeSize * ((size_t) previousDataLength +
-                                              (size_t) numberOfElements));
-        if (!combinedData) {
-            if (propertyIsNew) {
-                removeArray(&windowStruct->properties,
-                            windowStruct->properties.length - 1, False);
-                free(windowProperty);
-            }
-            LOG("Out of memory: Failed to allocate space for combined data "
-                "in XChangeProperty!\n");
-            handleOutOfMemory(0, display, 0, 0);
-            return 0;
-        }
-        if (mode == PropModeAppend) {
-            if (previousData) {
-                memcpy(combinedData, previousData,
-                       dataTypeSize * previousDataLength);
-            }
-            memcpy(combinedData + dataTypeSize * previousDataLength, data,
-                   dataTypeSize * numberOfElements);
-        } else {
-            memcpy(combinedData, data, dataTypeSize * numberOfElements);
-            if (previousData) {
-                memcpy(combinedData + dataTypeSize * numberOfElements,
-                       previousData, dataTypeSize * previousDataLength);
-            }
-        }
-        windowProperty->data = combinedData;
-        windowProperty->dataLength = numberOfElements + previousDataLength;
-        break;
-    case PropModeReplace: {
-        /* Same overflow surface as the append/prepend path: a large
-         * numberOfElements times dataTypeSize (up to 8 for format == 32) can
-         * wrap size_t before malloc, and would then drive memcpy past the
-         * undersized buffer.
-         *
-         * Allocate into a temporary so an OOM here leaves the original
-         * windowProperty->data intact instead of orphaning it with the pointer
-         * overwritten to NULL.
-         */
-        unsigned char *newData = NULL;
-        if (numberOfElements > 0) {
-            if ((size_t) numberOfElements > SIZE_MAX / dataTypeSize) {
-                if (propertyIsNew) {
-                    removeArray(&windowStruct->properties,
-                                windowStruct->properties.length - 1, False);
-                    free(windowProperty);
-                }
-                handleError(0, display, None, 0, BadAlloc, 0);
-                return 0;
-            }
-            newData = malloc(dataTypeSize * (size_t) numberOfElements);
-            if (!newData) {
-                if (propertyIsNew) {
-                    removeArray(&windowStruct->properties,
-                                windowStruct->properties.length - 1, False);
-                    free(windowProperty);
-                }
-                LOG("Out of memory: Failed to allocate space for data in "
-                    "XChangeProperty!\n");
-                handleOutOfMemory(0, display, 0, 0);
-                return 0;
-            }
-            memcpy(newData, data, dataTypeSize * (size_t) numberOfElements);
-        }
-        windowProperty->data = newData;
-        windowProperty->dataLength = (unsigned int) numberOfElements;
-        windowProperty->property = property;
-        windowProperty->type = type;
-        windowProperty->dataFormat = format;
-        break;
-    }
-    default:
-        if (propertyIsNew) {
-            removeArray(&windowStruct->properties,
-                        windowStruct->properties.length - 1, False);
-            free(windowProperty);
-        }
+    if (mode != PropModeReplace && mode != PropModeAppend &&
+        mode != PropModePrepend) {
         LOG("Bad parameter: Got unknown mode %d in XChangeProperty!\n", mode);
         handleError(0, display, None, 0, BadMatch, 0);
         return 0;
     }
-    if (previousData)
-        free(previousData);
-    if (property == _NET_WM_ICON && format == 32 && numberOfElements >= 2) {
-        // Find the icon with the highest resolution
-        unsigned long *pixelData = (unsigned long *) windowProperty->data;
-        unsigned long *icons[20];
-        int i = 0, bestIcon = 0;
-        size_t offset = 0;
-        unsigned long w, h;
-        while (i < 20 && offset + 2 <= (size_t) numberOfElements) {
-            w = pixelData[0];
-            h = pixelData[1];
+    WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
+    WindowProperty *windowProperty =
+        findProperty(&windowStruct->properties, property, NULL);
 
-            /* _NET_WM_ICON pixel data is CARD32 width, height, then w*h BGRA
-             * pixels. Both w and h come straight from the client, so w*h plus
-             * the two-word header must be guarded against size_t wrap before it
-             * feeds the bounds check below.
-             */
-            if (w > 0 && h > (SIZE_MAX - 2) / w)
-                break;
-            size_t iconLength = 2 + (size_t) w * (size_t) h;
-            if (offset + iconLength > (size_t) numberOfElements)
-                break;
+    /* Append and prepend keep the stored elements, so the new ones must match
+     * their format and type. A property that does not exist yet is empty and
+     * takes any.
+     */
+    Bool keepStored = windowProperty && mode != PropModeReplace;
+    if (keepStored && (format != windowProperty->dataFormat ||
+                       type != windowProperty->type)) {
+        handleError(0, display, None, 0, BadMatch, 0);
+        return 0;
+    }
 
-            /* SDL_CreateRGBSurfaceFrom takes width, height and pitch as signed
-             * int. Reject candidates that would not fit before they can win the
-             * bestIcon selection: otherwise an oversized icon followed by a
-             * smaller valid icon would leave no usable surface at all.
-             */
-            Bool fitsSdl = w != 0 && h != 0 && w <= (unsigned long) INT_MAX &&
-                           h <= (unsigned long) INT_MAX &&
-                           w <= (unsigned long) INT_MAX / 4;
-            if (fitsSdl) {
-                icons[i] = pixelData;
-                if (i == 0 || w > icons[bestIcon][0] || h > icons[bestIcon][1])
-                    bestIcon = i;
-                i++;
-            }
-            pixelData += iconLength;
-            offset += iconLength;
+    /* Checked add then checked multiply: a caller can craft storedLength +
+     * numberOfElements to wrap, undersizing the allocation the memcpy below
+     * then overruns. The sum is stored back into the unsigned int dataLength
+     * field, so it must fit in UINT_MAX as well.
+     */
+    size_t dataTypeSize = format == 8
+                              ? sizeof(char)
+                              : (format == 16 ? sizeof(short) : sizeof(long));
+    size_t storedLength = keepStored ? windowProperty->dataLength : 0;
+    if ((size_t) numberOfElements > SIZE_MAX - storedLength ||
+        storedLength + (size_t) numberOfElements > UINT_MAX ||
+        storedLength + (size_t) numberOfElements > SIZE_MAX / dataTypeSize) {
+        handleError(0, display, None, 0, BadAlloc, 0);
+        return 0;
+    }
+    size_t newLength = storedLength + (size_t) numberOfElements;
+
+    /* Build the whole new value before touching the store, so a failure leaves
+     * the property exactly as it was and no half-made entry to roll back.
+     */
+    unsigned char *newData = NULL;
+    if (newLength > 0) {
+        newData = malloc(dataTypeSize * newLength);
+        if (!newData) {
+            LOG("Out of memory: Failed to allocate space for data in "
+                "XChangeProperty!\n");
+            handleOutOfMemory(0, display, 0, 0);
+            return 0;
         }
-        if (i > 0) {
-            w = icons[bestIcon][0];
-            h = icons[bestIcon][1];
-            SDL_Surface *icon = SDL_CreateRGBSurfaceFrom(
-                &icons[bestIcon][2], (int) w, (int) h, 32, (int) (w * 4),
-                0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
-            if (windowStruct->icon)
-                SDL_FreeSurface(windowStruct->icon);
-            windowStruct->icon = icon;
-            applyWindowIconToSdl(window);
+        size_t storedBytes = dataTypeSize * storedLength;
+        size_t addedBytes = dataTypeSize * (size_t) numberOfElements;
+        unsigned char *dst = newData;
+        if (mode == PropModeAppend && storedBytes) {
+            memcpy(dst, windowProperty->data, storedBytes);
+            dst += storedBytes;
+        }
+        if (addedBytes)
+            memcpy(dst, data, addedBytes);
+        if (mode == PropModePrepend && storedBytes)
+            memcpy(dst + addedBytes, windowProperty->data, storedBytes);
+    }
+    if (!windowProperty) {
+        windowProperty = calloc(1, sizeof(WindowProperty));
+        if (!windowProperty ||
+            !insertArray(&windowStruct->properties, windowProperty)) {
+            free(windowProperty);
+            free(newData);
+            handleOutOfMemory(0, display, 0, 0);
+            return 0;
         }
     }
+    free(windowProperty->data);
+    windowProperty->data = newData;
+    windowProperty->dataLength = (unsigned int) newLength;
+    windowProperty->property = property;
+    windowProperty->type = type;
+    windowProperty->dataFormat = format;
+
+    if (property == _NET_WM_ICON && format == 32)
+        updateWindowIconFromProperty(window, windowProperty);
 
     /* React to _NET_WM_WINDOW_TYPE: menu/popup/tooltip/splash/dock types
      * normally come from a borderless window-manager decoration request.

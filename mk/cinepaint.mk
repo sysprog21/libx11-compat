@@ -41,17 +41,8 @@ ifeq ($(UNAME_S),Darwin)
   endif
 endif
 
-$(CINEPAINT_SOURCE_STAMP): mk/cinepaint.mk
-	@echo "  GIT     $(CINEPAINT_URL)"
-	$(Q)mkdir -p $(dir $(CINEPAINT_SRC_DIR))
-	$(Q)test -d $(CINEPAINT_SRC_DIR)/.git || \
-	    git clone $(MOTIF_GIT_Q) $(CINEPAINT_CLONE_FLAGS) $(CINEPAINT_URL) $(CINEPAINT_SRC_DIR)
-	$(Q)cd $(CINEPAINT_SRC_DIR) && git fetch $(MOTIF_GIT_Q) origin $(CINEPAINT_REVISION) || \
-	    (cd $(CINEPAINT_SRC_DIR) && git fetch $(MOTIF_GIT_Q) origin)
-	$(Q)cd $(CINEPAINT_SRC_DIR) && \
-	    git checkout $(MOTIF_GIT_Q) --detach $(CINEPAINT_REVISION) && \
-	    git reset --hard $(MOTIF_GIT_Q) $(CINEPAINT_REVISION) >/dev/null && \
-	    git clean $(MOTIF_GIT_Q) -fdx >/dev/null
+$(CINEPAINT_SOURCE_STAMP): mk/cinepaint.mk mk/app-template.mk
+	$(call git_checkout_pin,$(CINEPAINT_URL),$(CINEPAINT_SRC_DIR),$(CINEPAINT_REVISION),$(CINEPAINT_CLONE_FLAGS))
 	$(Q)printf '%s\n' '$(CINEPAINT_REVISION)' > $@
 
 .PHONY: cinepaint cinepaint-clean
@@ -109,11 +100,11 @@ $(CINEPAINT_BUILD_STAMP): $(CINEPAINT_SOURCE_STAMP) $(CINEPAINT_PATCHES) $(GTK1_
 	        -DCINEPAINT_GTK1_LIBRARY='$(abspath $(CINEPAINT_GTK1_LIB))' \
 	        -DCINEPAINT_BUILD_PLUGINS=ON \
 	        -DCINEPAINT_PLUGIN_DIRS='jpeg;png' \
-	        >> $(CINEPAINT_LOG) 2>&1 || { \
-	            echo "  FAIL    see $(CINEPAINT_LOG)" >&2; tail -60 $(CINEPAINT_LOG) >&2; exit 1; }
+	        $(call app_log,$(CINEPAINT_LOG))
 	@echo "  MAKE    cinepaint"
-	$(Q)cmake --build $(CINEPAINT_CMAKE_DIR) --target cinepaint cinenotes1 plugin-jpeg plugin-png >> $(CINEPAINT_LOG) 2>&1 || { \
-	    echo "  FAIL    see $(CINEPAINT_LOG)" >&2; tail -60 $(CINEPAINT_LOG) >&2; exit 1; }
+	$(Q)cmake --build $(CINEPAINT_CMAKE_DIR) \
+	    --target cinepaint cinenotes1 plugin-jpeg plugin-png \
+	    $(call app_log,$(CINEPAINT_LOG))
 	$(Q)ln -sfn ../source/hollywood/data $(CINEPAINT_CMAKE_DIR)/data
 	$(Q)ln -sfn ../source/hollywood/README.md $(CINEPAINT_CMAKE_DIR)/README.md
 	$(Q)ln -sfn README.md $(CINEPAINT_CMAKE_DIR)/notes.md

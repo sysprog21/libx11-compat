@@ -1,4 +1,5 @@
-/* Face-wide maximum advance of the face SDL_ttf actually opened.
+/*
+ * Face-wide maximum advance of the face SDL_ttf actually opened.
  *
  * Neither SDL2_ttf nor SDL3_ttf exposes its FT_Face, so FreeType's
  * face->size->metrics.max_advance (the value real Xft reports as
@@ -352,7 +353,8 @@ static int readFontBytes(FILE *file,
 
 /* OpenType head.unitsPerEm and hhea.advanceWidthMax are face-wide design
  * metrics. For a collection, SDL_ttf opens face zero and table offsets are
- * relative to the beginning of the file. */
+ * relative to the beginning of the file.
+ */
 static int sfntAdvance(FILE *file, long length, int index, int size)
 {
     unsigned char header[16];

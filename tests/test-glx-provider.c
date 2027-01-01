@@ -152,8 +152,9 @@ int main(void)
     CHECK(glXGetCurrentContext() == ctx, "current context is the one we bound");
     CHECK(glXGetCurrentDrawable() == win, "current drawable is the window");
 
-    /* The fake provider has no GL upload entry points. A first pixmap bind
-     * must fail without replacing the previously current context/drawable. */
+    /* The fake provider has no GL upload entry points. A first pixmap bind must
+     * fail without replacing the previously current context/drawable.
+     */
     Pixmap initialPixmap = XCreatePixmap(dpy, win, 8, 8, (unsigned) vis->depth);
     GLXPixmap initialGlxPixmap = glXCreateGLXPixmap(dpy, vis, initialPixmap);
     CHECK(initialGlxPixmap != None, "create pixmap for failed initialization");
@@ -187,6 +188,7 @@ int main(void)
     lastChannels(&er, &eg, &eb, &ea, &ed, &es);
     CHECK(er == 8 && eg == 6 && eb == 5 && ea == 4 && ed == 24 && es == 8,
           "make-current encoded each channel to the correct EGL token");
+
     /* Headless, the window has no on-screen surface, so it is backed by a
      * single-buffered pbuffer. glXSwapBuffers must NOT dispatch eglSwapBuffers
      * to such a surface: the swap presents nothing and, under ANGLE, recycles
@@ -417,6 +419,27 @@ int main(void)
     glXQueryDrawable(dpy, pbuf, GLX_WIDTH, &pw);
     glXQueryDrawable(dpy, pbuf, GLX_HEIGHT, &ph);
     CHECK(pw == 32 && ph == 16, "glXQueryDrawable returns the pbuffer size");
+    {
+        /* A False value for a boolean pbuffer attribute must not end the list
+         * before the size tokens that follow it.
+         */
+        int falseFirst[] = {GLX_LARGEST_PBUFFER,
+                            False,
+                            GLX_PBUFFER_WIDTH,
+                            24,
+                            GLX_PRESERVED_CONTENTS,
+                            False,
+                            GLX_PBUFFER_HEIGHT,
+                            12,
+                            None};
+        GLXPbuffer pb2 = glXCreatePbuffer(dpy, fbs[0], falseFirst);
+        unsigned int w2 = 0, h2 = 0;
+        glXQueryDrawable(dpy, pb2, GLX_WIDTH, &w2);
+        glXQueryDrawable(dpy, pb2, GLX_HEIGHT, &h2);
+        CHECK(pb2 != None && w2 == 24 && h2 == 12,
+              "a zero attribute value does not terminate the pbuffer list");
+        glXDestroyPbuffer(dpy, pb2);
+    }
 
     GLXContext pbCtx =
         glXCreateNewContext(dpy, fbs[0], GLX_RGBA_TYPE, NULL, True);
@@ -468,6 +491,7 @@ int main(void)
     CHECK(winCtx != NULL, "context for the GLXWindow");
     CHECK(glXMakeCurrent(dpy, glxwin, winCtx), "bind the GLXWindow");
     int surfacesWithGlxWin = liveSurfaces();
+
     /* Destroy WHILE current: the calling thread must be unbound, not left with
      * a context pointing at a destroyed surface.
      */

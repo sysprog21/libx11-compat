@@ -64,6 +64,7 @@ run_profile() {
     extra_lang=
     case "$rel" in
         programs/hellomotifi18n/helloint)
+
             # Mirror scripts/validate-motif-demos.sh: pin LANG=C so Mrm's
             # XtResolvePathname %L expansion hits C/uid/l_strings.uid.
             xappresdir=.
@@ -119,9 +120,9 @@ run_profile() {
     fi
     printf '%s\t%s\t%s\t%s\n' "$rel" "$status" "$elapsed" "$profile_path" >>"$summary"
 
-    # 124/137/143 are the expected outcomes when our own kill/timeout
-    # logic above terminates the demo; treat anything else non-zero as
-    # a real failure rather than reporting OK based only on grep.
+    # 124/137/143 are the expected outcomes when our own kill/timeout logic
+    # above terminates the demo; treat anything else non-zero as a real failure
+    # rather than reporting OK based only on grep.
     if [ "$status" -ne 0 ] && [ "$status" -ne 124 ] && [ "$status" -ne 137 ] && [ "$status" -ne 143 ]; then
         echo "FAIL $rel exited with status $status; see $log" >&2
         return 1

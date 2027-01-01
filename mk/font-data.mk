@@ -34,31 +34,7 @@ $(FONT_GEN_DIR):
 # rejected. Fails closed: nothing is embedded unless the bytes are exactly the
 # expected font.
 $(FONT_BDF_CACHE): | $(FONT_GEN_DIR)
-	@set -f; sha=$(FONT_BDF_SHA256); \
-	digest() { (sha256sum "$$1" 2>/dev/null || shasum -a 256 "$$1") | cut -d' ' -f1; }; \
-	if [ -n "$(FONT_BDF)" ]; then \
-	    echo "  COPY    $(notdir $(FONT_BDF))"; \
-	    cp "$(FONT_BDF)" "$@.tmp" || exit 1; \
-	    got=`digest "$@.tmp"`; \
-	    if [ "$$got" != "$$sha" ]; then \
-	        echo "FONT_BDF sha256 mismatch: got $$got want $$sha" >&2; \
-	        rm -f "$@.tmp"; exit 1; \
-	    fi; \
-	else \
-	    ok=0; \
-	    for url in $(FONT_BDF_URLS); do \
-	        echo "  FETCH   $$url"; \
-	        curl -fsSL --max-time 30 -o "$@.tmp" "$$url" || continue; \
-	        got=`digest "$@.tmp"`; \
-	        if [ "$$got" = "$$sha" ]; then ok=1; break; fi; \
-	        echo "  ...digest mismatch from this mirror, trying next" >&2; \
-	    done; \
-	    if [ "$$ok" != 1 ]; then \
-	        echo "no 6x13.bdf mirror returned the expected digest $$sha" >&2; \
-	        rm -f "$@.tmp"; exit 1; \
-	    fi; \
-	fi
-	@mv "$@.tmp" "$@"
+	$(call fetch_mirrors,$(FONT_BDF_SHA256),FONT_BDF,$(FONT_BDF_URLS),6x13.bdf,-fsSL --max-time 30)
 
 $(FONT_GEN_HEADER): $(FONT_BDF_CACHE) scripts/embed-bdf-font.py | $(FONT_GEN_DIR)
 	@echo "  GEN     $(notdir $@)"

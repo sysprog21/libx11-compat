@@ -5,7 +5,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* libXt's Shell.c includes this header at the top of the file even when
+/*
+ * libXt's Shell.c includes this header at the top of the file even when
  * XT_NO_SM keeps every ICE/SM call out of the compiled translation unit.
  * Provide an opaque IceConn type plus the small set of helpers and constants
  * the in-tree compatibility surface references so the header resolves without

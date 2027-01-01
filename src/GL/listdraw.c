@@ -547,10 +547,8 @@ void draw_renderlist(renderlist_t *list)
                                        list->raster_xyz[0]);
             }
         }
-        if (list->raster) {
-            rasterlist_t *r = list->raster;
+        if (list->raster)
             render_raster_list(list->raster);
-        }
         // bitmaps
         if (list->bitmaps) {
             for (int i = 0; i < list->bitmaps->count; i++) {
@@ -749,6 +747,7 @@ void draw_renderlist(renderlist_t *list)
         glstate->texgenedsz[A] = len;                             \
     }                                                             \
     use_texgen[A] = 1
+
         // cannot use list->maxtex because some TMU can be using TexGen or point
         // sprites...
         if (hardext.esversion == 1) {
@@ -901,9 +900,8 @@ void draw_renderlist(renderlist_t *list)
                     list->mode_init >= GL_TRIANGLES) {
                     int ilen = list->ilen;
                     if (!list->ind_lines) {
-                        GLushort *ind_line = list->ind_lines =
-                            (GLushort *) malloc(sizeof(GLushort) * ilen * 4 +
-                                                2);
+                        list->ind_lines = (GLushort *) malloc(
+                            sizeof(GLushort) * ilen * 4 + 2);
                         modeinit_t tmp;
                         tmp.mode_init = list->mode_init;
                         tmp.ilen = list->ilen;
@@ -964,7 +962,7 @@ void draw_renderlist(renderlist_t *list)
                 if ((glstate->polygon_mode == GL_LINE) &&
                     (list->mode_init >= GL_TRIANGLES)) {
                     if (!list->ind_lines) {
-                        GLushort *ind_line = list->ind_lines =
+                        list->ind_lines =
                             (GLushort *) malloc(sizeof(GLushort) * len * 4 + 2);
                         modeinit_t tmp;
                         tmp.mode_init = list->mode_init;

@@ -21,6 +21,7 @@ Bool replayTargetSelectFirst(void);
 Bool replayTargetSelectLatest(void);
 Bool replayTargetSelectAtRoot(int rootX, int rootY);
 void replayTargetRootToLocal(int rootX, int rootY, int *localX, int *localY);
+
 /* Coherent snapshot of the (target id, target root) triple.
  *
  * Returns False when no target is currently registered. Callers that need both

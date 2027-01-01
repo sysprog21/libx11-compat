@@ -241,7 +241,7 @@ static int shapeBottomLeftHitsSelf(WindowStruct *ws, Window window)
 {
     if (ws->h == 0)
         return 0;
-    int rootY = ws->y + (int) ws->h - 1;
+    int rootY = clampToIntRange((int64_t) ws->y + ws->h - 1);
     return getContainingWindow(SCREEN_WINDOW, ws->x, rootY) == window ? 1 : 0;
 }
 

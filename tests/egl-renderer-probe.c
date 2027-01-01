@@ -6,9 +6,9 @@
  * software vs a real or virtual GPU), which decides whether the paperplane
  * offscreen-pbuffer readback/composite has a framebuffer it can read back.
  *
- * Usage: EGL_PLATFORM=surfaceless egl-renderer-probe
- * Prints "RENDERER=... | VERSION=..." on success, a diagnostic and nonzero exit
- * on any EGL setup failure.
+ * Usage: EGL_PLATFORM=surfaceless egl-renderer-probe Prints "RENDERER=... |
+ * VERSION=..." on success, a diagnostic and nonzero exit on any EGL setup
+ * failure.
  */
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>

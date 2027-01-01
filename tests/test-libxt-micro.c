@@ -1,10 +1,12 @@
-/* libXt Tier 1 micro-tests
+/*
+ * libXt Tier 1 micro-tests
  *
  * Copyright 2026 libx11-compat contributors
  * SPDX-License-Identifier: MIT
  */
 
-/* Exercise the chokepoints Motif depends on, one per Xt subsystem. Each subtest
+/*
+ * Exercise the chokepoints Motif depends on, one per Xt subsystem. Each subtest
  * is independent and stops the binary at the first failure with a specific
  * diagnostic so make check fails loudly. The order matters: subsystems with no
  * Display dependency run first (keysyms), then init happens once, then
@@ -94,6 +96,7 @@ static void tick_proc(XtPointer baton, XtIntervalId *id)
     (void) baton;
     (void) id;
     tick_count++;
+
     /* Setting the exit flag is checked by XtAppMainLoop after the current
      * callback returns, so this drops the loop out cleanly with no further
      * event processing.
@@ -105,6 +108,7 @@ static void test_events(XtAppContext app)
 {
     tick_count = 0;
     tick_app = app;
+
     /* 10ms is short enough to keep make check fast but long enough that the SDL
      * dummy backend has a real interval to wait through.
      */
@@ -112,6 +116,7 @@ static void test_events(XtAppContext app)
     XtAppMainLoop(app);
     MUST(tick_count == 1, "events",
          "timeout fired %d times, expected exactly 1", tick_count);
+
     /* The exit flag is sticky inside XtAppMainLoop but does not reset; a
      * follow-up loop would return immediately. Confirm by asking.
      */

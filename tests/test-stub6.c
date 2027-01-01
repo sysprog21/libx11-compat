@@ -1,6 +1,8 @@
-/* STUB6: stubs must set every out-parameter and allocators must return usable,
+/*
+ * STUB6: stubs must set every out-parameter and allocators must return usable,
  * XFree-compatible memory. Display-less calls are used where the stub ignores
- * the display, so this runs without a server. */
+ * the display, so this runs without a server.
+ */
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <limits.h>
@@ -59,8 +61,9 @@ int main(void)
     sc->red_max = 255;
     XFree(sc);
 
-    /* Only "no uninitialised bytes" is promised: the content is not a report
-     * of real key state, so it is deliberately not asserted. */
+    /* Only "no uninitialised bytes" is promised: the content is not a report of
+     * real key state, so it is deliberately not asserted.
+     */
     char keys[33];
     memset(keys, 0x5a, sizeof(keys));
     XQueryKeymap(NULL, keys);

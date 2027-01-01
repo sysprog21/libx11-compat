@@ -106,6 +106,28 @@ TTF_Font *compatFontOpenFallbackFace(const char *familyHint,
                                      char **path,
                                      int *index);
 
+#define ASCII_RENDER_PROBE_TEXT "Aa0 "
+
+/* True if font renders ASCII text at its opened size. A face can open and
+ * report glyphs yet fail to load any of them at some sizes: a bitmap-only
+ * strike, or hinting bytecode the FreeType interpreter rejects at small ppem
+ * (macOS Helvetica below 8 pixels). Inline because the standalone libXft-compat
+ * build of xft.c calls it too.
+ */
+static inline Bool compatFontCanRenderText(TTF_Font *font)
+{
+    if (!font)
+        return False;
+    SDL_Color black = {0, 0, 0, 255};
+    SDL_Surface *surface =
+        TTF_RenderUTF8_Solid(font, ASCII_RENDER_PROBE_TEXT, black);
+    if (!surface)
+        return False;
+    Bool renderable = surface->w > 0 && surface->h > 0;
+    SDL_FreeSurface(surface);
+    return renderable;
+}
+
 /* Face-wide maximum advance in pixels of the face `font` was opened from at
  * `size`. When `path` names that file and FreeType is usable, the value is
  * FreeType's own face->size->metrics.max_advance for the same file and pixel

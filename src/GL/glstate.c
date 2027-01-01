@@ -26,6 +26,7 @@ static void free_renderbuffer(glrenderbuffer_t *rend)
         gles_glDeleteRenderbuffers(1, &rend->secondarybuffer);
     if (rend->renderbuffer)
         gles_glDeleteRenderbuffers(1, &rend->renderbuffer);
+
     // the texture will be free by the free of the texture list, as it's
     // referenced there...
     free(rend);
@@ -38,6 +39,7 @@ static void free_framebuffer(glframebuffer_t *fb)
         return;
     if (fb->id)
         gles_glDeleteFramebuffers(1, &fb->id);
+
     // the texture will be free by the free of the texture list, as it's
     // referenced there...
     free(fb);
@@ -52,6 +54,7 @@ static void free_texture(gltexture_t *tex)
         gles_glDeleteTextures(1, &tex->glname);
     if (tex->data)
         free(tex->data);
+
     // renderbuffer linked to this texture will be freed by the
     // free_renderbuffer function.
     free(tex);
@@ -81,6 +84,7 @@ void *NewGLState(void *shared_glstate, int es2only)
             (*copy_state->shared_cnt)++;
         glstate->shared_cnt = copy_state->shared_cnt;
         glstate->headlists = copy_state->headlists;
+
         /* actual_tex2d caches which real GLES texture is bound per TMU. That is
          * a property of the real GLES context, not of the shared object tables,
          * so it must NOT be shared: libx11-compat backs each GLXContext with
@@ -588,7 +592,8 @@ void DeleteGLState(void *oldstate)
     // free blit GLES2 stuff
     if (state->blit) {
         /* The context is current here (see tearDownContext in src/glx.c), and
-         * deleting name 0 is ignored, so partially built state is safe. */
+         * deleting name 0 is ignored, so partially built state is safe.
+         */
         LOAD_GLES2(glDeleteShader);
         LOAD_GLES2(glDeleteProgram);
         LOAD_GLES(glDeleteBuffers);

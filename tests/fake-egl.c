@@ -217,6 +217,7 @@ EGLBoolean eglChooseConfig(EGLDisplay dpy,
     FakeConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     int sawRenderable = 0, sawSurface = 0;
+
     /* Bounded like the layer's own parser: a malformed (odd-length) list from a
      * translation bug must fail cleanly, not walk off the end of the array.
      */
@@ -284,6 +285,7 @@ EGLContext eglCreateContext(EGLDisplay dpy,
     FakeConfig *cfg = config;
     if (!cfg || !cfg->used)
         return EGL_NO_CONTEXT;
+
     /* Record what the layer passed so a test can confirm context sharing and
      * the requested client version were plumbed through, not dropped.
      */
@@ -365,6 +367,7 @@ EGLSurface eglCreateWindowSurface(EGLDisplay dpy,
     (void) dpy;
     (void) win;
     (void) attribs;
+
     /* A real window surface takes its size from the native window; the fake has
      * no window, so report 0x0 (headless tests use pbuffers, which carry a
      * size).
@@ -411,6 +414,7 @@ EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface)
         currentDraw = EGL_NO_SURFACE;
     if (currentRead == surface)
         currentRead = EGL_NO_SURFACE;
+
     /* Drop the dimension entry too, or the table (sized to live surfaces) would
      * fill up after MAX_LIVE total creations and starve eglQuerySurface. Swap
      * with the last entry, the same compaction removeLive uses.

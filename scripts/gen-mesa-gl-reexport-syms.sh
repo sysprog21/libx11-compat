@@ -3,9 +3,10 @@
 #
 # Homebrew Mesa ships a monolithic libGL that exports both gl* and glX*. Linking
 # it directly would bind a Motif GLw client's glX* to Mesa's real-X11 GLX stack
-# (which crashes with no X server). We rebuild a gl-only shim dylib that reexports
-# Mesa's gl* but NOT its glX*, so glX* resolve to libx11-compat instead. This
-# emits the allowlist of gl* symbols (glX* excluded) that the shim reexports.
+# (which crashes with no X server). We rebuild a gl-only shim dylib that
+# reexports Mesa's gl* but NOT its glX*, so glX* resolve to libx11-compat
+# instead. This emits the allowlist of gl* symbols (glX* excluded) that the shim
+# reexports.
 #
 # Reads the Mesa libGL given as the argument and writes the symbol names to
 # stdout (the makefile redirects it to gl.syms, then feeds it to

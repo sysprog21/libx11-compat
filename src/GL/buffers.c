@@ -91,6 +91,7 @@ void rebind_real_buff_arrays(int old_buffer, int new_buffer)
     for (int j = 0; j < hardext.maxvattrib; j++) {
         if (glstate->vao->vertexattrib[j].real_buffer == old_buffer) {
             glstate->vao->vertexattrib[j].real_buffer = new_buffer;
+
             /* if(!new_buffer) glstate->vao->vertexattrib[j].real_pointer = 0;
              */
         }
@@ -180,12 +181,28 @@ void APIENTRY_GL4ES gl4es_glBufferData(GLenum target,
         errorShim(GL_INVALID_ENUM);
         return;
     }
+    if (size < 0) {
+        errorShim(GL_INVALID_VALUE);
+        return;
+    }
     glbuffer_t *buff = getbuffer_buffer(target);
     if (buff == NULL) {
         errorShim(GL_INVALID_OPERATION);
         LOGE("Warning, null buffer for target=0x%04X for glBufferData\n",
              target);
         return;
+    }
+
+    /* Grow the CPU mirror before touching any other state, so running out of
+     * memory leaves the buffer, its GLES store and the VAO as they were.
+     */
+    if (!buff->data || buff->size < size) {
+        void *grown = realloc(buff->data, size ? (size_t) size : 1);
+        if (!grown) {
+            errorShim(GL_OUT_OF_MEMORY);
+            return;
+        }
+        buff->data = grown;
     }
     if (target == GL_ARRAY_BUFFER)
         VaoSharedClear(glstate->vao);
@@ -216,12 +233,6 @@ void APIENTRY_GL4ES gl4es_glBufferData(GLenum target,
         DBG(printf(" => real VBO %d\n", buff->real_buffer);)
     }
 
-    if (buff->data && buff->size < size) {
-        free(buff->data);
-        buff->data = NULL;
-    }
-    if (!buff->data)
-        buff->data = malloc(size);
     buff->size = size;
     buff->usage = usage;
     DBG(printf("\t buff->data = %p (size=%zd)\n", buff->data, size);)
@@ -233,6 +244,7 @@ void APIENTRY_GL4ES gl4es_glBufferData(GLenum target,
         vertexattrib_t *v = &glstate->vao->vertexattrib[i];
         if (v->buffer == buff) {
             v->real_buffer = v->buffer->real_buffer;
+
             // do not update real_pointer, as it's the relative start in the
             // buffer
         }
@@ -253,9 +265,12 @@ void APIENTRY_GL4ES gl4es_glNamedBufferData(GLuint buffer,
         errorShim(GL_INVALID_OPERATION);
         return;
     }
-    if (buff->data) {
-        free(buff->data);
+    if (size < 0) {
+        errorShim(GL_INVALID_VALUE);
+        return;
     }
+    free(buff->data);
+    buff->data = NULL;
     int go_real = 0;
     if ((buff->type == GL_ARRAY_BUFFER ||
          buff->type == GL_ELEMENT_ARRAY_BUFFER) &&
@@ -280,9 +295,14 @@ void APIENTRY_GL4ES gl4es_glNamedBufferData(GLuint buffer,
         gles_glBufferData(buff->type, size, data, usage);
     }
 
+    buff->data = malloc(size);
+    if (!buff->data && size) {
+        buff->size = 0;
+        errorShim(GL_OUT_OF_MEMORY);
+        return;
+    }
     buff->size = size;
     buff->usage = usage;
-    buff->data = malloc(size);
     buff->access = GL_READ_WRITE;
     if (data)
         memcpy(buff->data, data, size);
@@ -291,6 +311,7 @@ void APIENTRY_GL4ES gl4es_glNamedBufferData(GLuint buffer,
         vertexattrib_t *v = &glstate->vao->vertexattrib[i];
         if (v->buffer == buff) {
             v->real_buffer = v->buffer->real_buffer;
+
             // do not update real_pointer, as it's the relative start in the
             // buffer
         }
@@ -798,6 +819,7 @@ void APIENTRY_GL4ES gl4es_glCopyBufferSubData(GLenum readTarget,
     DBG(printf("glCopyBufferSubData(%s, %s, %p, %p, %zd)\n",
                PrintEnum(readTarget), PrintEnum(writeTarget),
                (void *) readOffset, (void *) writeOffset, size);)
+
     // TODO: Add GL_COPY_READ_BUFFER and GL_COPY_WRITE_BUFFER (and
     // GL_QUERY_BUFFER?)
     glbuffer_t *readbuff = getbuffer_buffer(readTarget);

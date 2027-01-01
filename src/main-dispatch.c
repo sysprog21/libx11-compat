@@ -48,6 +48,7 @@ typedef struct MainDispatchCmd {
     pthread_cond_t cond;
     int done;
     int lockHandoff;
+
     /* Links this command on the main-thread-local deferred list while a display
      * lock handoff by another worker is pending. Touched only on the main
      * thread.
@@ -154,6 +155,7 @@ void runOnMainThread(void (*fn)(void *), void *arg)
         pthread_cond_wait(&cmd.cond, &cmd.mutex);
     pthread_mutex_unlock(&cmd.mutex);
     displayLockReacquire(lockDepth);
+
     /* Reacquiring cleared this thread's handoff, so any non-owner commands the
      * main thread parked during it can run now. Nudge the main thread to drain
      * and flush them (mainDispatchRunDeferred) even if no other event is

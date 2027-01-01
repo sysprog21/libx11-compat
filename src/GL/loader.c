@@ -55,6 +55,7 @@ void *open_lib(const char **names, const char *override)
     int flags = RTLD_LOCAL | RTLD_NOW;
 #if defined(RTLD_DEEPBIND)
     static int totest = 1;
+
     /* Interceptor-based sanitizers abort on dlopen with RTLD_DEEPBIND. Detect
      * them at compile time (a -fsanitize build, as in src/wrapper/dlwrap.h) as
      * well as through an LD_PRELOADed runtime below.

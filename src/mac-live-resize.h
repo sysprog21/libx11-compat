@@ -15,17 +15,19 @@
  * cursor, no wasted presents after the mouse is released). While armed the
  * observer calls libx11CompatPresentDuringLiveResize on each iteration of the
  * modal loop, re-fitting the backing to the live window size and presenting a
- * sharp 1:1 frame; the DidEnd handler fires one final present. Stop
- * unregisters the notifications and removes the observer. On non-Apple
- * platforms both start/stop are no-ops.
+ * sharp 1:1 frame; the DidEnd handler fires one final present. Stop unregisters
+ * the notifications and removes the observer. On non-Apple platforms both
+ * start/stop are no-ops.
  */
 void libx11CompatStartLiveResizeObserver(void);
 void libx11CompatStopLiveResizeObserver(void);
 
 /* Implemented in src/events.c. Re-fits every mapped top-level to its live SDL
  * window size and presents. Safe to call repeatedly and only acts on the main
- * SDL-owning thread. Returns 1 if the live window size changed this tick (a
- * reflow ran), 0 otherwise.
+ * SDL-owning thread.
+ *
+ * Returns 1 if the live window size changed this tick (a reflow ran), 0
+ * otherwise.
  */
 int libx11CompatPresentDuringLiveResize(void);
 

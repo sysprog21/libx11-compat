@@ -1,4 +1,5 @@
-/* Stroke outline construction
+/*
+ * Stroke outline construction
  *
  * Builds a single continuous outline polygon per polyline contour. The outline
  * traverses the left offset edges forward, around the end cap, the right offset
@@ -26,7 +27,8 @@
 #define STROKE_MITER_LIMIT 10.0
 
 /* A finer arc tessellation reduces visible round-cap coverage differences
- * against X11; exact X server circle rasterization still needs work. */
+ * against X11; exact X server circle rasterization still needs work.
+ */
 #define STROKE_ARC_STEP (M_PI / 64.0)
 
 static Bool appendArc(Path *out,
@@ -167,9 +169,11 @@ static Bool appendJoin(Path *out,
         if (fabs(uFromX * uToY - uFromY * uToX) < 1e-12 &&
             uFromX * uToX + uFromY * uToY < 0) {
             /* Reversal: sweep clockwise through the incoming direction, as a
-             * round cap does. */
+             * round cap does.
+             */
             return appendArc(out, vx, vy, halfWidth, a0, -M_PI);
         }
+
         /* Sweep on the outer side: pick the direction that matches the cross
          * product of edge-from-to-edge-to (computed from V).
          */
@@ -246,6 +250,7 @@ Bool pathStrokePolyline(Path *out,
     }
 
     Bool ok = True;
+
     /* A contour with coincident endpoints is closed: emit joins at every vertex
      * including the closure, no caps. Two bridge segments
      * (LSTART(0)<->RSTART(0)) traversed in opposite directions cancel under the
@@ -280,6 +285,7 @@ Bool pathStrokePolyline(Path *out,
             double nextLstartY = pts[vIdx].y + halfWidth * seg[nextSeg].ny;
             double cross =
                 seg[i].ux * seg[nextSeg].uy - seg[i].uy * seg[nextSeg].ux;
+
             /* Left side is outer when the polyline turns right (cross < 0). A
              * full reversal has no turn direction; its round join is the
              * half-circle beyond the vertex, emitted on the left walk.
@@ -307,6 +313,7 @@ Bool pathStrokePolyline(Path *out,
          */
         ok = pathLineTo(out, pts[0].x - halfWidth * seg[0].nx,
                         pts[0].y - halfWidth * seg[0].ny);
+
         /* Emit the reverse closure join: from RSTART(0) to REND(num-1) at
          * vertex pts[0]. Walking backward the incoming tangent is -seg[0].u and
          * the outgoing tangent is -seg[last].u.

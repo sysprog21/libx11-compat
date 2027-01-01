@@ -1915,8 +1915,11 @@ static TTF_Font *openFontFromPattern(FcPattern *pattern,
         FcPatternGetInteger(selected, FC_INDEX, 0, &index);
         TTF_Font *font =
             index >= 0 ? xc_TTF_OpenFontIndex(file, size, index) : NULL;
+        /* Only a face asked for ASCII has to render it. */
         if (font &&
-            (selected->faceCoverage || ttfProvidesCharSet(font, requested))) {
+            (selected->faceCoverage || ttfProvidesCharSet(font, requested)) &&
+            ((requested && !FcCharSetHasChar(requested, 'A')) ||
+             compatFontCanRenderText(font))) {
             *path = xftStrdup(file);
             if (selected->faceCoverage)
                 *indexedCharset = copyCharSet(patternCharSet(selected));
@@ -2064,8 +2067,10 @@ XftFont *XftFontOpenPattern(Display *dpy, FcPattern *pattern)
     font->public.ascent = TTF_FontAscent(ttf);
     font->public.descent = -TTF_FontDescent(ttf);
     font->public.height = font->public.ascent + font->public.descent;
+
     /* Measure the selected face at its opened size. The fallback uses the
-     * scalable face's nominal maximum or the widest glyph SDL_ttf can probe. */
+     * scalable face's nominal maximum or the widest glyph SDL_ttf can probe.
+     */
     font->public.max_advance_width =
         compatFontMaxAdvanceForIndex(ttf, facePath, faceIndex, faceSize);
     free(facePath);
@@ -2300,7 +2305,9 @@ void XftDrawChange(XftDraw *draw, Drawable drawable)
 
 /* The part of a rectangle that can show: inside the drawable and the extents of
  * the clip. Intersected before narrowing, so a large position or size neither
- * wraps around nor hides it. Returns False when there is none.
+ * wraps around nor hides it.
+ *
+ * Returns False when there is none.
  */
 static Bool xftVisibleRect(const XftDraw *draw,
                            int64_t x,
@@ -2490,27 +2497,13 @@ static char *copyUtf8(const FcChar8 *string, int len)
 
 static int appendUtf8(char *out, int offset, uint32_t codepoint)
 {
-    /* Substitute U+FFFD for invalid scalars and glyph zero: SDL_ttf takes
-     * a C string, where a literal NUL would truncate the text. */
+    /* Substitute U+FFFD for invalid scalars and glyph zero: SDL_ttf takes a C
+     * string, where a literal NUL would truncate the text.
+     */
     if (codepoint == 0 || (codepoint >= 0xd800 && codepoint <= 0xdfff) ||
         codepoint > 0x10ffff)
         codepoint = 0xfffd;
-    if (codepoint <= 0x7f) {
-        out[offset++] = (char) codepoint;
-    } else if (codepoint <= 0x7ff) {
-        out[offset++] = (char) (0xc0 | (codepoint >> 6));
-        out[offset++] = (char) (0x80 | (codepoint & 0x3f));
-    } else if (codepoint <= 0xffff) {
-        out[offset++] = (char) (0xe0 | (codepoint >> 12));
-        out[offset++] = (char) (0x80 | ((codepoint >> 6) & 0x3f));
-        out[offset++] = (char) (0x80 | (codepoint & 0x3f));
-    } else {
-        out[offset++] = (char) (0xf0 | (codepoint >> 18));
-        out[offset++] = (char) (0x80 | ((codepoint >> 12) & 0x3f));
-        out[offset++] = (char) (0x80 | ((codepoint >> 6) & 0x3f));
-        out[offset++] = (char) (0x80 | (codepoint & 0x3f));
-    }
-    return offset;
+    return offset + FcUcs4ToUtf8(codepoint, (FcChar8 *) out + offset);
 }
 
 static char *utf16ToUtf8(const FcChar16 *string, int len)
@@ -2523,6 +2516,7 @@ static char *utf16ToUtf8(const FcChar16 *string, int len)
     int offset = 0;
     for (int i = 0; i < len; i++) {
         uint32_t cp = string[i];
+
         /* Join a valid high+low surrogate pair; lone halves become U+FFFD in
          * appendUtf8.
          */
@@ -2695,6 +2689,7 @@ static void drawUtf8String(XftDraw *draw,
     CompatXftFont *compat = (CompatXftFont *) font;
     int64_t top = (int64_t) y - font->ascent;
     SDL_Rect destRect;
+
     /* Before rendering only the start is known: skip text that begins past all
      * that shows.
      */

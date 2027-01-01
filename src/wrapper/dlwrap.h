@@ -24,13 +24,13 @@
  * wrapper does not auto-detect is in play.
  *
  * Caveat: RTLD_DEEPBIND was protecting against the real SDL library looking up
- * SDL_* symbols via RTLD_DEFAULT and finding a wrapper's exports instead
- * (which would recurse). RTLD_LOCAL on the dlopen sites doesn't fully replace
- * that; it only hides the loaded library's symbols from later lookups, it
- * doesn't stop the library itself from peeking back into the global scope where
- * the wrapper lives. In practice SDL calls its own internal symbols directly
- * (resolved against its own .so at its link time) rather than via RTLD_DEFAULT,
- * so the recursion has not been observed. If a future SDL release reintroduces
+ * SDL_* symbols via RTLD_DEFAULT and finding a wrapper's exports instead (which
+ * would recurse). RTLD_LOCAL on the dlopen sites doesn't fully replace that; it
+ * only hides the loaded library's symbols from later lookups, it doesn't stop
+ * the library itself from peeking back into the global scope where the wrapper
+ * lives. In practice SDL calls its own internal symbols directly (resolved
+ * against its own .so at its link time) rather than via RTLD_DEFAULT, so the
+ * recursion has not been observed. If a future SDL release reintroduces
  * RTLD_DEFAULT lookups for its own symbols, sanitizer runs will need to link
  * the real library directly and skip the wrapper.
  */
@@ -106,35 +106,41 @@ static inline void *dlwrapSym(void *handle,
     return symbol;
 }
 
-/* Define an exported thunk that lazily resolves its real implementation through
- * resolver(#name) and caches it in a function-local slot using the same atomic
- * ACQUIRE/RELEASE dance as dlwrapOpen. resolver is a symbol-lookup function
- * taking the symbol name and returning its address.
+/* Lazily resolve a symbol into a function-local cache slot using the same
+ * atomic ACQUIRE/RELEASE dance as dlwrapOpen, then bind it to a variable named
+ * "cached". Type is a typedef'd function-pointer type, slot is a static
+ * variable of that type, and resolve is the expression that produces the
+ * symbol. A racing first call resolves twice to the same address, which is
+ * harmless.
  */
-#define DLWRAP_THUNK(resolver, ret, name, args, callargs)               \
-    ret SDLCALL name args                                               \
-    {                                                                   \
-        typedef ret(SDLCALL * RealFunc) args;                           \
-        static RealFunc realFunc;                                       \
-        RealFunc cached = __atomic_load_n(&realFunc, __ATOMIC_ACQUIRE); \
-        if (!cached) {                                                  \
-            cached = (RealFunc) resolver(#name);                        \
-            __atomic_store_n(&realFunc, cached, __ATOMIC_RELEASE);      \
-        }                                                               \
-        return cached callargs;                                         \
+#define CACHED_SYMBOL(Type, slot, resolve)                    \
+    Type cached = __atomic_load_n(&(slot), __ATOMIC_ACQUIRE); \
+    if (!cached) {                                            \
+        cached = (Type) (resolve);                            \
+        __atomic_store_n(&(slot), cached, __ATOMIC_RELEASE);  \
     }
 
-#define DLWRAP_THUNK_VOID(resolver, name, args, callargs)               \
-    void SDLCALL name args                                              \
-    {                                                                   \
-        typedef void(SDLCALL * RealFunc) args;                          \
-        static RealFunc realFunc;                                       \
-        RealFunc cached = __atomic_load_n(&realFunc, __ATOMIC_ACQUIRE); \
-        if (!cached) {                                                  \
-            cached = (RealFunc) resolver(#name);                        \
-            __atomic_store_n(&realFunc, cached, __ATOMIC_RELEASE);      \
-        }                                                               \
-        cached callargs;                                                \
+/* Define an exported thunk that lazily resolves its real implementation through
+ * resolver(#name) and caches it with CACHED_SYMBOL. resolver is a symbol-lookup
+ * function taking the symbol name and returning its address. The void form is
+ * separate only because C forbids returning a void expression.
+ */
+#define DLWRAP_THUNK(resolver, ret, name, args, callargs)   \
+    ret SDLCALL name args                                   \
+    {                                                       \
+        typedef ret(SDLCALL * RealFunc) args;               \
+        static RealFunc realFunc;                           \
+        CACHED_SYMBOL(RealFunc, realFunc, resolver(#name)); \
+        return cached callargs;                             \
+    }
+
+#define DLWRAP_THUNK_VOID(resolver, name, args, callargs)   \
+    void SDLCALL name args                                  \
+    {                                                       \
+        typedef void(SDLCALL * RealFunc) args;              \
+        static RealFunc realFunc;                           \
+        CACHED_SYMBOL(RealFunc, realFunc, resolver(#name)); \
+        cached callargs;                                    \
     }
 
 #endif

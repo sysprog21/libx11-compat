@@ -96,6 +96,7 @@ typedef struct {
     int map_i2g_size;
     int map_i2b_size;
     int map_i2a_size;
+
     /* int map_s2s_size; int map_r2r_size; int map_g2g_size; int map_b2b_size;
      * int map_a2a_size;
      */
@@ -104,6 +105,7 @@ typedef struct {
     GLubyte map_i2g[MAX_MAP_SIZE];
     GLubyte map_i2b[MAX_MAP_SIZE];
     GLubyte map_i2a[MAX_MAP_SIZE];
+
     /* GLuint map_s2s[MAX_MAP_SIZE]; GLubyte map_r2r[MAX_MAP_SIZE]; GLubyte
      * map_g2g[MAX_MAP_SIZE]; GLubyte map_b2b[MAX_MAP_SIZE]; GLubyte
      * map_a2a[MAX_MAP_SIZE];

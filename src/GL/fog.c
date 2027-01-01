@@ -53,6 +53,7 @@ void APIENTRY_GL4ES gl4es_glFogfv(GLenum pname, const GLfloat *params)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
+
         // GCC 8.1 warn about reading 16 bytes from a 4 bytes value, but params
         // is not (in that case) a 4 bytes value
         GO(, color, 4 * sizeof(GLfloat))

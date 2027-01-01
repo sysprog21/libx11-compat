@@ -59,22 +59,13 @@ endef
 
 $(XWPE_WASM_STAMP): $(XWPE_SOURCE_STAMP) $(XWPE_PATCHES) $(TARGET) \
     $(XMU_COMPAT_TARGET) $(WASM_APP_YIELD_OBJS) $(WASM_FONT_STAMP) \
-    $(WASM_SHELL) mk/wasm-xwpe.mk $(XWPE_WASM_COMPAT)/curses.h \
+    $(WASM_SHELL) mk/wasm-xwpe.mk mk/app-template.mk $(XWPE_WASM_COMPAT)/curses.h \
     $(XWPE_WASM_COMPAT)/term.h $(XWPE_WASM_COMPAT)/execinfo.h \
     $(XWPE_WASM_COMPAT)/json-c/json.h $(XWPE_WASM_SAMPLE_SOURCES)
 	@echo "  SYSROOT xwpe (wasm)"
 	$(Q)rm -rf $(XWPE_WASM_DIR)
-	$(Q)mkdir -p $(XWPE_WASM_SYSROOT)/X11/extensions $(XWPE_WASM_LIBDIR) \
-	    $(XWPE_WASM_PCDIR)
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/*; do \
-	    b=$$(basename "$$e"); [ "$$b" = extensions ] && continue; \
-	    ln -sf "$$e" "$(XWPE_WASM_SYSROOT)/X11/$$b"; done
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/extensions/* \
-	             $(abspath include)/X11/extensions/*; do \
-	    ln -sf "$$e" "$(XWPE_WASM_SYSROOT)/X11/extensions/$$(basename "$$e")"; done
-	$(Q)for e in $(abspath include)/X11/*; do \
-	    b=$$(basename "$$e"); [ -e "$(XWPE_WASM_SYSROOT)/X11/$$b" ] || \
-	        ln -sf "$$e" "$(XWPE_WASM_SYSROOT)/X11/$$b"; done
+	$(Q)mkdir -p $(XWPE_WASM_LIBDIR) $(XWPE_WASM_PCDIR)
+	$(call x11_header_sysroot,$(XWPE_WASM_SYSROOT),$(OUT)/upstream/include)
 	@echo "  ALIAS   xwpe wasm libs"
 	$(Q)for pair in $(XWPE_WASM_REAL); do \
 	    a="$${pair%%:*}"; t="$${pair##*:}"; ln -sf "$$t" "$(XWPE_WASM_LIBDIR)/$$a"; \
@@ -151,7 +142,7 @@ $(OUT)/xwpe.data: $(XWPE_WASM_STAMP)
 # module as separate .js/.wasm/.data targets, so list them as prerequisites
 # here; without this, building (and bundling) xwpe.html stages no module and the
 # deployed showcase 404s on xwpe.js/.wasm.
-$(XWPE_WASM_HTML): $(XWPE_WASM_STAMP) $(WASM_SHELL) mk/wasm-xwpe.mk \
+$(XWPE_WASM_HTML): $(XWPE_WASM_STAMP) $(WASM_SHELL) mk/wasm-xwpe.mk mk/app-template.mk \
     $(OUT)/xwpe.js $(OUT)/xwpe.wasm $(OUT)/xwpe.data
 	@echo "  HTML    $@"
 	$(Q)sed 's#{{{ SCRIPT }}}#<script>Module.thisProgram="xwpe";Module.libx11CompatDisableImeBridge=true;Module.libx11CompatBridgeDomEvents=true;Module.libx11CompatHasCcallBridge=true;Module.libx11CompatAssetVersion="20260802-src-preload";Module.locateFile=function(path,prefix){return /\\.(wasm|data)$$/.test(path)?(prefix||"")+path+"?v="+Module.libx11CompatAssetVersion:(prefix||"")+path;};Module.preRun.push(function(){ENV.XWPE_LIB="/usr/local/lib/xwpe";});</script><script src="xwpe.js?v=20260802-src-preload"></script>#' \

@@ -42,63 +42,26 @@ MICROPOLIS_XLIBS := -L$(abspath $(MICROPOLIS_LIB_ALIASES)) -L$(abspath $(OUT)) \
 MICROPOLIS_TCLLIB := $(abspath $(MICROPOLIS_WORK_DIR))/src/tclx/tcllib
 MICROPOLIS_TKLIB := $(abspath $(MICROPOLIS_WORK_DIR))/src/tclx/tcllib
 
-$(MICROPOLIS_SOURCE_STAMP): mk/micropolis.mk
-	@echo "  GIT     $(MICROPOLIS_URL)"
-	$(Q)mkdir -p $(dir $(MICROPOLIS_SRC_DIR))
-	$(Q)test -d $(MICROPOLIS_SRC_DIR)/.git || \
-	    git clone --filter=blob:none $(MICROPOLIS_URL) $(MICROPOLIS_SRC_DIR)
-	$(Q)cd $(MICROPOLIS_SRC_DIR) && git fetch -q origin $(MICROPOLIS_REVISION) || \
-	    (cd $(MICROPOLIS_SRC_DIR) && git fetch -q origin)
-	$(Q)cd $(MICROPOLIS_SRC_DIR) && \
-	    git checkout -q --detach $(MICROPOLIS_REVISION) && \
-	    git reset --hard -q $(MICROPOLIS_REVISION) && \
-	    git clean -fdxq
+$(MICROPOLIS_SOURCE_STAMP): mk/micropolis.mk mk/app-template.mk
+	$(call git_checkout_pin,$(MICROPOLIS_URL),$(MICROPOLIS_SRC_DIR),$(MICROPOLIS_REVISION),--filter=blob:none)
 	$(Q)printf '%s\n' '$(MICROPOLIS_REVISION)' > $@
 
-$(MICROPOLIS_SYSROOT_STAMP): $(UPSTREAM_HEADERS_STAMP) mk/micropolis.mk
+$(MICROPOLIS_SYSROOT_STAMP): $(UPSTREAM_HEADERS_STAMP) mk/micropolis.mk mk/app-template.mk
 	@echo "  SYSROOT micropolis"
 	$(Q)rm -rf $(MICROPOLIS_SYSROOT)
-	$(Q)mkdir -p $(MICROPOLIS_SYSROOT)/X11/extensions
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/*; do \
-	    b=$$(basename "$$e"); \
-	    [ "$$b" = extensions ] && continue; \
-	    ln -sf "$$e" "$(MICROPOLIS_SYSROOT)/X11/$$b"; \
-	done
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/extensions/* \
-	             $(abspath include)/X11/extensions/*; do \
-	    ln -sf "$$e" "$(MICROPOLIS_SYSROOT)/X11/extensions/$$(basename "$$e")"; \
-	done
-	$(Q)for e in $(abspath include)/X11/*; do \
-	    b=$$(basename "$$e"); \
-	    [ -e "$(MICROPOLIS_SYSROOT)/X11/$$b" ] || \
-	        ln -sf "$$e" "$(MICROPOLIS_SYSROOT)/X11/$$b"; \
-	done
+	$(call x11_header_sysroot,$(MICROPOLIS_SYSROOT),$(OUT)/upstream/include)
 	$(Q)touch $@
 
 $(MICROPOLIS_LIB_ALIASES_STAMP): $(TARGET) $(XEXT_COMPAT_TARGET) \
-    $(LIBXPM_TARGET) mk/micropolis.mk
+    $(LIBXPM_TARGET) mk/micropolis.mk mk/app-template.mk
 	@mkdir -p $(MICROPOLIS_LIB_ALIASES)
 	$(Q)rm -f $(MICROPOLIS_LIB_ALIASES)/libX*.so \
 	    $(MICROPOLIS_LIB_ALIASES)/libX*.dylib
-	$(Q)set -e; for pair in \
-	    libX11.so:libX11-compat.so \
-	    libXext.so:libXext-compat.so \
-	    libXpm.so:libXpm-compat.so; do \
-	    alias="$${pair%%:*}"; target="$${pair##*:}"; \
-	    ln -sf "$(abspath $(OUT))/$$target" "$(MICROPOLIS_LIB_ALIASES)/$$alias"; \
-	done
-ifeq ($(UNAME_S),Darwin)
-	$(Q)set -e; for pair in \
-	    libX11.dylib:libX11-compat.so \
-	    libXext.dylib:libXext-compat.so \
-	    libXpm.dylib:libXpm-compat.so; do \
-	    alias="$${pair%%:*}"; target="$${pair##*:}"; \
-	    ln -sf "$(abspath $(OUT))/$$target" "$(MICROPOLIS_LIB_ALIASES)/$$alias"; \
-	done
-endif
+	$(call lib_alias_links,$(MICROPOLIS_LIB_ALIASES),libX11:libX11-compat.so \
+	    libXext:libXext-compat.so libXpm:libXpm-compat.so)
 	$(Q)touch $@
 
-$(MICROPOLIS_CC): mk/micropolis.mk
+$(MICROPOLIS_CC): mk/micropolis.mk mk/app-template.mk
 	@mkdir -p $(dir $@)
 	$(Q)printf '%s\n' '#!/bin/sh' \
 	    'exec "$${DIFF_CC:-$(CC)}" $(MICROPOLIS_LEGACY_CFLAGS) "$$@"' > $@
@@ -112,16 +75,11 @@ micropolis: $(MICROPOLIS_BIN)
 
 $(MICROPOLIS_BIN): $(MICROPOLIS_SOURCE_STAMP) $(MICROPOLIS_PATCHES) \
     $(MICROPOLIS_SYSROOT_STAMP) $(MICROPOLIS_LIB_ALIASES_STAMP) \
-    $(MICROPOLIS_CC) mk/micropolis.mk
+    $(MICROPOLIS_CC) mk/micropolis.mk mk/app-template.mk
 	@mkdir -p $(MICROPOLIS_BUILD_DIR)
 	$(Q)rm -f $(MICROPOLIS_LOG)
-	$(Q)rm -rf $(MICROPOLIS_WORK_DIR)
-	$(Q)mkdir -p $(MICROPOLIS_WORK_DIR)
-	$(Q)tar --exclude .git -cf - -C $(MICROPOLIS_SRC_DIR) . | \
-	    tar -xf - -C $(MICROPOLIS_WORK_DIR)
-	$(Q)set -e; for patch in $(MICROPOLIS_PATCHES); do \
-	    patch --fuzz=0 --no-backup-if-mismatch -d $(MICROPOLIS_WORK_DIR) -p1 < "$$patch"; \
-	done
+	$(call stage_work_tree,$(MICROPOLIS_SRC_DIR),$(MICROPOLIS_WORK_DIR),--exclude .git)
+	$(call apply_patches,$(MICROPOLIS_WORK_DIR),$(MICROPOLIS_PATCHES),--fuzz=0 --no-backup-if-mismatch)
 	@echo "  MAKE    micropolis"
 	$(Q)env -u MAKEFLAGS -u MFLAGS \
 	    SOURCE_DATE_EPOCH=$${SOURCE_DATE_EPOCH:-1704067200} \
@@ -136,8 +94,7 @@ $(MICROPOLIS_BIN): $(MICROPOLIS_SOURCE_STAMP) $(MICROPOLIS_PATCHES) \
 	    TCLLIBRARY='$(MICROPOLIS_TCLLIB)' \
 	    TKLIBRARY='$(MICROPOLIS_TKLIB)' \
 	    YACC='$(MICROPOLIS_YACC)' \
-	    >> $(MICROPOLIS_LOG) 2>&1 || { \
-	    echo "  FAIL    see $(MICROPOLIS_LOG)" >&2; tail -60 $(MICROPOLIS_LOG) >&2; exit 1; }
+	    $(call app_log,$(MICROPOLIS_LOG))
 
 $(MICROPOLIS_TK_WISH) $(MICROPOLIS_TCLX_WISH): $(MICROPOLIS_BIN)
 	$(Q)test -x $@

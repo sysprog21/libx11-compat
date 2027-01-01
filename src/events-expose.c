@@ -62,6 +62,7 @@ void postSyntheticWindowResize(Display *display,
     postEvent(display, eventWindow, ConfigureNotify);
     postResizeConfigureForMappedChildren(display, eventWindow, oldWidth,
                                          oldHeight, width, height);
+
     /* The clear above wiped the whole subtree to background; re-expose all of
      * it so every mapped descendant repaints.
      */

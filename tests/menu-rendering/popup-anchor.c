@@ -1,4 +1,5 @@
-/* A Motif-style override-redirect popup must be anchored to its parent surface,
+/*
+ * A Motif-style override-redirect popup must be anchored to its parent surface,
  * not spawned as a detached top-level. This maps a main window and then an
  * override-redirect popup whose top-left falls inside the main window, the way
  * a pulldown drops off a menu bar. Run under WAYLAND_DEBUG and grep the

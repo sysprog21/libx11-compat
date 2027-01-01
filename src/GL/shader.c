@@ -164,6 +164,7 @@ void APIENTRY_GL4ES gl4es_glShaderSource(GLuint shader,
         return;
     }
     CHECK_SHADER(void, shader)
+
     // get the size of the shader sources and than concatenate in a single
     // string
     int l = 0;

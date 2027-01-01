@@ -328,6 +328,7 @@ void APIENTRY_GL4ES gl4es_glEnd(void)
     if (!glstate->list.active)
         return;
     glstate->list.begin = 0;
+
     // check if TEXTUREx is activate and no TexCoord (or texgen), in that case,
     // create a dummy one base on glstate->..
     for (int a = 0; a < hardext.maxtex; a++)
@@ -841,6 +842,7 @@ void ToBuffer(int first, int count)
     if (count < 13)
         return;  // no VBO for smallest ones (4 triangles)
     glstate->vao->locked = globals4es.usevbo;
+
     // Strategy: compile only VA that are interleaved. So only 1 "Buffer" is
     // compiled. Out of the buffer VA are not compiled That should works with
     // Quake3 engine that expect only Vertices array to be Compiled, but still
@@ -994,6 +996,7 @@ void APIENTRY_GL4ES gl4es_glNewList(GLuint list, GLenum mode)
 
     glstate->list.name = list;
     glstate->list.mode = mode;
+
     // TODO: if glstate->list.active is already defined, we probably need to
     // clean up here
     glstate->list.active = alloc_renderlist();

@@ -1,6 +1,7 @@
-/* Compare small arc rasterization against system Xlib. Each line identifies
- * one case and hashes every output pixel; a mismatch can be reproduced by
- * drawing the printed dimensions, angles, mode and fill style individually.
+/*
+ * Compare small arc rasterization against system Xlib. Each line identifies one
+ * case and hashes every output pixel; a mismatch can be reproduced by drawing
+ * the printed dimensions, angles, mode and fill style individually.
  */
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>

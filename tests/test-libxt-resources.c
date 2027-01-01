@@ -119,6 +119,7 @@ int main(void)
     XrmStringToClassList("Top.Frame.Row.Col.Button.XmLabel", prefix_classes);
     XrmEnumerateDatabase(db, prefix_names, prefix_classes, XrmEnumOneLevel,
                          enum_proc, (XPointer) &one);
+
     /* Per XrmEnumerateDatabase spec, a one-level enumeration must report every
      * resource that could be reached by appending exactly one name/class to the
      * prefix. Three of the four db entries qualify:

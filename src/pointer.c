@@ -150,6 +150,17 @@ Bool pointerGrabIsPassive(void)
     return pointerGrab.active && pointerGrab.passive;
 }
 
+/* The cursor to restore when a grab ends. The client may have freed the one
+ * that was defined before the grab; restoring None then is what X does for a
+ * window whose cursor resource is gone, and it keeps the grab cursor from
+ * sticking.
+ */
+static Cursor savedGrabCursor(void)
+{
+    Cursor cursor = pointerGrab.savedCursor;
+    return cursor != None && IS_TYPE(cursor, CURSOR) ? cursor : None;
+}
+
 static void clearPointerGrab(Display *display)
 {
     if (pointerGrab.confine_to != None &&
@@ -160,8 +171,7 @@ static void clearPointerGrab(Display *display)
     }
     if (pointerGrab.cursorWasOverridden && pointerGrab.grab_window != None &&
         IS_TYPE(pointerGrab.grab_window, WINDOW)) {
-        XDefineCursor(display, pointerGrab.grab_window,
-                      pointerGrab.savedCursor);
+        XDefineCursor(display, pointerGrab.grab_window, savedGrabCursor());
     }
     if (pointerGrab.active) {
         postCrossingEvent(display, pointerGrab.grab_window, LeaveNotify,
@@ -220,7 +230,7 @@ static void replacePointerGrab(Display *display,
     if (cursor != None) {
         XDefineCursor(display, grab_window, cursor);
     } else if (pointerGrab.cursorWasOverridden) {
-        XDefineCursor(display, grab_window, pointerGrab.savedCursor);
+        XDefineCursor(display, grab_window, savedGrabCursor());
         pointerGrab.cursorWasOverridden = False;
         pointerGrab.savedCursor = None;
     }

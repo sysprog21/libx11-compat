@@ -213,6 +213,68 @@ void internal2format_type(GLenum internalformat, GLenum *format, GLenum *type)
     }
 }
 
+// Repack an image laid out with GL_UNPACK_ROW_LENGTH, SKIP_PIXELS and SKIP_ROWS
+// into a buffer of height rows of width pixels. Both the source and the
+// repacked rows are padded to GL_UNPACK_ALIGNMENT, because that is how desktop
+// GL defines the client image and how pixel_convert and the GLES upload walk
+// the result.
+//
+// Returns NULL when out of memory.
+static GLvoid *unpack_subimage(const GLvoid *data,
+                               GLsizei width,
+                               GLsizei height,
+                               GLenum format,
+                               GLenum type)
+{
+    const size_t align = glstate->texture.unpack_align;
+    const size_t pixelSize = pixel_sizeof(format, type);
+    const size_t rowLen = glstate->texture.unpack_row_length
+                              ? glstate->texture.unpack_row_length
+                              : width;
+    const size_t srcStride = widthalign(rowLen * pixelSize, align);
+    const size_t dstStride = widthalign(width * pixelSize, align);
+    const size_t size = dstStride * height;
+    GLubyte *dst = malloc(size ? size : 1);
+    if (!dst)
+        return NULL;
+    const GLubyte *src = (const GLubyte *) data +
+                         glstate->texture.unpack_skip_pixels * pixelSize +
+                         glstate->texture.unpack_skip_rows * srcStride;
+    for (GLsizei y = 0; y < height; y++)
+        memcpy(dst + y * dstStride, src + y * srcStride, width * pixelSize);
+    return dst;
+}
+
+// Repack pixels from src_align to dst_align row padding, freeing pixels unless
+// it is the caller's datab. The scalers walk tight rows and the GLES upload
+// walks rows padded to GL_UNPACK_ALIGNMENT, so the shrink and NPOT resizes sit
+// between a repack to 1 and a repack back.
+//
+// Returns pixels unchanged when the rows already agree, and NULL when pixels is
+// NULL (a scaler that ran out of memory) or the copy cannot be made: a shorter
+// buffer must never reach a reader that expects the longer rows.
+static GLvoid *repack_rows(GLvoid *pixels,
+                           const GLvoid *datab,
+                           GLsizei width,
+                           GLsizei height,
+                           GLenum format,
+                           GLenum type,
+                           GLuint src_align,
+                           GLuint dst_align)
+{
+    if (!pixels)
+        return NULL;
+    const size_t row = (size_t) width * pixel_sizeof(format, type);
+    if (widthalign(row, src_align) == widthalign(row, dst_align))
+        return pixels;
+    GLvoid *out = NULL;
+    int ok = pixel_convert_aligned(pixels, &out, width, height, format, type,
+                                   format, type, 0, src_align, dst_align);
+    if (pixels != datab)
+        free(pixels);
+    return ok ? out : NULL;
+}
+
 static void *swizzle_texture(GLsizei width,
                              GLsizei height,
                              GLenum *format,
@@ -1014,6 +1076,10 @@ void APIENTRY_GL4ES gl4es_glTexImage2D(GLenum target,
             internalformat = GL_RGB5;
     }
 
+    if (width < 0 || height < 0 || level < 0) {
+        errorShim(GL_INVALID_VALUE);
+        return;
+    }
     if (rtarget == GL_PROXY_TEXTURE_2D) {
         int max1 = hardext.maxsize;
         glstate->proxy_width = ((width << level) > max1) ? 0 : width;
@@ -1205,22 +1271,10 @@ void APIENTRY_GL4ES gl4es_glTexImage2D(GLenum target,
              glstate->texture.unpack_row_length != width) ||
             glstate->texture.unpack_skip_pixels ||
             glstate->texture.unpack_skip_rows) {
-            int imgWidth, pixelSize, dstWidth;
-            pixelSize = pixel_sizeof(format, type);
-            imgWidth = ((glstate->texture.unpack_row_length)
-                            ? glstate->texture.unpack_row_length
-                            : width) *
-                       pixelSize;
-            GLubyte *dst = (GLubyte *) malloc(width * height * pixelSize);
-            pixels = (GLvoid *) dst;
-            dstWidth = width * pixelSize;
-            const GLubyte *src = (GLubyte *) datab;
-            src += glstate->texture.unpack_skip_pixels * pixelSize +
-                   glstate->texture.unpack_skip_rows * imgWidth;
-            for (int y = height; y; --y) {
-                memcpy(dst, src, dstWidth);
-                src += imgWidth;
-                dst += dstWidth;
+            pixels = unpack_subimage(datab, width, height, format, type);
+            if (!pixels) {
+                errorShim(GL_OUT_OF_MEMORY);
+                return;
             }
         }
 
@@ -1233,6 +1287,14 @@ void APIENTRY_GL4ES gl4es_glTexImage2D(GLenum target,
         }
 
         if (bound->shrink != 0) {
+            // The scalers walk tight rows; the upload below expects rows padded
+            // to GL_UNPACK_ALIGNMENT again.
+            pixels = repack_rows(pixels, datab, width, height, format, type,
+                                 glstate->texture.unpack_align, 1);
+            if (!pixels) {
+                errorShim(GL_OUT_OF_MEMORY);
+                return;
+            }
             switch (globals4es.texshrink) {
             case 0:  // nothing ???
                 break;
@@ -1314,6 +1376,12 @@ void APIENTRY_GL4ES gl4es_glTexImage2D(GLenum target,
                     height = nlevel(height, toshrink);
                     shrink -= toshrink;
                 }
+            }
+            pixels = repack_rows(pixels, datab, width, height, format, type, 1,
+                                 glstate->texture.unpack_align);
+            if (!pixels) {
+                errorShim(GL_OUT_OF_MEMORY);
+                return;
             }
         }
 
@@ -1458,15 +1526,36 @@ void APIENTRY_GL4ES gl4es_glTexImage2D(GLenum target,
                 ratiox = ((float) nwidth) / width;
                 ratioy = ((float) nheight) / height;
 
+                const GLuint align = glstate->texture.unpack_align;
                 GLvoid *out = pixels;
-                if (pixels)
-                    pixel_scale(pixels, &out, width, height, nwidth, nheight,
-                                format, type);
+                if (pixels) {
+                    pixels = out = repack_rows(pixels, datab, width, height,
+                                               format, type, align, 1);
+                    if (!pixels) {
+                        errorShim(GL_OUT_OF_MEMORY);
+                        return;
+                    }
+                    if (!pixel_scale(pixels, &out, width, height, nwidth,
+                                     nheight, format, type)) {
+                        if (pixels != datab)
+                            free(pixels);
+                        errorShim(GL_OUT_OF_MEMORY);
+                        return;
+                    }
+                }
                 if (out != pixels && pixels != datab)
                     free(pixels);
                 pixels = out;
                 width = nwidth;
                 height = nheight;
+                if (pixels) {
+                    pixels = repack_rows(pixels, datab, width, height, format,
+                                         type, 1, align);
+                    if (!pixels) {
+                        errorShim(GL_OUT_OF_MEMORY);
+                        return;
+                    }
+                }
                 limitednpot = 0;
 
                 if (level == 0) {
@@ -1582,7 +1671,11 @@ void APIENTRY_GL4ES gl4es_glTexImage2D(GLenum target,
                 while (leveln) {
                     if (pixels) {
                         GLvoid *out = ndata;
-                        pixel_doublescale(ndata, &out, nw, nh, format, type);
+                        if (!pixel_doublescale(ndata, &out, nw, nh, format,
+                                               type)) {
+                            errorShim(GL_OUT_OF_MEMORY);
+                            break;
+                        }
                         if (out != ndata && ndata != pixels)
                             free(ndata);
                         ndata = out;
@@ -1651,20 +1744,32 @@ void APIENTRY_GL4ES gl4es_glTexImage2D(GLenum target,
                 bound->mipmap_done = 1;
         }
     }
-    if ((target == GL_TEXTURE_2D) && globals4es.texcopydata &&
+    if (level == 0 && target == GL_TEXTURE_2D && globals4es.texcopydata &&
         ((globals4es.texstream && !bound->streamed) || !globals4es.texstream)) {
-        if (bound->data)
-            bound->data = realloc(bound->data, width * height * 4);
-        else
-            bound->data = malloc(width * height * 4);
-        if (datab) {
-            if (!pixel_convert(pixels, &bound->data, width, height, format,
-                               type, GL_RGBA, GL_UNSIGNED_BYTE, 0,
-                               glstate->texture.unpack_align))
-                printf(
-                    "LIBGL: Error on pixel_convert when TEXCOPY in "
-                    "glTexImage2D\n");
+        // Keep shadow rows tight across pixel-store changes. Reuse a shadow of
+        // the same size; zero it only when no pixels come.
+        if (!bound->data || bound->data_width != width ||
+            bound->data_height != height) {
+            texture_drop_shadow(bound);
+            bound->data = malloc((size_t) width * height * 4);
         }
+        if (!bound->data) {
+            errorShim(GL_OUT_OF_MEMORY);
+        } else {
+            bound->data_width = width;
+            bound->data_height = height;
+            if (!pixels)
+                memset(bound->data, 0, (size_t) width * height * 4);
+        }
+        if (bound->data && pixels &&
+            !pixel_convert_aligned(pixels, &bound->data, width, height, format,
+                                   type, GL_RGBA, GL_UNSIGNED_BYTE, 0,
+                                   glstate->texture.unpack_align, 1))
+            printf(
+                "LIBGL: Error on pixel_convert when TEXCOPY in glTexImage2D\n");
+    } else if (level == 0 && target == GL_TEXTURE_2D &&
+               globals4es.texcopydata) {
+        texture_drop_shadow(bound);  // streamed: GLES holds the only copy
     }
     if (pixels != datab) {
         free(pixels);
@@ -1725,6 +1830,10 @@ void APIENTRY_GL4ES gl4es_glTexSubImage2D(GLenum target,
                 ->mipmap_auto,
             glstate->texture.bound[glstate->texture.active][itarget]->texture,
             data, glstate->vao->unpack);)
+    if (width < 0 || height < 0 || level < 0) {
+        errorShim(GL_INVALID_VALUE);
+        return;
+    }
     if (width == 0 || height == 0) {
         return;
     }
@@ -1745,22 +1854,10 @@ void APIENTRY_GL4ES gl4es_glTexSubImage2D(GLenum target,
          glstate->texture.unpack_row_length != width) ||
         glstate->texture.unpack_skip_pixels ||
         glstate->texture.unpack_skip_rows) {
-        int imgWidth, pixelSize, dstWidth;
-        pixelSize = pixel_sizeof(format, type);
-        imgWidth = ((glstate->texture.unpack_row_length)
-                        ? glstate->texture.unpack_row_length
-                        : width) *
-                   pixelSize;
-        GLubyte *dst = (GLubyte *) malloc(width * height * pixelSize);
-        pixels = (GLvoid *) dst;
-        dstWidth = width * pixelSize;
-        const GLubyte *src = (GLubyte *) datab;
-        src += glstate->texture.unpack_skip_pixels * pixelSize +
-               glstate->texture.unpack_skip_rows * imgWidth;
-        for (int y = height; y; --y) {
-            memcpy(dst, src, dstWidth);
-            src += imgWidth;
-            dst += dstWidth;
+        pixels = unpack_subimage(datab, width, height, format, type);
+        if (!pixels) {
+            errorShim(GL_OUT_OF_MEMORY);
+            return;
         }
     }
 
@@ -1806,7 +1903,13 @@ void APIENTRY_GL4ES gl4es_glTexSubImage2D(GLenum target,
                 free((GLvoid *) pixels);
             return;
         }
-        // ok, now standard cases....
+        // ok, now standard cases on tight rows, padded again for the upload.
+        pixels = repack_rows(pixels, datab, width, height, format, type,
+                             glstate->texture.unpack_align, 1);
+        if (!pixels) {
+            errorShim(GL_OUT_OF_MEMORY);
+            return;
+        }
         old = pixels;
         if (bound->useratio) {
             xoffset *= bound->ratiox;
@@ -1840,6 +1943,12 @@ void APIENTRY_GL4ES gl4es_glTexSubImage2D(GLenum target,
                 shrink -= toshrink;
             }
         }
+        pixels = repack_rows(pixels, datab, width, height, format, type, 1,
+                             glstate->texture.unpack_align);
+        if (!pixels) {
+            errorShim(GL_OUT_OF_MEMORY);
+            return;
+        }
     }
 
     if (globals4es.texdump) {
@@ -1870,7 +1979,10 @@ void APIENTRY_GL4ES gl4es_glTexSubImage2D(GLenum target,
             while (leveln) {
                 if (pixels) {
                     GLvoid *out = ndata;
-                    pixel_doublescale(ndata, &out, nw, nh, format, type);
+                    if (!pixel_doublescale(ndata, &out, nw, nh, format, type)) {
+                        errorShim(GL_OUT_OF_MEMORY);
+                        break;
+                    }
                     if (out != ndata && ndata != pixels)
                         free(ndata);
                     ndata = out;
@@ -1919,13 +2031,16 @@ void APIENTRY_GL4ES gl4es_glTexSubImage2D(GLenum target,
         }
     }
 
-    if ((target == GL_TEXTURE_2D) && globals4es.texcopydata &&
+    if (level == 0 && target == GL_TEXTURE_2D && globals4es.texcopydata &&
+        texture_shadow_current(bound) && pixels && xoffset >= 0 &&
+        yoffset >= 0 && width <= bound->data_width - xoffset &&
+        height <= bound->data_height - yoffset &&
         ((globals4es.texstream && !bound->streamed) || !globals4es.texstream)) {
-        GLvoid *tmp =
-            (char *) bound->data + (yoffset * bound->width + xoffset) * 4;
-        if (!pixel_convert(pixels, &tmp, width, height, format, type, GL_RGBA,
-                           GL_UNSIGNED_BYTE, bound->width,
-                           glstate->texture.unpack_align))
+        GLvoid *tmp = (char *) bound->data +
+                      ((size_t) yoffset * bound->data_width + xoffset) * 4;
+        if (!pixel_convert_aligned(pixels, &tmp, width, height, format, type,
+                                   GL_RGBA, GL_UNSIGNED_BYTE, bound->data_width,
+                                   glstate->texture.unpack_align, 1))
             printf(
                 "LIBGL: Error on pixel_convert while TEXCOPY in "
                 "glTexSubImage2D\n");

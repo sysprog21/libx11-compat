@@ -896,7 +896,7 @@ void generateInstruction(sCurStatus *curStatusPtr,
         APPEND_OUTPUT(" = ", 3)
         PUSH_PRE_SAT(0)
         PUSH_DESTLEN(0)
-        APPEND_OUTPUT("sin(", 9)
+        APPEND_OUTPUT("sin(", 4)
         PUSH_SCALSRC(1, 0)
         APPEND_OUTPUT("))", 2)
         PUSH_POSTSAT(0)

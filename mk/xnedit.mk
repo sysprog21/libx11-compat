@@ -11,6 +11,13 @@ XNEDIT_BIN := $(XNEDIT_WORK_DIR)/source/xnedit
 XNEDIT_LOG := $(abspath $(XNEDIT_BUILD_DIR))/build.log
 XNEDIT_LIB_ALIASES := $(XNEDIT_BUILD_DIR)/lib-aliases
 XNEDIT_LIB_ALIASES_STAMP := $(XNEDIT_LIB_ALIASES)/.stamp
+XNEDIT_LIB_ALIAS_PAIRS := \
+    libX11:libX11-compat.so \
+    libXt:libXt-compat.so \
+    libXext:libXext-compat.so \
+    libXft:libXft-compat.so \
+    libXrender:libX11-compat.so \
+    libXm:libXm.so
 XNEDIT_SYSROOT := $(XNEDIT_BUILD_DIR)/sysroot
 XNEDIT_SYSROOT_STAMP := $(XNEDIT_SYSROOT)/.stamp
 
@@ -39,69 +46,25 @@ XNEDIT_C_OPT_FLAGS := $(CFLAGS) $(CFLAGS_EXTRA) \
 XNEDIT_LD_OPT_FLAGS := -L$(abspath $(XNEDIT_LIB_ALIASES)) \
     -L$(abspath $(OUT)) $(XNEDIT_RPATH_FLAGS)
 
-$(XNEDIT_SOURCE_STAMP): mk/xnedit.mk $(XNEDIT_PATCHES)
-	@echo "  GIT     $(XNEDIT_URL)"
-	$(Q)mkdir -p $(dir $(XNEDIT_SRC_DIR))
-	$(Q)test -d $(XNEDIT_SRC_DIR)/.git || \
-	    git clone $(MOTIF_GIT_Q) $(XNEDIT_CLONE_FLAGS) $(XNEDIT_URL) $(XNEDIT_SRC_DIR)
-	$(Q)cd $(XNEDIT_SRC_DIR) && git fetch $(MOTIF_GIT_Q) origin $(XNEDIT_REVISION) || \
-	    (cd $(XNEDIT_SRC_DIR) && git fetch $(MOTIF_GIT_Q) origin)
-	$(Q)cd $(XNEDIT_SRC_DIR) && \
-	    git checkout $(MOTIF_GIT_Q) --detach $(XNEDIT_REVISION) && \
-	    git reset --hard $(MOTIF_GIT_Q) $(XNEDIT_REVISION) >/dev/null && \
-	    git clean $(MOTIF_GIT_Q) -fdx >/dev/null
-	$(Q)set -e; for patch in $(abspath $(XNEDIT_PATCHES)); do \
-	    cd $(abspath $(XNEDIT_SRC_DIR)); \
-	    if git apply --ignore-space-change --unidiff-zero --check "$$patch"; then \
-	        git apply --ignore-space-change --unidiff-zero "$$patch"; \
-	    elif git apply --ignore-space-change --unidiff-zero --reverse --check "$$patch"; then \
-	        :; \
-	    else \
-	        echo "  PATCH   failed $$patch" >&2; exit 1; \
-	    fi; \
-	done
+$(XNEDIT_SOURCE_STAMP): mk/xnedit.mk mk/app-template.mk $(XNEDIT_PATCHES)
+	$(call git_checkout_pin,$(XNEDIT_URL),$(XNEDIT_SRC_DIR),$(XNEDIT_REVISION),$(XNEDIT_CLONE_FLAGS))
+	$(call git_apply_patches,$(XNEDIT_SRC_DIR),$(XNEDIT_PATCHES),--ignore-space-change --unidiff-zero)
 	$(Q)touch $@
 
-$(XNEDIT_SYSROOT_STAMP): $(LIBXT_TARGET) $(MOTIF_STAGE_STAMP) mk/xnedit.mk
+$(XNEDIT_SYSROOT_STAMP): $(LIBXT_TARGET) $(MOTIF_STAGE_STAMP) mk/xnedit.mk mk/app-template.mk
 	@echo "  SYSROOT xnedit"
 	$(Q)rm -rf $(XNEDIT_SYSROOT)
-	$(Q)mkdir -p $(XNEDIT_SYSROOT)/X11/extensions $(XNEDIT_SYSROOT)/Xm
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/*; do \
-	    b=$$(basename "$$e"); \
-	    [ "$$b" = extensions ] && continue; \
-	    ln -sf "$$e" "$(XNEDIT_SYSROOT)/X11/$$b"; \
-	done
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/extensions/* \
-	             $(abspath include)/X11/extensions/*; do \
-	    ln -sf "$$e" "$(XNEDIT_SYSROOT)/X11/extensions/$$(basename "$$e")"; \
-	done
-	$(Q)for e in $(abspath include)/X11/*; do \
-	    b=$$(basename "$$e"); \
-	    [ -e "$(XNEDIT_SYSROOT)/X11/$$b" ] || \
-	        ln -sf "$$e" "$(XNEDIT_SYSROOT)/X11/$$b"; \
-	done
-	$(Q)for h in $(abspath $(MOTIF_SRC_DIR))/lib/Xm/*.h \
-	             $(abspath $(MOTIF_BUILD_DIR))/lib/Xm/*.h; do \
-	    ln -sf "$$h" "$(XNEDIT_SYSROOT)/Xm/$$(basename "$$h")"; \
-	done
+	$(call x11_header_sysroot,$(XNEDIT_SYSROOT),$(OUT)/upstream/include)
+	$(call motif_header_sysroot,$(XNEDIT_SYSROOT),$(MOTIF_BUILD_DIR))
 	$(Q)touch $@
 
 $(XNEDIT_LIB_ALIASES_STAMP): $(TARGET) $(LIBXT_TARGET) $(XEXT_COMPAT_TARGET) \
-    $(XFT_COMPAT_TARGET) $(MOTIF_STAGE_STAMP) mk/xnedit.mk
+    $(XFT_COMPAT_TARGET) $(MOTIF_STAGE_STAMP) mk/xnedit.mk mk/app-template.mk
 	@mkdir -p $(XNEDIT_LIB_ALIASES)
 	$(Q)rm -f $(XNEDIT_LIB_ALIASES)/libX*.so $(XNEDIT_LIB_ALIASES)/libX*.dylib \
 	    $(XNEDIT_LIB_ALIASES)/libXm.so $(XNEDIT_LIB_ALIASES)/libXm.dylib \
 	    $(XNEDIT_LIB_ALIASES)/libSDL2*.so
-	$(Q)set -e; for pair in \
-	    libX11.so:libX11-compat.so \
-	    libXt.so:libXt-compat.so \
-	    libXext.so:libXext-compat.so \
-	    libXft.so:libXft-compat.so \
-	    libXrender.so:libX11-compat.so \
-	    libXm.so:libXm.so; do \
-	    alias="$${pair%%:*}"; target="$${pair##*:}"; \
-	    ln -sf "$(abspath $(OUT))/$$target" "$(XNEDIT_LIB_ALIASES)/$$alias"; \
-	done
+	$(call lib_alias_links,$(XNEDIT_LIB_ALIASES),$(XNEDIT_LIB_ALIAS_PAIRS))
 	# The SDL2 shims are NEEDED by libX11-compat.so, which is loaded through the
 	# libX11.so alias symlink above, so its RUNPATH=$$ORIGIN resolves to this
 	# lib-aliases dir rather than $(OUT). Mirror the shims here too so DT_RPATH
@@ -113,18 +76,6 @@ $(XNEDIT_LIB_ALIASES_STAMP): $(TARGET) $(LIBXT_TARGET) $(XEXT_COMPAT_TARGET) \
 	        ln -sf "$(abspath $(OUT))/$$shim" "$(XNEDIT_LIB_ALIASES)/$$shim"; \
 	    fi; \
 	done
-ifeq ($(UNAME_S),Darwin)
-	$(Q)set -e; for pair in \
-	    libX11.dylib:libX11-compat.so \
-	    libXt.dylib:libXt-compat.so \
-	    libXext.dylib:libXext-compat.so \
-	    libXft.dylib:libXft-compat.so \
-	    libXrender.dylib:libX11-compat.so \
-	    libXm.dylib:libXm.so; do \
-	    alias="$${pair%%:*}"; target="$${pair##*:}"; \
-	    ln -sf "$(abspath $(OUT))/$$target" "$(XNEDIT_LIB_ALIASES)/$$alias"; \
-	done
-endif
 	$(Q)touch $@
 
 .PHONY: xnedit xnedit-clean check-smoke-xnedit check-differential-xnedit
@@ -134,9 +85,7 @@ xnedit: $(XNEDIT_BIN)
 $(XNEDIT_BIN): $(XNEDIT_SOURCE_STAMP) $(PKGCONFIG_FILES) \
     $(XNEDIT_SYSROOT_STAMP) $(XNEDIT_LIB_ALIASES_STAMP)
 	@mkdir -p $(XNEDIT_BUILD_DIR)
-	$(Q)rm -rf $(XNEDIT_WORK_DIR)
-	$(Q)mkdir -p $(XNEDIT_WORK_DIR)
-	$(Q)tar -cf - -C $(XNEDIT_SRC_DIR) . | tar -xf - -C $(XNEDIT_WORK_DIR)
+	$(call stage_work_tree,$(XNEDIT_SRC_DIR),$(XNEDIT_WORK_DIR))
 	@echo "  MAKE    xnedit"
 	$(Q)env -u MAKEFLAGS -u MFLAGS \
 	    PKG_CONFIG_PATH=$(abspath $(PKGCONFIG_DIR)) \
@@ -146,11 +95,7 @@ $(XNEDIT_BIN): $(XNEDIT_SOURCE_STAMP) $(PKGCONFIG_FILES) \
 	        CC='$(CC)' \
 	        C_OPT_FLAGS='$(XNEDIT_C_OPT_FLAGS)' \
 	        LD_OPT_FLAGS='$(XNEDIT_LD_OPT_FLAGS)' \
-	        >> $(XNEDIT_LOG) 2>&1 || { \
-	            echo "  FAIL    see $(XNEDIT_LOG)" >&2; \
-	            tail -60 $(XNEDIT_LOG) >&2; \
-	            exit 1; \
-	        }
+	        $(call app_log,$(XNEDIT_LOG))
 
 xnedit-clean:
 	@echo "  CLEAN   xnedit"
@@ -162,8 +107,7 @@ XNEDIT_SMOKE_REGION ?= 0,0,900,650
 XNEDIT_FIXTURE := $(abspath tests/ui/fixtures/xnedit-fixture.txt)
 
 xnedit_ui_env = \
-    --env DYLD_LIBRARY_PATH=$(XNEDIT_UI_LIB_PATH)$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH} \
-    --env LD_LIBRARY_PATH=$(XNEDIT_UI_LIB_PATH)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} \
+    $(call ui_lib_env,$(XNEDIT_UI_LIB_PATH)) \
     --env LIBX11_COMPAT_SCREEN_GEOMETRY=1280x1024 \
     --env XNEDIT_HOME=$(abspath $(@D))/home
 
@@ -237,35 +181,12 @@ $(eval $(call xnedit_smoke_target,preferences-menu,,,timeline))
 $(eval $(call xnedit_smoke_target,text-fonts-dialog))
 $(eval $(call xnedit_smoke_target,typing))
 
-XNEDIT_DIFF_REMOTE ?= node11
-XNEDIT_DIFF_REMOTE_ROOT ?= /tmp/libx11-compat-xnedit-differential
 XNEDIT_DIFF_DISPLAY ?= 112
-XNEDIT_DIFF_JOBS ?= 1
-XNEDIT_DIFF_INSTALL_DEPS ?= 0
-XNEDIT_DIFF_LOCAL ?= 0
 XNEDIT_DIFF_MAE_THRESHOLD ?= 0.18
 XNEDIT_DIFF_CHANGED_THRESHOLD ?= 0.46
-XNEDIT_DIFF_GEOMETRY ?= 1280x1024x24
-XNEDIT_DIFF_TOP ?= 12
-XNEDIT_DIFF_COMPARE_LOCATION ?= $(if $(filter 1 yes true,$(XNEDIT_DIFF_LOCAL)),local,remote)
-XNEDIT_DIFF_OUT_ROOT ?= $(OUT)/xnedit-differential
 XNEDIT_DIFF_SCREENSHOT_REGION ?= $(XNEDIT_SMOKE_REGION)
-
-xnedit_diff_env = \
-    XNEDIT_DIFF_REMOTE='$(XNEDIT_DIFF_REMOTE)' \
-    XNEDIT_DIFF_REMOTE_ROOT='$(XNEDIT_DIFF_REMOTE_ROOT)' \
-    XNEDIT_DIFF_DISPLAY='$(XNEDIT_DIFF_DISPLAY)' \
-    XNEDIT_DIFF_JOBS='$(XNEDIT_DIFF_JOBS)' \
-    XNEDIT_DIFF_MAE_THRESHOLD='$(XNEDIT_DIFF_MAE_THRESHOLD)' \
-    XNEDIT_DIFF_CHANGED_THRESHOLD='$(XNEDIT_DIFF_CHANGED_THRESHOLD)' \
-    XNEDIT_DIFF_GEOMETRY='$(XNEDIT_DIFF_GEOMETRY)' \
-    XNEDIT_DIFF_TOP='$(XNEDIT_DIFF_TOP)' \
-    XNEDIT_DIFF_COMPARE_LOCATION='$(XNEDIT_DIFF_COMPARE_LOCATION)' \
-    XNEDIT_DIFF_OUT_ROOT='$(abspath $(XNEDIT_DIFF_OUT_ROOT))' \
-    XNEDIT_DIFF_SCREENSHOT_REGION='$(XNEDIT_DIFF_SCREENSHOT_REGION)'
+$(eval $(call app_differential_defaults,XNEDIT,xnedit))
 
 ## Compare XNEdit screenshots for system libX11 vs libx11-compat.
 check-differential-xnedit:
-	$(Q)$(xnedit_diff_env) $(PYTHON) scripts/run-xnedit-differential-tests.py \
-	    $(if $(filter 1 yes true,$(XNEDIT_DIFF_INSTALL_DEPS)),--install-deps) \
-	    $(if $(filter 1 yes true,$(XNEDIT_DIFF_LOCAL)),--local)
+	$(call run_differential,XNEDIT,xnedit,XNEDIT_DIFF_SCREENSHOT_REGION)

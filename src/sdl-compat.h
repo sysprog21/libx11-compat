@@ -53,20 +53,14 @@
 /* Pixel-format handle. SDL2 surfaces carry a SDL_PixelFormat* details struct;
  * SDL3 surfaces carry a SDL_PixelFormat enum and expose the details through
  * SDL_GetPixelFormatDetails. XcPixelFormat is the neutral handle the colour
- * helpers below consume, so call sites pass XC_SURFACE_FORMAT() or
- * xcAllocFormat rather than touching surface->format directly.
+ * helpers below consume, so call sites pass XC_SURFACE_FORMAT() rather than
+ * touching surface->format directly.
  */
 typedef const SDL_PixelFormatDetails *XcPixelFormat;
 #define XC_SURFACE_FORMAT(s) SDL_GetPixelFormatDetails((s)->format)
 #define XC_SURFACE_FMT_ENUM(s) ((s)->format)
 #define XC_SURFACE_BYTESPERPIXEL(s) \
     (SDL_GetPixelFormatDetails((s)->format)->bytes_per_pixel)
-#define xcFreeFormat(f) ((void) (f))
-
-static inline XcPixelFormat xcAllocFormat(SDL_PixelFormat format)
-{
-    return SDL_GetPixelFormatDetails(format);
-}
 
 /* Colour map/unmap: SDL3 added a palette argument and takes the details struct.
  * The neutral handle is already the details struct, so pass NULL for the
@@ -79,11 +73,6 @@ static inline Uint32 xc_MapRGBA(XcPixelFormat f,
                                 Uint8 a)
 {
     return SDL_MapRGBA(f, NULL, r, g, b, a);
-}
-
-static inline Uint32 xc_MapRGB(XcPixelFormat f, Uint8 r, Uint8 g, Uint8 b)
-{
-    return SDL_MapRGB(f, NULL, r, g, b);
 }
 
 static inline void xc_GetRGB(Uint32 pixel,
@@ -521,7 +510,6 @@ static inline int xc_QueryTexture(SDL_Texture *texture,
 #define SDL_SaveBMP xc_SaveBMP
 
 #define SDL_MapRGBA xc_MapRGBA
-#define SDL_MapRGB xc_MapRGB
 #define SDL_GetRGB xc_GetRGB
 #define SDL_GetRGBA xc_GetRGBA
 #define SDL_CreateRGBSurface xc_CreateRGBSurface
@@ -669,9 +657,9 @@ static inline void xc_SetTextInputRect(const SDL_Rect *rect)
         SDL_SetTextInputArea(w, rect, 0);
 }
 
-/* Per-window forms for the text-input owner in input-method.c. They sit
- * before the zero-argument SDL_StartTextInput/SDL_StopTextInput macros below,
- * which would reject a one-argument call.
+/* Per-window forms for the text-input owner in input-method.c. They sit before
+ * the zero-argument SDL_StartTextInput/SDL_StopTextInput macros below, which
+ * would reject a one-argument call.
  */
 static inline bool xc_StartTextInputOn(SDL_Window *w)
 {
@@ -842,7 +830,6 @@ static inline int xc_GetDesktopDisplayMode(int displayIndex,
 #define XC_INIT_WINDOW_EVENT(evptr) ((void) 0)
 #define XC_SET_WINDOW_SUBEVENT(evptr, sub) ((evptr)->type = (sub))
 #define XC_SET_WHEEL_Y(evptr, v) ((evptr)->wheel.y = (v))
-#define XC_SET_WHEEL_X(evptr, v) ((evptr)->wheel.x = (v))
 
 /* SDL3 has no global relative-mouse query; this library never enables relative
  * mode, so it is always off.
@@ -873,8 +860,6 @@ typedef SDL_PixelFormat *XcPixelFormat;
 #define XC_SURFACE_FORMAT(s) ((s)->format)
 #define XC_SURFACE_FMT_ENUM(s) ((s)->format->format)
 #define XC_SURFACE_BYTESPERPIXEL(s) ((s)->format->BytesPerPixel)
-#define xcAllocFormat(f) SDL_AllocFormat(f)
-#define xcFreeFormat(f) SDL_FreeFormat(f)
 
 /* Accelerated per-window renderer; see the SDL3 wrapper above. SDL2 keeps the
  * driver index (-1 = first supporting the flags) and the SDL_RENDERER_* flags.
@@ -906,7 +891,6 @@ static inline SDL_Renderer *xc_CreateRenderer(SDL_Window *win, Uint32 flags)
 #define XC_INIT_WINDOW_EVENT(evptr) ((evptr)->type = SDL_WINDOWEVENT)
 #define XC_SET_WINDOW_SUBEVENT(evptr, sub) ((evptr)->window.event = (sub))
 #define XC_SET_WHEEL_Y(evptr, v) ((evptr)->wheel.preciseY = (v))
-#define XC_SET_WHEEL_X(evptr, v) ((evptr)->wheel.preciseX = (v))
 #define XC_SET_TEXT_EVENT(ev, s) \
     ((void) snprintf((ev).text.text, sizeof((ev).text.text), "%s", (s)))
 #define XC_TEXT_EVENT_TEXT(evptr) ((evptr)->text.text)

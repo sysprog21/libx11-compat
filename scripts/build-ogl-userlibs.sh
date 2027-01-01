@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-#
-# Build the user-space GL provider libraries for the Magic OpenGL stack on macOS.
+# Build the user-space GL provider libraries for the Magic OpenGL stack on
+# macOS.
 #
 #   build/libGLU.1.dylib  vendored Mesa GLU tessellator (third_party/glu).
 #                         Magic's grtogl uses gluTess* for polygon rendering.
@@ -8,14 +8,13 @@
 #                         libGL soname and re-exporting libX11-compat's glX* so an
 #                         unmodified GLX client binds every gl*/glX* symbol here.
 #
-# These were one-off clang invocations; keeping them in a script makes the OpenGL
-# stack reproducible after a clean (build/ is untracked and gets wiped).
+# These were one-off clang invocations; keeping them in a script makes the
+# OpenGL stack reproducible after a clean (build/ is untracked and gets wiped).
 #
 # Prerequisites (build these first):
 #   make gl4es            -> build/libgl4es.a
 #   make (default)        -> build/libX11-compat.so
 #   make build-angle      -> build/angle/libGLESv2.dylib (runtime GLES provider)
-#
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=${OUT:-build}
@@ -50,8 +49,9 @@ echo "  GLU     $OUT/libGLU.1.dylib"
 ln -sf libGLU.1.dylib "$OUT/libGLU.dylib"
 
 echo "  GL      $OUT/libGL.1.dylib"
-# -force_load pulls every gl4es object (all desktop gl*); -reexport_library folds
-# libX11-compat's glX* into this library so clients see one GL provider.
+
+# -force_load pulls every gl4es object (all desktop gl*); -reexport_library
+# folds libX11-compat's glX* into this library so clients see one GL provider.
 "$CC" -dynamiclib -install_name @rpath/libGL.1.dylib \
     -Wl,-force_load,"$OUT/libgl4es.a" \
     -Wl,-reexport_library,"$OUT/libX11-compat.so" \

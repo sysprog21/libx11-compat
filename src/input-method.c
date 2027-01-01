@@ -31,12 +31,12 @@ static XIC focusedInputConnection = NULL;
 static XIC pendingFocusTarget = NULL;
 
 /* What the host runs of text input: whether it runs, the SDL window it was
- * started on (0 when none) and the input method it runs for. Text and keys
- * that SDL made while text input ran belong to that method, also after its IC
- * lost focus and until the stop is applied. The method is NULL while text input
- * does not run, and after the method was closed. Abandoned means that a method
- * was closed that keys or text may still wait for, or that SDL refused the
- * stop: what waits is nobody's, and no method starts before it is converted.
+ * started on (0 when none) and the input method it runs for. Text and keys that
+ * SDL made while text input ran belong to that method, also after its IC lost
+ * focus and until the stop is applied. The method is NULL while text input does
+ * not run, and after the method was closed. Abandoned means that a method was
+ * closed that keys or text may still wait for, or that SDL refused the stop:
+ * what waits is nobody's, and no method starts before it is converted.
  */
 typedef struct {
     Bool active;
@@ -369,12 +369,12 @@ Bool inputMethodHasFocusedIC(void)
 }
 
 /* True when a focused IC has host text input running, so the host makes text
- * for the keys typed. An IC focused before any window holds the host's
- * keyboard focus (a client that makes its context at start-up) has text input
- * wanted but not started: the host makes no text, and the keys typed then are
- * delivered as typed. The flag follows what the host runs, not the focused IC:
- * after XUnsetICFocus it stays set until the stop is applied, so keys typed
- * before the stop keep their owner. Safe from any thread.
+ * for the keys typed. An IC focused before any window holds the host's keyboard
+ * focus (a client that makes its context at start-up) has text input wanted but
+ * not started: the host makes no text, and the keys typed then are delivered as
+ * typed. The flag follows what the host runs, not the focused IC: after
+ * XUnsetICFocus it stays set until the stop is applied, so keys typed before
+ * the stop keep their owner. Safe from any thread.
  */
 Bool inputMethodHasActiveTextInput(void)
 {
@@ -437,9 +437,9 @@ Bool inputMethodHasActivePreedit(void)
            GET_XIC_STRUCT(focusedInputConnection)->preeditActive;
 }
 
-/* What a stop does with text already queued for the window. A context that
- * lost focus keeps the text typed into it queued; with no context wanting
- * text the stop is outright.
+/* What a stop does with text already queued for the window. A context that lost
+ * focus keeps the text typed into it queued; with no context wanting text the
+ * stop is outright.
  */
 typedef enum { KEEP_QUEUED_TEXT, DROP_QUEUED_TEXT } QueuedTextPolicy;
 
@@ -448,8 +448,8 @@ typedef enum { KEEP_QUEUED_TEXT, DROP_QUEUED_TEXT } QueuedTextPolicy;
  * of the library leaves a TextInputRequest, and only the close of the last
  * display stops text input directly.
  *
- * SDL3 runs text input per window; SDL2's is application-wide and the window
- * is ignored.
+ * SDL3 runs text input per window; SDL2's is application-wide and the window is
+ * ignored.
  */
 static Uint32 focusedWindowId(void)
 {
@@ -475,10 +475,12 @@ static Bool hostStartTextInputOn(Uint32 windowId)
 
 /* Stop host text input on the window, if it still exists. SDL2 stops the
  * application-wide input, including the start SDL2 makes at video init, and
- * flushes the text queued for it: KEEP_QUEUED_TEXT saves the queue and
- * restores it around the stop, DROP_QUEUED_TEXT is the plain stop. SDL3 never
- * flushes queued text. Returns False when text input still runs, because SDL2
- * could not save the queue.
+ * flushes the text queued for it: KEEP_QUEUED_TEXT saves the queue and restores
+ * it around the stop, DROP_QUEUED_TEXT is the plain stop. SDL3 never flushes
+ * queued text.
+ *
+ * Returns False when text input still runs, because SDL2 could not save the
+ * queue.
  */
 static Bool hostStopTextInputOn(Uint32 windowId, QueuedTextPolicy queuedText)
 {
@@ -542,8 +544,8 @@ typedef struct {
 /* The calls not applied yet, merged into one. Under hostTextInputLock. */
 static TextInputRequest requestedTextInput = {.change = CHANGE_NOTHING};
 
-/* What the focused IC wants of host text input, once a request was taken.
- * Main thread only. SDL is told by settleHostTextInput, below.
+/* What the focused IC wants of host text input, once a request was taken. Main
+ * thread only. SDL is told by settleHostTextInput, below.
  */
 typedef struct {
     Bool on;
@@ -642,13 +644,13 @@ static Bool hostTextInputRunsWhereWished(void)
 #endif
 }
 
-/* Move SDL's text input to what the focused IC wants, but only while no
- * keydown SDL already made waits to be converted. SDL decides at the pump
- * whether a key gets text, and the library decides at conversion whether the
- * input method owns that key. A change in between makes a key owned with no
- * text (lost) or raw with text (doubled). A start that fails is not tried
- * again here: the next focus or key asks for it. A stop SDL could not make goes
- * on waiting, and is tried again at the next pump. Main thread only.
+/* Move SDL's text input to what the focused IC wants, but only while no keydown
+ * SDL already made waits to be converted. SDL decides at the pump whether a key
+ * gets text, and the library decides at conversion whether the input method
+ * owns that key. A change in between makes a key owned with no text (lost) or
+ * raw with text (doubled). A start that fails is not tried again here: the next
+ * focus or key asks for it. A stop SDL could not make goes on waiting, and is
+ * tried again at the next pump. Main thread only.
  */
 static void settleHostTextInput(void)
 {
@@ -800,8 +802,9 @@ static void mergeTextInputRequest(TextInputRequest *waiting,
         merged.windowId = waiting->windowId;
         merged.stopPolicy = waiting->stopPolicy;
     }
-    /* The window that holds focus is looked up when the start is applied, so
-     * it covers the window a later event names. A restart also starts.
+
+    /* The window that holds focus is looked up when the start is applied, so it
+     * covers the window a later event names. A restart also starts.
      */
     if (newer->change == START_ON_WINDOW &&
         (waiting->change == START_ON_FOCUS ||
@@ -837,9 +840,9 @@ static CandidateArea candidateAreaOf(const _XIC *ic);
 
 /* The focused IC wants host text input. Text input that runs already is its
  * method's from now on, also while a move to another window waits, unless it is
- * abandoned: then the method starts after the keys that wait. What is
- * wanted and the request change under one lock, here and below, so that calls
- * from two threads leave both saying the same.
+ * abandoned: then the method starts after the keys that wait. What is wanted
+ * and the request change under one lock, here and below, so that calls from two
+ * threads leave both saying the same.
  */
 static void askStartForFocusedIC(TextInputChange change)
 {
@@ -876,8 +879,10 @@ static void askStopForLostFocus(void)
  * takes them, so the text that waits goes there too. Otherwise what waits is
  * nobody's: text input that ran for the method is to stop, and the next method
  * starts after the waiting keys and text, also when text input stopped before
- * the close. Returns True when text input ran for the method, so that the
- * caller asks for that stop. Call it with hostTextInputLock held.
+ * the close.
+ *
+ * Returns True when text input ran for the method, so that the caller asks for
+ * that stop. Call it with hostTextInputLock held.
  */
 static Bool disownHostTextInputLocked(XIM method, Bool keysWait)
 {
@@ -898,6 +903,7 @@ static Bool disownHostTextInputLocked(XIM method, Bool keysWait)
     departureCount = kept;
     if (ranForIt) {
         hostTextInput.method = NULL;
+
         /* The keys that wait are raw now, whichever method had focus as they
          * were typed, so none of them keeps the text for one.
          */
@@ -942,12 +948,12 @@ void inputMethodStopHostTextInput(void)
     inputMethodSettleTextInput();
 }
 
-/* Start the text input an IC asked for before any window had keyboard focus.
- * A client that makes its context at start-up focuses it then, and the start
- * was skipped; without this a Russian layout or an IME produces no commit
- * until the client happens to focus the context again. SDL3 runs text input
- * per window, so a focus event for a window that no longer holds focus starts
- * nothing. Call it when the SDL window windowId gains keyboard focus.
+/* Start the text input an IC asked for before any window had keyboard focus. A
+ * client that makes its context at start-up focuses it then, and the start was
+ * skipped; without this a Russian layout or an IME produces no commit until the
+ * client happens to focus the context again. SDL3 runs text input per window,
+ * so a focus event for a window that no longer holds focus starts nothing. Call
+ * it when the SDL window windowId gains keyboard focus.
  */
 void inputMethodStartTextInputOnFocus(Uint32 windowId)
 {
@@ -981,11 +987,11 @@ void inputMethodSettleTextInput(void)
     settleHostTextInput();
 }
 
-/* A key arrived from the window, so it holds the host keyboard focus even
- * when SDL sent no focus event for it (a window born focused). Starts the text
- * input the focused IC is still waiting for. SDL3 runs text input per window,
- * so a key from another window moves it there; SDL2 only notes the window.
- * Costs one read of the state once text input runs on the key's window.
+/* A key arrived from the window, so it holds the host keyboard focus even when
+ * SDL sent no focus event for it (a window born focused). Starts the text input
+ * the focused IC is still waiting for. SDL3 runs text input per window, so a
+ * key from another window moves it there; SDL2 only notes the window. Costs one
+ * read of the state once text input runs on the key's window.
  */
 void inputMethodStartTextInputOnKey(Uint32 windowId)
 {

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include "util.h"
+#include "drawing.h"
 
 static SDL_atomic_t targetWindowId;
 static SDL_atomic_t latestWindowId;
@@ -14,6 +15,7 @@ static SDL_atomic_t targetRootY;
 static SDL_atomic_t firstWindowId;
 static SDL_atomic_t firstRootX;
 static SDL_atomic_t firstRootY;
+
 /* Seqlock counter guarding two writer-mutated groups: the active target triple
  * (targetWindowId, targetRootX, targetRootY) and the first/latest candidate
  * snapshots (id, rootX, rootY, area). Writers bump it to odd before mutating a
@@ -55,6 +57,7 @@ typedef struct {
 static ReplayTargetEntry *knownTargets;
 static size_t knownTargetCount;
 static size_t knownTargetCap;
+
 /* order is the first-seen sequence, assigned once and never changed; the
  * first/latest publishers key off it. stackOrder is a topmost proxy that bumps
  * on every offer, so the most recently offered window sorts on top for at-root
@@ -68,15 +71,6 @@ static unsigned long nextStackOrder = 1;
 
 #define REPLAY_TARGET_HIGH_WATER_NUMERATOR 1
 #define REPLAY_TARGET_HIGH_WATER_DENOMINATOR 2
-
-static int clampInt64ToInt(int64_t value)
-{
-    if (value > INT_MAX)
-        return INT_MAX;
-    if (value < INT_MIN)
-        return INT_MIN;
-    return (int) value;
-}
 
 static void rebasePointerToTargetRoot(int rootX, int rootY)
 {
@@ -244,6 +238,7 @@ void replayTargetOfferWindow(Uint32 sdlWindowId,
         if (area > targetAreaHighWater)
             targetAreaHighWater = area;
         rebasePointerToTargetRoot(rootX, rootY);
+
         /* Bracket the triple write with seq bumps so readers see either the old
          * triple or the new one, never a mix.
          */
@@ -424,9 +419,9 @@ Bool replayTargetTranslateLocal(int localX, int localY, int *rootX, int *rootY)
         if (id == 0)
             return False;
         if (rootX)
-            *rootX = clampInt64ToInt((int64_t) rx + (int64_t) localX);
+            *rootX = clampToInt((int64_t) rx + (int64_t) localX);
         if (rootY)
-            *rootY = clampInt64ToInt((int64_t) ry + (int64_t) localY);
+            *rootY = clampToInt((int64_t) ry + (int64_t) localY);
         return True;
     }
     return False;

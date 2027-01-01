@@ -172,8 +172,6 @@ void *removeArray(Array *a, size_t index, Bool preserveOrder)
         } else {
             a->array[index] = a->array[a->length - 1];
         }
-    } else if (!preserveOrder && a->length > 0) {
-        a->array[index] = a->array[a->length - 1];
     }
     a->length--;
     return element;

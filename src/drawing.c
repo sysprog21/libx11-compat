@@ -2419,8 +2419,10 @@ void markPixmapReadbackDirty(Drawable drawable)
     if (pixmap) {
         if (glxBeforePixmapWriteHook)
             glxBeforePixmapWriteHook(drawable);
+
         /* The hook can invoke X operations and error handlers, which may
-         * destroy the pixmap before it returns. */
+         * destroy the pixmap before it returns.
+         */
         pixmap = GET_PIXMAP_STRUCT(drawable);
         if (!pixmap)
             return;
@@ -3086,7 +3088,8 @@ static SDL_Rect filledArcDamage(Drawable d,
                                 unsigned int h)
 {
     /* Emitted span coordinates wrap to 16 bits and can reach the drawable
-     * origin even when the unwrapped ellipse lies far from it. */
+     * origin even when the unwrapped ellipse lies far from it.
+     */
     if ((int64_t) x + w > 65536 || (int64_t) y + h > 65536) {
         SDL_Rect bounds = {0};
         getDrawableSize(d, &bounds.w, &bounds.h);
@@ -3398,76 +3401,39 @@ static Bool appendXArcPath(Path *path,
     return pathAddArc(path, cx, cy, rx, ry, startRad, sweepRad, arcMode);
 }
 
-static Uint32 applyRasterFunctionBits(int function,
-                                      Uint32 planeMask,
-                                      Uint32 src,
-                                      Uint32 dst)
-{
-    Uint32 result = 0;
-    switch (function) {
-    case GXclear:
-        result = 0;
-        break;
-    case GXand:
-        result = src & dst;
-        break;
-    case GXandReverse:
-        result = src & ~dst;
-        break;
-    case GXcopy:
-        result = src;
-        break;
-    case GXandInverted:
-        result = ~src & dst;
-        break;
-    case GXnoop:
-        return dst;
-    case GXxor:
-        result = src ^ dst;
-        break;
-    case GXor:
-        result = src | dst;
-        break;
-    case GXnor:
-        result = ~(src | dst);
-        break;
-    case GXequiv:
-        result = ~(src ^ dst);
-        break;
-    case GXinvert:
-        result = ~dst;
-        break;
-    case GXorReverse:
-        result = src | ~dst;
-        break;
-    case GXcopyInverted:
-        result = ~src;
-        break;
-    case GXorInverted:
-        result = ~src | dst;
-        break;
-    case GXnand:
-        result = ~(src & dst);
-        break;
-    case GXset:
-        result = UINT32_MAX;
-        break;
-    default:
-        result = src;
-        break;
-    }
-    return (dst & ~planeMask) | (result & planeMask);
-}
-
 /* A GC's raster operation on one destination. planeMask is already limited to
  * the bits the drawable stores, so protected bits include depth-32 alpha.
+ *
+ * The function is kept as masks rather than a code: bit i of an X function
+ * gives the result for source and destination bits (1,1), (1,0), (0,1), (0,0)
+ * in turn, so for a source s each result bit is (dst & keep) ^ flip, where keep
+ * and flip select between the s = 1 and s = 0 halves. That turns every pixel
+ * into a few branch-free bit operations, and a solid fill into one and plus one
+ * xor per pixel.
  */
 typedef struct {
-    int function;
     Uint32 planeMask;
     Bool bitmap;
     Uint32 source; /* as stored: see drawablePixel */
+    Uint32 keep1, flip1, keep0, flip0;
 } RasterOp;
+
+static Uint32 functionBit(int function, int bit)
+{
+    return (function >> bit) & 1 ? UINT32_MAX : 0;
+}
+
+/* The keep and flip masks for source bits src, with the plane mask folded in so
+ * that protected bits keep the destination.
+ */
+static void rasterOpMasks(const RasterOp *op,
+                          Uint32 src,
+                          Uint32 *keep,
+                          Uint32 *flip)
+{
+    *keep = (src & op->keep1) | (~src & op->keep0) | ~op->planeMask;
+    *flip = ((src & op->flip1) | (~src & op->flip0)) & op->planeMask;
+}
 
 int drawableDepth(Drawable d)
 {
@@ -3498,28 +3464,53 @@ static Bool planeMaskCovers(Drawable d, unsigned long planeMask)
 
 static RasterOp rasterOpFor(const GraphicContext *gContext, Drawable d)
 {
+    /* X has sixteen functions; anything else draws as a copy. */
+    int function = gContext->function;
+    if (function < GXclear || function > GXset)
+        function = GXcopy;
+    Uint32 m11 = functionBit(function, 0), m10 = functionBit(function, 1);
+    Uint32 m01 = functionBit(function, 2), m00 = functionBit(function, 3);
+    Bool bitmap = drawableDepth(d) == 1;
     return (RasterOp) {
-        .function = gContext->function,
-        .planeMask =
-            (Uint32) gContext->planeMask & depthPlanes(drawableDepth(d)),
-        .bitmap = drawableDepth(d) == 1,
+        .planeMask = bitmap ? ((gContext->planeMask & 1) ? UINT32_MAX : 0)
+                            : (Uint32) gContext->planeMask &
+                                  depthPlanes(drawableDepth(d)),
+        .bitmap = bitmap,
         .source = drawablePixel(d, gContext->foreground),
+        .keep1 = m11 ^ m10,
+        .flip1 = m10,
+        .keep0 = m01 ^ m00,
+        .flip0 = m00,
     };
+}
+
+/* A raster op that leaves every destination bit as it was. */
+static Bool rasterOpIsNoop(const RasterOp *op)
+{
+    Uint32 keep1, flip1, keep0, flip0;
+    rasterOpMasks(op, UINT32_MAX, &keep1, &flip1);
+    rasterOpMasks(op, 0, &keep0, &flip0);
+    return keep1 == UINT32_MAX && keep0 == UINT32_MAX && !flip1 && !flip0;
+}
+
+/* A depth-1 pixel is stored as any RGB value, set when nonzero: operate on that
+ * one logical bit and store it back canonically.
+ */
+static Uint32 bitmapBits(Uint32 stored)
+{
+    return (stored & 0x00ffffffu) ? UINT32_MAX : 0;
 }
 
 static Uint32 applyRasterOp(const RasterOp *op, Uint32 src, Uint32 dst)
 {
-    if (!op->bitmap)
-        return applyRasterFunctionBits(op->function, op->planeMask, src, dst);
-
-    /* A depth-1 pixel is stored as any RGB value, set when nonzero: operate on
-     * that one logical bit and store it back canonically.
-     */
-    if (!op->planeMask)
-        return dst;
-    Uint32 bit = applyRasterFunctionBits(
-        op->function, 1, (src & 0x00ffffffu) != 0, (dst & 0x00ffffffu) != 0);
-    return pixmapPixel(1, bit);
+    if (op->bitmap) {
+        src = bitmapBits(src);
+        dst = bitmapBits(dst);
+    }
+    Uint32 keep, flip;
+    rasterOpMasks(op, src, &keep, &flip);
+    Uint32 result = (dst & keep) ^ flip;
+    return op->bitmap ? pixmapPixel(1, result & 1) : result;
 }
 
 Bool gcIsPlainCopy(const GraphicContext *gContext, Drawable d)
@@ -3658,6 +3649,87 @@ static int tilePhase(int64_t coordinate, int origin, int period)
     return phase < 0 ? phase + period : phase;
 }
 
+/* Apply op with its solid source to one row. A solid source fixes the masks,
+ * and on a bitmap leaves only two possible results.
+ */
+static void rasterOpSolidRow(Uint32 *row, int count, const RasterOp *op)
+{
+    Uint32 keep, flip;
+    rasterOpMasks(op, op->bitmap ? bitmapBits(op->source) : op->source, &keep,
+                  &flip);
+    if (!op->bitmap) {
+        for (int px = 0; px < count; px++)
+            row[px] = (row[px] & keep) ^ flip;
+        return;
+    }
+    Uint32 clear = pixmapPixel(1, flip & 1);
+    Uint32 set = pixmapPixel(1, (keep ^ flip) & 1);
+    for (int px = 0; px < count; px++)
+        row[px] = (row[px] & 0x00ffffffu) ? set : clear;
+}
+
+/* Apply op to count pixels whose sources are consecutive tile pixels. */
+static void rasterOpTileRun(Uint32 *row,
+                            int count,
+                            const RasterOp *op,
+                            const TileSource *tile,
+                            const Uint32 *src)
+{
+    if (!tile->stipple && !op->bitmap) {
+        for (int px = 0; px < count; px++) {
+            Uint32 keep, flip;
+            rasterOpMasks(op, src[px], &keep, &flip);
+            row[px] = (row[px] & keep) ^ flip;
+        }
+        return;
+    }
+    if (!op->bitmap) {
+        /* A stipple bit picks one of two fixed sources. A transparent clear bit
+         * keeps the destination, which is the identity and 0 xor.
+         */
+        Uint32 keepFg, flipFg, keepBg = UINT32_MAX, flipBg = 0;
+        rasterOpMasks(op, tile->fg, &keepFg, &flipFg);
+        if (tile->opaque)
+            rasterOpMasks(op, tile->bg, &keepBg, &flipBg);
+        for (int px = 0; px < count; px++) {
+            Bool set = (src[px] & 0x00ffffffu) != 0;
+            row[px] =
+                (row[px] & (set ? keepFg : keepBg)) ^ (set ? flipFg : flipBg);
+        }
+        return;
+    }
+    for (int px = 0; px < count; px++) {
+        Uint32 source = src[px];
+        if (tile->stipple) {
+            Bool set = (source & 0x00ffffffu) != 0;
+            if (!set && !tile->opaque)
+                continue;
+            source = set ? tile->fg : tile->bg;
+        }
+        row[px] = applyRasterOp(op, source, row[px]);
+    }
+}
+
+/* Apply op to one row with the source taken from a tile row, starting at tile
+ * column tx. The row is cut where the tile wraps, so each run reads the tile
+ * row straight through.
+ */
+static void rasterOpTileRow(Uint32 *row,
+                            int count,
+                            const RasterOp *op,
+                            const TileSource *tile,
+                            const Uint32 *tileRow,
+                            int tx)
+{
+    while (count > 0) {
+        int run = MIN(count, tile->w - tx);
+        rasterOpTileRun(row, run, op, tile, tileRow + tx);
+        row += run;
+        count -= run;
+        tx = 0;
+    }
+}
+
 /* Apply op to one rect of a pixel buffer that covers area. */
 static void rasterOpBufferRect(Uint32 *pixels,
                                const SDL_Rect *area,
@@ -3665,31 +3737,18 @@ static void rasterOpBufferRect(Uint32 *pixels,
                                const RasterOp *op,
                                const TileSource *tile)
 {
-    Uint32 src = op->source;
     int firstTileColumn = tile ? tilePhase(rect->x, tile->originX, tile->w) : 0;
     for (int y = rect->y; y < rect->y + rect->h; y++) {
         Uint32 *row =
             pixels + (size_t) (y - area->y) * area->w + (rect->x - area->x);
-        const Uint32 *tileRow = NULL;
-        if (tile)
-            tileRow =
-                tile->pixels + (size_t) tilePhase(y, tile->originY, tile->h) *
-                                   tile->pitchPixels;
-        int tx = firstTileColumn;
-        for (int px = 0; px < rect->w; px++) {
-            if (tileRow) {
-                src = tileRow[tx++];
-                if (tx == tile->w)
-                    tx = 0;
-                if (tile->stipple) {
-                    Bool set = (src & 0x00ffffffu) != 0;
-                    if (!set && !tile->opaque)
-                        continue;
-                    src = set ? tile->fg : tile->bg;
-                }
-            }
-            row[px] = applyRasterOp(op, src, row[px]);
+        if (!tile) {
+            rasterOpSolidRow(row, rect->w, op);
+            continue;
         }
+        const Uint32 *tileRow =
+            tile->pixels +
+            (size_t) tilePhase(y, tile->originY, tile->h) * tile->pitchPixels;
+        rasterOpTileRow(row, rect->w, op, tile, tileRow, firstTileColumn);
     }
 }
 
@@ -3704,7 +3763,7 @@ static Bool rasterOpRects(SDL_Renderer *renderer,
                           const TileSource *tile)
 {
     enum { BATCH_SLACK = 16384 };
-    if (!renderer || op->function == GXnoop)
+    if (!renderer || rasterOpIsNoop(op))
         return True;
     SDL_Rect limit, onTarget;
     if (!rasterOpArea(renderer, &limit, &onTarget))
@@ -3807,43 +3866,43 @@ static void spanListAppend(SpanList *list, int x1, int y, int x2)
 
 /* Integer ellipse recurrence adapted from Xorg mi/mifillarc.c.
  * Copyright 1987, 1989, 1998 The Open Group. Permission to use, copy, modify,
- * distribute, and sell this software and its documentation for any purpose
- * is hereby granted without fee, provided that the above copyright notice
- * appear in all copies and that both that copyright notice and this
- * permission notice appear in supporting documentation.
- * The above copyright notice and this permission notice shall be included in
- * all copies or substantial portions of the Software.
+ * distribute, and sell this software and its documentation for any purpose is
+ * hereby granted without fee, provided that the above copyright notice appear
+ * in all copies and that both that copyright notice and this permission notice
+ * appear in supporting documentation. The above copyright notice and this
+ * permission notice shall be included in all copies or substantial portions of
+ * the Software.
  *
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
- * OPEN GROUP BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
- * AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
- * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ * OPEN GROUP BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  *
  * Except as contained in this notice, the name of The Open Group shall not be
  * used in advertising or otherwise to promote the sale, use or other dealings
  * in this Software without prior written authorization from The Open Group.
  *
  * Copyright 1987 by Digital Equipment Corporation, Maynard, Massachusetts.
- * All Rights Reserved.
- * Permission to use, copy, modify, and distribute this software and its
- * documentation for any purpose and without fee is hereby granted, provided
- * that the above copyright notice appear in all copies and that both that
- * copyright notice and this permission notice appear in supporting
- * documentation, and that the name of Digital not be used in advertising or
- * publicity pertaining to distribution of the software without specific,
- * written prior permission.
- * DIGITAL DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE, INCLUDING
- * ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS, IN NO EVENT SHALL
- * DIGITAL BE LIABLE FOR ANY SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR
- * ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
- * WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
- * ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS
- * SOFTWARE.
+ * All Rights Reserved. Permission to use, copy, modify, and distribute this
+ * software and its documentation for any purpose and without fee is hereby
+ * granted, provided that the above copyright notice appear in all copies and
+ * that both that copyright notice and this permission notice appear in
+ * supporting documentation, and that the name of Digital not be used in
+ * advertising or publicity pertaining to distribution of the software without
+ * specific, written prior permission. DIGITAL DISCLAIMS ALL WARRANTIES WITH
+ * REGARD TO THIS SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+ * AND FITNESS, IN NO EVENT SHALL DIGITAL BE LIABLE FOR ANY SPECIAL, INDIRECT OR
+ * CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE,
+ * DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+ * TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
+ * OF THIS SOFTWARE.
  */
-/* Xorg stores emitted span positions in signed 16-bit DDXPoint fields. Keep
- * the original y while clipping partial arcs, then wrap the emitted span. */
+
+/* Xorg stores emitted span positions in signed 16-bit DDXPoint fields. Keep the
+ * original y while clipping partial arcs, then wrap the emitted span.
+ */
 static int arcSpanCoordinate(int64_t value)
 {
     unsigned int low = (unsigned int) ((uint64_t) value & 0xffffu);
@@ -3944,8 +4003,9 @@ typedef struct {
     Bool rightBound, valid, horizontal;
 } ArcChordClip;
 
-/* Initialize the directed edges using Xorg's integer edge rules (see the
- * Open Group notice above). */
+/* Initialize the directed edges using Xorg's integer edge rules (see the Open
+ * Group notice above).
+ */
 static void initChordEdge(ArcChordEdge *edge,
                           int x,
                           unsigned int width,
@@ -3959,9 +4019,11 @@ static void initChordEdge(ArcChordEdge *edge,
     int64_t yy = height / 2 + !(width & 1u);
     if (!top)
         yy = -yy - (height & 1u);
+
     /* miGetArcEdge uses 32-bit int arithmetic, including its overflow at
      * protocol-limit sizes. Reproduce the deployed server's wrapping without
-     * invoking signed-overflow undefined behavior in this library. */
+     * invoking signed-overflow undefined behavior in this library.
+     */
     int64_t xady = arcEdgeInt32(k + yy * dx);
     int64_t xx = xady <= 0 ? arcEdgeInt32(-(arcEdgeInt32(-xady) / dy + 1))
                            : (xady - 1) / dy;
@@ -4105,8 +4167,10 @@ static Bool clipChordSpan(const ArcChordClip *clip,
                           : (yy >= clip->minBottom && yy <= clip->maxBottom);
         if (top && !clip->parity && yy == 0)
             inside = inside || (clip->minBottom <= 0 && clip->maxBottom >= 0);
+
         /* Xorg uses x=65536 as the stationary right edge for a horizontal
-         * chord; it becomes observable for arcs near the protocol limit. */
+         * chord; it becomes observable for arcs near the protocol limit.
+         */
         if (*right > 65536)
             *right = 65536;
         return inside;
@@ -4382,9 +4446,13 @@ int XFillPolygon(Display *display,
             int edgeMaxY = a.y > b.y ? a.y : b.y;
             if (scanY < edgeMinY || scanY >= edgeMaxY)
                 continue;
+
+            /* Subtract in double: the clamped points can span the whole int
+             * range, and the int difference would overflow.
+             */
             crossings[crossingCount].x = a.x + (scanY - a.y) *
-                                                   (double) (b.x - a.x) /
-                                                   (double) (b.y - a.y);
+                                                   ((double) b.x - a.x) /
+                                                   ((double) b.y - a.y);
             crossings[crossingCount].winding = b.y > a.y ? 1 : -1;
             crossingCount++;
         }
@@ -4482,8 +4550,9 @@ static int fillArcOnRenderer(SDL_Renderer *renderer,
             pieClip = makePieClip(x, y, width, height, first, last);
         }
 
-        /* Clip the slice before wrapping the emitted span start to the
-         * signed 16-bit DDXPoint coordinate used by Xorg. */
+        /* Clip the slice before wrapping the emitted span start to the signed
+         * 16-bit DDXPoint coordinate used by Xorg.
+         */
         Bool wrapX = (int64_t) x + width > 65536;
         SpanList upper = {.clipX1 = wrapX ? INT_MIN : 0,
                           .clipX2 = wrapX ? INT_MAX : dw - 1};
@@ -4788,8 +4857,9 @@ static Bool drawThinArcs(SDL_Renderer *renderer,
                          const XArc *arcs,
                          int n_arcs)
 {
-    /* Separate arcs are independent primitives. In particular overlapping
-     * arcs must each apply a non-idempotent raster operation such as XOR. */
+    /* Separate arcs are independent primitives. In particular overlapping arcs
+     * must each apply a non-idempotent raster operation such as XOR.
+     */
     Bool canBatchPath = gcIsPlainCopy(GET_GC(gc), d);
     for (int i = 0; canBatchPath && i < n_arcs; i++) {
         canBatchPath = arcs[i].width && arcs[i].height &&
@@ -5731,7 +5801,8 @@ int XCopyArea(Display *display,
 
 /* Xorg's miPolyRectangle decomposes solid mitered outlines into independent
  * rectangles; their overlap matters for XOR. Copyright and permission notices
- * for that algorithm appear above appendFullEllipse. */
+ * for that algorithm appear above appendFullEllipse.
+ */
 static Bool drawMiteredRectangle(SDL_Renderer *renderer,
                                  Drawable d,
                                  GC gc,
@@ -5871,6 +5942,29 @@ static Bool paintSolidRects(SDL_Renderer *renderer,
     return False;
 }
 
+/* Repeat the tw x th cell at the top left of a 32-bit buffer across all of its
+ * w x h pixels, a row at a time: the cell's rows are copied sideways, then
+ * every later row is a copy of the one a period above it.
+ */
+static void repeatTileCell(Uint32 *pixels,
+                           int pitchPixels,
+                           int w,
+                           int h,
+                           int tw,
+                           int th)
+{
+    for (int y = 0; y < h; y++) {
+        Uint32 *row = pixels + (size_t) y * pitchPixels;
+        if (y >= th) {
+            memcpy(row, row - (size_t) th * pitchPixels,
+                   (size_t) w * sizeof(Uint32));
+            continue;
+        }
+        for (int x = tw; x < w; x += tw)
+            memcpy(row + x, row, (size_t) MIN(tw, w - x) * sizeof(Uint32));
+    }
+}
+
 /* Turn the GC stipple pixmap into a colored, alpha-keyed tile texture that
  * renderStippleRects then tiles across each fill. A set stipple bit becomes
  * opaque foreground; an unset bit becomes the background (FillOpaqueStippled)
@@ -5933,13 +6027,13 @@ static SDL_Texture *stippleStamp(SDL_Renderer *renderer,
      * readback) and an unset bit stores 0 (0x000000ff). Mask off the alpha low
      * byte and treat any nonzero RGB as a set bit.
      */
-    for (int y = 0; y < stampH; y++) {
-        for (int x = 0; x < stampW; x++) {
-            dpx[y * dpitch + x] =
-                (spx[(y % sh) * spitch + (x % sw)] & 0xffffff00u) != 0 ? fg
-                                                                       : bg;
+    for (int y = 0; y < sh; y++) {
+        for (int x = 0; x < sw; x++) {
+            dpx[(size_t) y * dpitch + x] =
+                (spx[(size_t) y * spitch + x] & 0xffffff00u) != 0 ? fg : bg;
         }
     }
+    repeatTileCell(dpx, dpitch, stampW, stampH, sw, sh);
     SDL_UnlockSurface(stamp);
     SDL_UnlockSurface(stip);
     SDL_FreeSurface(stip);
@@ -5960,7 +6054,7 @@ static SDL_Texture *stippleStamp(SDL_Renderer *renderer,
     return tex;
 }
 
-/* ---- FillTiled ----------------------------------------------------------
+/* FillTiled
  *
  * SDL textures belong to the renderer that created them, so a tile pixmap
  * cannot be copied straight into another window's renderer, and a tile may be
@@ -6306,7 +6400,8 @@ static Bool renderStippleRects(SDL_Renderer *renderer,
 }
 
 /* Bound the optional enlarged stamp. Large source tiles still use their
- * snapshot with the software path when a stamp cannot be created. */
+ * snapshot with the software path when a stamp cannot be created.
+ */
 #define TILE_STAMP_MAX_PIXELS (64u * 1024u * 1024u)
 
 typedef enum {
@@ -6391,10 +6486,11 @@ static TileResult renderTiledRectsImpl(SDL_Renderer *renderer,
             if (big) {
                 int bp = big->pitch / 4;
                 Uint32 *bpx = big->pixels;
-                for (int y = 0; y < big->h; y++)
-                    for (int x = 0; x < big->w; x++)
-                        bpx[(size_t) y * bp + x] =
-                            tpx[(size_t) (y % th) * pitchPixels + (x % tw)];
+                for (int y = 0; y < th; y++)
+                    memcpy(bpx + (size_t) y * bp,
+                           tpx + (size_t) y * pitchPixels,
+                           (size_t) tw * sizeof(Uint32));
+                repeatTileCell(bpx, bp, big->w, big->h, tw, th);
             }
         }
         if (big) {
@@ -6419,8 +6515,8 @@ static TileResult renderTiledRectsImpl(SDL_Renderer *renderer,
 
 /* Fill rectangles with the GC tile. A tile that is also the destination is
  * snapshotted first, and the snapshot clears the pixmap's readback-dirty flag
- * that GET_RENDERER had raised for this very draw. Whatever the outcome,
- * raise it again so the next readback sees the fill (or re-reads the texture).
+ * that GET_RENDERER had raised for this very draw. Whatever the outcome, raise
+ * it again so the next readback sees the fill (or re-reads the texture).
  */
 static TileResult renderTiledRects(SDL_Renderer *renderer,
                                    GC gc,
@@ -6453,6 +6549,7 @@ Bool fillRectsWithContext(SDL_Renderer *renderer,
     if (count <= 0)
         return True;
     int fillStyle = gContext->fillStyle;
+
     /* X's default stipple is all ones: with none set, a stippled fill is solid
      * foreground.
      */

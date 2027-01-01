@@ -12,7 +12,8 @@
  * PROBE_TILE_ROPS exercises all raster operations with masks and clips;
  * PROBE_ARCS checks partial tiled arc geometry; PROBE_ARC_CARDINAL exercises
  * axis-aligned angles; PROBE_ARC_HORIZONTAL checks horizontal chords;
- * PROBE_ELLIPSES checks full ellipses. */
+ * PROBE_ELLIPSES checks full ellipses.
+ */
 static uint32_t state = 0x12345678u;
 static int next(void)
 {
@@ -359,8 +360,9 @@ int main(void)
         XDestroyImage(im);
     }
 #ifdef PROBE_TILE_ROPS
-    /* XCopyGC must retain the tile after both its pixmap XID and the
-     * original GC have been released. */
+    /* XCopyGC must retain the tile after both its pixmap XID and the original
+     * GC have been released.
+     */
     XFreeGC(d, tileGc);
     XFreePixmap(d, tile);
     GC copy = XCreateGC(d, p, 0, NULL);

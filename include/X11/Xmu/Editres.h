@@ -5,7 +5,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* The real Xmu/Editres.h declares the editres-protocol hook that libXt's
+/*
+ * The real Xmu/Editres.h declares the editres-protocol hook that libXt's
  * Shell.c registers so an external editres client can introspect a live widget
  * tree. libx11-compat ships no Xmu, no editres client targets this in-process
  * display, and Shell.c's only use is the function-pointer registration. A no-op

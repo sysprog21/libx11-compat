@@ -168,25 +168,6 @@ static Cursor allocateCursor(Display *display,
     return cursorId;
 }
 
-static Cursor createPixmapCursor(Display *display,
-                                 SDL_Texture *source,
-                                 SDL_Texture *mask,
-                                 _Xconst XColor *foreground_color,
-                                 _Xconst XColor *background_color,
-                                 unsigned int x,
-                                 unsigned int y)
-{
-    /* Custom cursor bitmaps are not yet rendered; fall back to the system arrow
-     * so the call always succeeds with a usable cursor.
-     */
-    (void) source;
-    (void) mask;
-    (void) foreground_color;
-    (void) background_color;
-    SDL_Cursor *sdlCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW);
-    return allocateCursor(display, sdlCursor, x, y);
-}
-
 Cursor XCreatePixmapCursor(Display *display,
                            Pixmap source,
                            Pixmap mask,
@@ -247,6 +228,11 @@ Cursor XCreatePixmapCursor(Display *display,
             XGetImage(display, mask, 0, 0, width, height, AllPlanes, ZPixmap);
     }
 
+    /* XGetImage took over the request code; errors from here on belong to this
+     * request. Only the code: the serial was counted when the request began.
+     */
+    setLastRequestCode(display, X_CreateCursor);
+
     unsigned char *srcBits = packBitsFromImage(srcImg);
     unsigned char *maskBits = maskImg ? packBitsFromImage(maskImg) : NULL;
     srcImg->f.destroy_image(srcImg);
@@ -287,15 +273,17 @@ Cursor XCreateGlyphCursor(Display *display,
     // https://tronche.com/gui/x/xlib/pixmap-and-cursor/XCreateGlyphCursor.html
     SET_X_SERVER_REQUEST(display, X_CreateGlyphCursor);
 
-    /* Glyph rasterization is not implemented; fall back to the same arrow
-     * placeholder as createPixmapCursor's NULL-source path.
+    /* Glyph rasterization is not implemented; fall back to the system arrow so
+     * the call always succeeds with a usable cursor.
      */
     (void) source_font;
     (void) mask_font;
     (void) source_char;
     (void) mask_char;
-    return createPixmapCursor(display, NULL, NULL, foreground_color,
-                              background_color, 0, 0);
+    (void) foreground_color;
+    (void) background_color;
+    return allocateCursor(
+        display, SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_ARROW), 0, 0);
 }
 
 int XFreeCursor(Display *display, Cursor cursor)

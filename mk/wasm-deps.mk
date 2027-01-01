@@ -55,31 +55,7 @@ $(WASM_DEP_DIR):
 # digest or mirror change refetches and reverifies instead of reusing a stale
 # cached tarball that was verified against the old pin.
 $(PIXMAN_WASM_CACHE): mk/wasm-deps.mk | $(WASM_DEP_DIR)
-	@set -f; sha=$(PIXMAN_WASM_SHA256); \
-	digest() { (sha256sum "$$1" 2>/dev/null || shasum -a 256 "$$1") | cut -d' ' -f1; }; \
-	if [ -n "$(PIXMAN_WASM_TARBALL)" ]; then \
-	    echo "  COPY    $(notdir $(PIXMAN_WASM_TARBALL))"; \
-	    cp "$(PIXMAN_WASM_TARBALL)" "$@.tmp" || exit 1; \
-	    got=`digest "$@.tmp"`; \
-	    if [ "$$got" != "$$sha" ]; then \
-	        echo "PIXMAN_WASM_TARBALL sha256 mismatch: got $$got want $$sha" >&2; \
-	        rm -f "$@.tmp"; exit 1; \
-	    fi; \
-	else \
-	    ok=0; \
-	    for url in $(PIXMAN_WASM_URLS); do \
-	        echo "  FETCH   $$url"; \
-	        curl -fsSL --max-time 120 -o "$@.tmp" "$$url" || continue; \
-	        got=`digest "$@.tmp"`; \
-	        if [ "$$got" = "$$sha" ]; then ok=1; break; fi; \
-	        echo "  ...digest mismatch from this mirror, trying next" >&2; \
-	    done; \
-	    if [ "$$ok" != 1 ]; then \
-	        echo "no pixman-$(PIXMAN_VERSION) mirror returned the expected digest $$sha" >&2; \
-	        rm -f "$@.tmp"; exit 1; \
-	    fi; \
-	fi
-	@mv "$@.tmp" "$@"
+	$(call fetch_mirrors,$(PIXMAN_WASM_SHA256),PIXMAN_WASM_TARBALL,$(PIXMAN_WASM_URLS),pixman-$(PIXMAN_VERSION),-fsSL --max-time 120)
 
 # Cross-build static pixman into the sysroot. strip-components=1 normalizes the
 # archive's top-level directory name into one source dir. The SUBDIRS=pixman
@@ -138,60 +114,12 @@ WASM_FONT_TTF_DIR := $(WASM_FONT_DIR)/usr/share/fonts
 # Depends on this fragment so a digest or mirror change refetches (see the
 # pixman cache rule above).
 $(DEJAVU_CACHE): mk/wasm-deps.mk | $(WASM_DEP_DIR)
-	@set -f; sha=$(DEJAVU_SHA256); \
-	digest() { (sha256sum "$$1" 2>/dev/null || shasum -a 256 "$$1") | cut -d' ' -f1; }; \
-	if [ -n "$(DEJAVU_TTF_ZIP)" ]; then \
-	    echo "  COPY    $(notdir $(DEJAVU_TTF_ZIP))"; \
-	    cp "$(DEJAVU_TTF_ZIP)" "$@.tmp" || exit 1; \
-	    got=`digest "$@.tmp"`; \
-	    if [ "$$got" != "$$sha" ]; then \
-	        echo "DEJAVU_TTF_ZIP sha256 mismatch: got $$got want $$sha" >&2; \
-	        rm -f "$@.tmp"; exit 1; \
-	    fi; \
-	else \
-	    ok=0; \
-	    for url in $(DEJAVU_URLS); do \
-	        echo "  FETCH   $$url"; \
-	        curl -fsSL --max-time 120 -o "$@.tmp" "$$url" || continue; \
-	        got=`digest "$@.tmp"`; \
-	        if [ "$$got" = "$$sha" ]; then ok=1; break; fi; \
-	        echo "  ...digest mismatch from this mirror, trying next" >&2; \
-	    done; \
-	    if [ "$$ok" != 1 ]; then \
-	        echo "no dejavu-$(DEJAVU_VERSION) mirror returned the expected digest $$sha" >&2; \
-	        rm -f "$@.tmp"; exit 1; \
-	    fi; \
-	fi
-	@mv "$@.tmp" "$@"
+	$(call fetch_mirrors,$(DEJAVU_SHA256),DEJAVU_TTF_ZIP,$(DEJAVU_URLS),dejavu-$(DEJAVU_VERSION),-fsSL --max-time 120)
 
 # Depends on this fragment so a digest or mirror change refetches (see the
 # pixman cache rule above).
 $(NOTO_CJK_CACHE): mk/wasm-deps.mk | $(WASM_DEP_DIR)
-	@set -f; sha=$(NOTO_CJK_SHA256); \
-	digest() { (sha256sum "$$1" 2>/dev/null || shasum -a 256 "$$1") | cut -d' ' -f1; }; \
-	if [ -n "$(NOTO_CJK_FONT)" ]; then \
-	    echo "  COPY    $(notdir $(NOTO_CJK_FONT))"; \
-	    cp "$(NOTO_CJK_FONT)" "$@.tmp" || exit 1; \
-	    got=`digest "$@.tmp"`; \
-	    if [ "$$got" != "$$sha" ]; then \
-	        echo "NOTO_CJK_FONT sha256 mismatch: got $$got want $$sha" >&2; \
-	        rm -f "$@.tmp"; exit 1; \
-	    fi; \
-	else \
-	    ok=0; \
-	    for url in $(NOTO_CJK_URLS); do \
-	        echo "  FETCH   $$url"; \
-	        curl -fL --max-time 180 -o "$@.tmp" "$$url" || continue; \
-	        got=`digest "$@.tmp"`; \
-	        if [ "$$got" = "$$sha" ]; then ok=1; break; fi; \
-	        echo "  ...digest mismatch from this mirror, trying next" >&2; \
-	    done; \
-	    if [ "$$ok" != 1 ]; then \
-	        echo "no Noto CJK mirror returned the expected digest $$sha" >&2; \
-	        rm -f "$@.tmp"; exit 1; \
-	    fi; \
-	fi
-	@mv "$@.tmp" "$@"
+	$(call fetch_mirrors,$(NOTO_CJK_SHA256),NOTO_CJK_FONT,$(NOTO_CJK_URLS),Noto CJK,-fL --max-time 180)
 
 $(WASM_FONT_STAMP): $(DEJAVU_CACHE) mk/wasm-deps.mk
 	@echo "  WASMFONT dejavu-$(DEJAVU_VERSION)"

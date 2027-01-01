@@ -81,8 +81,8 @@ $(XMMS_SOURCE_STAMP): mk/xmms.mk
 	@echo "  GIT     xmms"
 	$(Q)mkdir -p $(dir $(XMMS_SRC_DIR))
 	$(Q)test -d $(XMMS_SRC_DIR)/.git || \
-	    git clone $(MOTIF_GIT_Q) $(XMMS_CLONE_FLAGS) $(XMMS_REPO) $(XMMS_SRC_DIR)
-	$(Q)git -C $(XMMS_SRC_DIR) fetch $(MOTIF_GIT_Q) origin $(XMMS_REVISION)
+	    git clone $(GIT_Q) $(XMMS_CLONE_FLAGS) $(XMMS_REPO) $(XMMS_SRC_DIR)
+	$(Q)git -C $(XMMS_SRC_DIR) fetch $(GIT_Q) origin $(XMMS_REVISION)
 	$(Q)git -C $(XMMS_SRC_DIR) checkout --detach $(XMMS_REVISION)
 	$(Q)git -C $(XMMS_SRC_DIR) reset --hard $(XMMS_REVISION) >/dev/null
 	$(Q)git -C $(XMMS_SRC_DIR) clean -fdx >/dev/null
@@ -256,40 +256,17 @@ check-xmms-shape-pixmap-artifacts: check-smoke-xmms-window
 check-xmms: check-xmms-no-host-x11 check-xmms-no-unexpected-stubs \
     check-xmms-shape-pixmap-artifacts
 
-XMMS_DIFF_REMOTE ?= node11
-XMMS_DIFF_REMOTE_ROOT ?= /tmp/libx11-compat-xmms-differential
 XMMS_DIFF_DISPLAY ?= 116
-XMMS_DIFF_JOBS ?= 1
-XMMS_DIFF_INSTALL_DEPS ?= 0
-XMMS_DIFF_LOCAL ?= 0
 XMMS_DIFF_MAE_THRESHOLD ?= 0.16
 XMMS_DIFF_CHANGED_THRESHOLD ?= 0.42
-XMMS_DIFF_GEOMETRY ?= 1280x1024x24
-XMMS_DIFF_TOP ?= 12
-XMMS_DIFF_COMPARE_LOCATION ?= $(if $(filter 1 yes true,$(XMMS_DIFF_LOCAL)),local,remote)
-XMMS_DIFF_OUT_ROOT ?= $(OUT)/xmms-differential
 XMMS_DIFF_SCREENSHOT_REGION ?= 0,0,640,420
-
-xmms_diff_env = \
-    XMMS_DIFF_REMOTE='$(XMMS_DIFF_REMOTE)' \
-    XMMS_DIFF_REMOTE_ROOT='$(XMMS_DIFF_REMOTE_ROOT)' \
-    XMMS_DIFF_DISPLAY='$(XMMS_DIFF_DISPLAY)' \
-    XMMS_DIFF_JOBS='$(XMMS_DIFF_JOBS)' \
-    XMMS_DIFF_MAE_THRESHOLD='$(XMMS_DIFF_MAE_THRESHOLD)' \
-    XMMS_DIFF_CHANGED_THRESHOLD='$(XMMS_DIFF_CHANGED_THRESHOLD)' \
-    XMMS_DIFF_GEOMETRY='$(XMMS_DIFF_GEOMETRY)' \
-    XMMS_DIFF_TOP='$(XMMS_DIFF_TOP)' \
-    XMMS_DIFF_COMPARE_LOCATION='$(XMMS_DIFF_COMPARE_LOCATION)' \
-    XMMS_DIFF_OUT_ROOT='$(abspath $(XMMS_DIFF_OUT_ROOT))' \
-    XMMS_DIFF_SCREENSHOT_REGION='$(XMMS_DIFF_SCREENSHOT_REGION)'
+$(eval $(call app_differential_defaults,XMMS,xmms))
 
 ## Compare XMMS screenshots for system GTK1/X11 vs the existing GTK1 port
 ## over libx11-compat. Set XMMS_DIFF_LOCAL=1 to run the pipeline on this host;
 ## otherwise the script SSHes to XMMS_DIFF_REMOTE.
 check-differential-xmms:
-	$(Q)$(xmms_diff_env) $(PYTHON) scripts/run-xmms-differential-tests.py \
-	    $(if $(filter 1 yes true,$(XMMS_DIFF_INSTALL_DEPS)),--install-deps) \
-	    $(if $(filter 1 yes true,$(XMMS_DIFF_LOCAL)),--local)
+	$(call run_differential,XMMS,xmms,XMMS_DIFF_SCREENSHOT_REGION)
 
 xmms-clean:
 	@echo "  CLEAN   xmms"

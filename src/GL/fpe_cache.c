@@ -155,13 +155,16 @@ void fpe_readPSA()
             fclose(f);
             return;
         }
-        if (fread(&p->size, sizeof(p->size), 1, f) != 1) {
+
+        // The archive is a file in the user's home: reject a corrupt size
+        // rather than feed it to malloc.
+        if (fread(&p->size, sizeof(p->size), 1, f) != 1 || p->size <= 0) {
             free(p);
             fclose(f);
             return;
         }
         p->prog = malloc(p->size);
-        if (fread(p->prog, p->size, 1, f) != 1) {
+        if (!p->prog || fread(p->prog, p->size, 1, f) != 1) {
             free(p->prog);
             free(p);
             fclose(f);
@@ -169,6 +172,11 @@ void fpe_readPSA()
         }
         int ret;
         khint_t k = kh_put(psalist, psa->cache, &p->state, &ret);
+        if (!ret) {  // duplicate state: keep the first entry
+            free(p->prog);
+            free(p);
+            continue;
+        }
         kh_value(psa->cache, k) = p;
         psa->size = kh_size(psa->cache);
     }
@@ -283,9 +291,11 @@ void fpe_AddProgramPSA(GLuint program, fpe_state_t *state)
     int ret;
     khint_t k = kh_put(psalist, psa->cache, &p->state, &ret);
     if (!ret) {
+        // The stored key points into the old entry: repoint it before freeing
+        // that entry, or later lookups compare freed memory.
         psa_t *p2 = kh_value(psa->cache, k);
+        kh_key(psa->cache, k) = &p->state;
         free(p2->prog);
-        p2->prog = NULL;
         free(p2);
     }
     kh_value(psa->cache, k) = p;

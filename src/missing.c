@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <wchar.h>
 #include "util.h"
+#include "drawing.h"
 #include "gc.h"
 #include "display.h"
 #include "errors.h"
@@ -51,15 +52,6 @@ static int64_t satMulAdd(int64_t a, int64_t b, int64_t c)
 static int decodeUtf8Codepoint(const unsigned char *src,
                                size_t len,
                                wchar_t *cp);
-
-static int clampInt64ToInt(int64_t v)
-{
-    if (v > INT_MAX)
-        return INT_MAX;
-    if (v < INT_MIN)
-        return INT_MIN;
-    return (int) v;
-}
 
 static void fillTextExtents(XFontStruct *fs,
                             int width,
@@ -763,8 +755,10 @@ int XkbTranslateKeySym(Display *dpy,
                        int *extra_rtrn)
 {
     WARN_UNIMPLEMENTED;
+
     /* No translation: empty result, no extra bytes consumed. *sym_rtrn is
-     * in/out and is left as the caller's value. */
+     * in/out and is left as the caller's value.
+     */
     if (extra_rtrn)
         *extra_rtrn = 0;
     if (buffer && nbytes > 0)
@@ -1797,9 +1791,11 @@ int XQueryTextExtents16(register Display *dpy,
 int XQueryKeymap(register Display *dpy, char keys[32])
 {
     WARN_UNIMPLEMENTED;
-    /* Keyboard state is not tracked (X9). Zero the buffer only so callers do
-     * not read indeterminate bytes; this is NOT a report of the real key
-     * state, and the failure return tells callers not to trust it. */
+
+    /* Keyboard state is not tracked. Zero the buffer only so callers do not
+     * read indeterminate bytes; this is NOT a report of the real key state, and
+     * the failure return tells callers not to trust it.
+     */
     if (keys)
         memset(keys, 0, 32);
     return 0;
@@ -2011,7 +2007,7 @@ static int wideTextEscapement(XFontStruct *font,
         return 0;
     if (font)
         return compatFontTextWidth(font, utf8, byteLength, glyphCount);
-    return clampInt64ToInt((int64_t) glyphCount * 8);
+    return clampToInt((int64_t) glyphCount * 8);
 }
 
 /* UTF-8 would spread one character over several cells of the embedded bitmap,
@@ -2081,8 +2077,8 @@ void XwcDrawText(Display *dpy,
         int width =
             wideTextEscapement(GET_FONT_SET(font_set)->font, utf8, len, count);
         narrowForBitmapFont(font_set, utf8, &len);
-        drawFontSetString(dpy, d, font_set, gc, clampInt64ToInt(cursor), y,
-                          utf8, len, count);
+        drawFontSetString(dpy, d, font_set, gc, clampToInt(cursor), y, utf8,
+                          len, count);
         cursor += width;
         free(utf8);
     }
@@ -2233,7 +2229,7 @@ int XmbTextEscapement(XFontSet font_set, _Xconst char *text, int text_len)
          * wrap the returned int.
          */
         int64_t fallback = (int64_t) text_len * 8;
-        w = clampInt64ToInt(fallback);
+        w = clampToInt(fallback);
     }
     LOG("XmbTextEscapement: text_len=%d (preview='%.20s') -> %d\n", text_len,
         text, w);
@@ -2247,7 +2243,7 @@ int Xutf8TextEscapement(XFontSet font_set, _Xconst char *text, int text_len)
     CompatFontSet *set = GET_FONT_SET(font_set);
     if (set && set->font)
         return XTextWidth(set->font, text, text_len);
-    return clampInt64ToInt((int64_t) text_len * 8);
+    return clampToInt((int64_t) text_len * 8);
 }
 
 /* Count UTF-8 codepoints in [text, text + byteLen), clamped to INT_MAX. */
@@ -2848,13 +2844,13 @@ int XWMGeometry(Display *dpy /* user's display connection */,
     }
 
     if (x_return)
-        *x_return = clampInt64ToInt(x);
+        *x_return = clampToInt(x);
     if (y_return)
-        *y_return = clampInt64ToInt(y);
+        *y_return = clampToInt(y);
     if (width_return)
-        *width_return = clampInt64ToInt(width);
+        *width_return = clampToInt(width);
     if (height_return)
-        *height_return = clampInt64ToInt(height);
+        *height_return = clampToInt(height);
     if (gravity_return) {
         switch (rmask & (XNegative | YNegative)) {
         case 0:
@@ -2943,7 +2939,7 @@ int XGeometry(Display *dpy,
                                          xAnchorPixelWidth - border + x
                                    : (int64_t) x;
         }
-        *x_return = clampInt64ToInt(v);
+        *x_return = clampToInt(v);
     }
     if (y_return) {
         int64_t v = 0;
@@ -2952,12 +2948,12 @@ int XGeometry(Display *dpy,
                                          yAnchorPixelHeight - border + y
                                    : (int64_t) y;
         }
-        *y_return = clampInt64ToInt(v);
+        *y_return = clampToInt(v);
     }
     if (width_return)
-        *width_return = clampInt64ToInt((int64_t) width);
+        *width_return = clampToInt((int64_t) width);
     if (height_return)
-        *height_return = clampInt64ToInt((int64_t) height);
+        *height_return = clampToInt((int64_t) height);
     return userMask;
 }
 
@@ -4338,7 +4334,7 @@ Status XwcTextPerCharExtents(XFontSet font_set,
         utf8[len] = '\0';
         XRectangle rect;
         int width = wideTextExtents(font, utf8, len, len > 0, &rect, NULL);
-        rect.x = compatFontClampMetric(clampInt64ToInt(x));
+        rect.x = compatFontClampMetric(clampToInt(x));
         if (ink_extents_buffer)
             ink_extents_buffer[i] = rect;
         if (logical_extents_buffer)

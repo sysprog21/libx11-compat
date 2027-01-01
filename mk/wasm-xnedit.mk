@@ -101,23 +101,12 @@ endef
 $(XNEDIT_WASM_STAMP): $(XNEDIT_SOURCE_STAMP) $(TARGET) $(LIBXT_TARGET) \
     $(LIBXPM_TARGET) $(XMU_COMPAT_TARGET) $(MOTIF_WASM_LIBXM) \
     $(MOTIF_WASM_LIBMRM) $(WASM_APP_YIELD_OBJS) $(WASM_FONT_STAMP) \
-    $(NOTO_CJK_CACHE) $(WASM_SHELL) mk/wasm-xnedit.mk
+    $(NOTO_CJK_CACHE) $(WASM_SHELL) mk/wasm-xnedit.mk mk/app-template.mk
 	@echo "  SYSROOT xnedit (wasm)"
 	$(Q)rm -rf $(XNEDIT_WASM_DIR)
-	$(Q)mkdir -p $(XNEDIT_WASM_SYSROOT)/X11/extensions $(XNEDIT_WASM_SYSROOT)/Xm \
-	    $(XNEDIT_WASM_LIBDIR) $(XNEDIT_WASM_PCDIR)
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/*; do \
-	    b=$$(basename "$$e"); [ "$$b" = extensions ] && continue; \
-	    ln -sf "$$e" "$(XNEDIT_WASM_SYSROOT)/X11/$$b"; done
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/extensions/* \
-	             $(abspath include)/X11/extensions/*; do \
-	    ln -sf "$$e" "$(XNEDIT_WASM_SYSROOT)/X11/extensions/$$(basename "$$e")"; done
-	$(Q)for e in $(abspath include)/X11/*; do \
-	    b=$$(basename "$$e"); [ -e "$(XNEDIT_WASM_SYSROOT)/X11/$$b" ] || \
-	        ln -sf "$$e" "$(XNEDIT_WASM_SYSROOT)/X11/$$b"; done
-	$(Q)for h in $(abspath $(MOTIF_SRC_DIR))/lib/Xm/*.h \
-	             $(abspath $(MOTIF_WASM_BUILD_DIR))/lib/Xm/*.h; do \
-	    ln -sf "$$h" "$(XNEDIT_WASM_SYSROOT)/Xm/$$(basename "$$h")"; done
+	$(Q)mkdir -p $(XNEDIT_WASM_LIBDIR) $(XNEDIT_WASM_PCDIR)
+	$(call x11_header_sysroot,$(XNEDIT_WASM_SYSROOT),$(OUT)/upstream/include)
+	$(call motif_header_sysroot,$(XNEDIT_WASM_SYSROOT),$(MOTIF_WASM_BUILD_DIR))
 	@echo "  ALIAS   xnedit wasm libs"
 	$(Q)for pair in $(XNEDIT_WASM_REAL); do \
 	    a="$${pair%%:*}"; t="$${pair##*:}"; \
@@ -145,7 +134,7 @@ $(XNEDIT_WASM_STAMP): $(XNEDIT_SOURCE_STAMP) $(TARGET) $(LIBXT_TARGET) \
 # Wrap the emscripten JS loader the Makefile produced (named "xnedit") in the
 # themed launcher: copy it to xnedit.js and fill the shell's {{{ SCRIPT }}} slot
 # with a script tag for it.
-$(XNEDIT_WASM_HTML): $(XNEDIT_WASM_STAMP) $(WASM_SHELL) mk/wasm-xnedit.mk
+$(XNEDIT_WASM_HTML): $(XNEDIT_WASM_STAMP) $(WASM_SHELL) mk/wasm-xnedit.mk mk/app-template.mk
 	@echo "  HTML    $@"
 	$(Q)cp $(XNEDIT_WASM_WORK)/source/xnedit $(OUT)/xnedit.js
 	$(Q)cp $(XNEDIT_WASM_WORK)/source/xnedit.wasm $(OUT)/xnedit.wasm

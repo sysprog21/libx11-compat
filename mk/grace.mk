@@ -27,8 +27,7 @@ GRACE_VERSION := 5.1.25
 # SHA256, same grace-5.1.25/ top dir) and lives on a fast, versioned, stable path.
 GRACE_URL := https://deb.debian.org/debian/pool/main/g/grace/grace_5.1.25.orig.tar.gz
 GRACE_SHA256 := 751ab9917ed0f6232073c193aba74046037e185d73b77bab0f5af3e3ff1da2ac
-GRACE_CACHE_DIR := $(OUT)/upstream/.cache
-GRACE_TARBALL := $(GRACE_CACHE_DIR)/grace-$(GRACE_VERSION).tar.gz
+GRACE_TARBALL := $(UPSTREAM_CACHE_DIR)/grace-$(GRACE_VERSION).tar.gz
 GRACE_DIR := $(OUT)/upstream/grace-$(GRACE_VERSION)
 GRACE_SOURCE_STAMP := $(GRACE_DIR)/.source-stamp
 GRACE_BUILD_DIR := $(OUT)/grace
@@ -50,6 +49,15 @@ GRACE_SYSROOT := $(GRACE_BUILD_DIR)/sysroot
 GRACE_SYSROOT_STAMP := $(GRACE_SYSROOT)/.stamp
 GRACE_LIB_ALIASES := $(GRACE_BUILD_DIR)/lib-aliases
 GRACE_LIB_ALIASES_STAMP := $(GRACE_LIB_ALIASES)/.stamp
+GRACE_LIB_ALIAS_PAIRS := \
+    libX11:libX11-compat.so \
+    libXt:libXt-compat.so \
+    libXmu:libXmu-compat.so \
+    libXpm:libXpm-compat.so \
+    libXext:libXext-compat.so \
+    libICE:libICE-compat.so \
+    libSM:libSM-compat.so \
+    libXm:libXm.so
 
 # Relative paths as prerequisites match the in-tree build rules so a clean
 # make grace builds the libraries instead of failing on an absolute path.
@@ -67,16 +75,7 @@ GRACE_INCPATH := \
     $(abspath $(GRACE_SYSROOT)):$(abspath include):$(abspath $(OUT)/upstream/include):$(abspath include/libxt-build)
 GRACE_LDPATH := $(abspath $(GRACE_LIB_ALIASES)):$(abspath $(OUT))
 
-GRACE_RPATH_FLAGS :=
-ifeq ($(UNAME_S),Linux)
-  GRACE_RPATH_FLAGS += -Wl,-rpath,$(abspath $(OUT)) \
-                       -Wl,-rpath,$(abspath $(GRACE_LIB_ALIASES)) \
-                       -Wl,-rpath-link,$(abspath $(OUT))
-endif
-ifeq ($(UNAME_S),Darwin)
-  GRACE_RPATH_FLAGS += -Wl,-rpath,$(abspath $(OUT)) \
-                       -Wl,-rpath,$(abspath $(GRACE_LIB_ALIASES))
-endif
+GRACE_RPATH_FLAGS := $(call app_rpath_ldflags,$(GRACE_LIB_ALIASES))
 
 # Grace 5.1.25 predates C99; its configure conftests (and much of its own
 # source) rely on implicit function declarations and implicit int, which clang
@@ -105,76 +104,24 @@ GRACE_CONFIGURE_FLAGS := \
     --enable-xmhtml=no \
     --with-fftw=no
 
-# GRACE_CACHE_DIR shares build/upstream/.cache with mk/xclock.mk; the directory
-# rule lives there, so no duplicate-target warning is emitted here.
-$(GRACE_TARBALL): | $(GRACE_CACHE_DIR)
-	@echo "  FETCH   $(GRACE_URL)"
-	$(Q)curl -fsSL --max-time 600 -o $@.tmp $(GRACE_URL)
-	$(Q)echo "$(GRACE_SHA256)  $@.tmp" | shasum -a 256 -c -
-	$(Q)mv $@.tmp $@
+$(GRACE_TARBALL): | $(UPSTREAM_CACHE_DIR)
+	$(call fetch_tarball,$(GRACE_URL),$(GRACE_SHA256))
 
-$(GRACE_SOURCE_STAMP): $(GRACE_TARBALL) mk/grace.mk
-	@echo "  EXTRACT grace-$(GRACE_VERSION)"
-	$(Q)rm -rf $(GRACE_DIR)
-	$(Q)mkdir -p $(dir $(GRACE_DIR))
-	$(Q)tar -xzf $(GRACE_TARBALL) -C $(dir $(GRACE_DIR))
+$(GRACE_SOURCE_STAMP): $(GRACE_TARBALL) mk/grace.mk mk/app-template.mk
+	$(call extract_tarball,$(GRACE_TARBALL),$(GRACE_DIR))
 	$(Q)touch $@
 
-$(GRACE_SYSROOT_STAMP): $(LIBXT_TARGET) $(MOTIF_STAGE_STAMP) mk/grace.mk
+$(GRACE_SYSROOT_STAMP): $(LIBXT_TARGET) $(MOTIF_STAGE_STAMP) mk/grace.mk mk/app-template.mk
 	@echo "  SYSROOT grace"
 	$(Q)rm -rf $(GRACE_SYSROOT)
-	$(Q)mkdir -p $(GRACE_SYSROOT)/X11/extensions $(GRACE_SYSROOT)/Xm
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/*; do \
-	    b=$$(basename "$$e"); \
-	    [ "$$b" = extensions ] && continue; \
-	    ln -sf "$$e" "$(GRACE_SYSROOT)/X11/$$b"; \
-	done
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/extensions/* \
-	             $(abspath include)/X11/extensions/*; do \
-	    ln -sf "$$e" "$(GRACE_SYSROOT)/X11/extensions/$$(basename "$$e")"; \
-	done
-	$(Q)for e in $(abspath include)/X11/*; do \
-	    b=$$(basename "$$e"); \
-	    [ -e "$(GRACE_SYSROOT)/X11/$$b" ] || \
-	        ln -sf "$$e" "$(GRACE_SYSROOT)/X11/$$b"; \
-	done
-	$(Q)for h in $(abspath $(MOTIF_SRC_DIR))/lib/Xm/*.h \
-	             $(abspath $(MOTIF_BUILD_DIR))/lib/Xm/*.h; do \
-	    ln -sf "$$h" "$(GRACE_SYSROOT)/Xm/$$(basename "$$h")"; \
-	done
+	$(call x11_header_sysroot,$(GRACE_SYSROOT),$(OUT)/upstream/include)
+	$(call motif_header_sysroot,$(GRACE_SYSROOT),$(MOTIF_BUILD_DIR))
 	$(Q)touch $@
 
-$(GRACE_LIB_ALIASES_STAMP): $(GRACE_XLIB_DEPS) mk/grace.mk
+$(GRACE_LIB_ALIASES_STAMP): $(GRACE_XLIB_DEPS) mk/grace.mk mk/app-template.mk
 	@mkdir -p $(GRACE_LIB_ALIASES)
 	$(Q)rm -f $(GRACE_LIB_ALIASES)/lib*.so $(GRACE_LIB_ALIASES)/lib*.dylib
-	$(Q)set -e; for pair in \
-	    libX11.so:libX11-compat.so \
-	    libXt.so:libXt-compat.so \
-	    libXmu.so:libXmu-compat.so \
-	    libXpm.so:libXpm-compat.so \
-	    libXext.so:libXext-compat.so \
-	    libICE.so:libICE-compat.so \
-	    libSM.so:libSM-compat.so \
-	    libXm.so:libXm.so; do \
-	    alias="$${pair%%:*}"; \
-	    target="$${pair##*:}"; \
-	    ln -sf "$(abspath $(OUT))/$$target" "$(GRACE_LIB_ALIASES)/$$alias"; \
-	done
-ifeq ($(UNAME_S),Darwin)
-	$(Q)set -e; for pair in \
-	    libX11.dylib:libX11-compat.so \
-	    libXt.dylib:libXt-compat.so \
-	    libXmu.dylib:libXmu-compat.so \
-	    libXpm.dylib:libXpm-compat.so \
-	    libXext.dylib:libXext-compat.so \
-	    libICE.dylib:libICE-compat.so \
-	    libSM.dylib:libSM-compat.so \
-	    libXm.dylib:libXm.so; do \
-	    alias="$${pair%%:*}"; \
-	    target="$${pair##*:}"; \
-	    ln -sf "$(abspath $(OUT))/$$target" "$(GRACE_LIB_ALIASES)/$$alias"; \
-	done
-endif
+	$(call lib_alias_links,$(GRACE_LIB_ALIASES),$(GRACE_LIB_ALIAS_PAIRS))
 	$(Q)touch $@
 
 .PHONY: grace xmgrace grace-clean
@@ -186,12 +133,8 @@ $(GRACE_BIN): $(GRACE_SOURCE_STAMP) $(GRACE_PATCHES) $(GRACE_SYSROOT_STAMP) \
     $(GRACE_LIB_ALIASES_STAMP)
 	@mkdir -p $(GRACE_BUILD_DIR)
 	$(Q)rm -f $(GRACE_LOG)
-	$(Q)rm -rf $(GRACE_WORK_DIR)
-	$(Q)mkdir -p $(GRACE_WORK_DIR)
-	$(Q)tar -cf - -C $(GRACE_DIR) . | tar -xf - -C $(GRACE_WORK_DIR)
-	$(Q)set -e; for patch in $(GRACE_PATCHES); do \
-	    patch -d $(GRACE_WORK_DIR) -p1 < "$$patch"; \
-	done
+	$(call stage_work_tree,$(GRACE_DIR),$(GRACE_WORK_DIR))
+	$(call apply_patches,$(GRACE_WORK_DIR),$(GRACE_PATCHES))
 	@echo "  CONF    grace"
 	$(Q)cd $(GRACE_WORK_DIR) && \
 	    $(motif_runtime_env) \
@@ -199,32 +142,23 @@ $(GRACE_BIN): $(GRACE_SOURCE_STAMP) $(GRACE_PATCHES) $(GRACE_SYSROOT_STAMP) \
 	    CFLAGS='$(CFLAGS) $(CFLAGS_EXTRA) $(GRACE_LEGACY_CFLAGS)' \
 	    LDFLAGS='$(GRACE_RPATH_FLAGS) -L$(abspath $(OUT))' \
 	    ./configure --prefix=$(abspath $(GRACE_BUILD_DIR))/install \
-	        $(GRACE_CONFIGURE_FLAGS) \
-	        >> $(GRACE_LOG) 2>&1 || { \
-	            echo "  FAIL    see $(GRACE_LOG)" >&2; \
-	            tail -60 $(GRACE_LOG) >&2; exit 1; \
-	        }
+	        $(GRACE_CONFIGURE_FLAGS) $(call app_log,$(GRACE_LOG))
 	@echo "  MAKE    grace"
 	$(Q)$(motif_runtime_env) env -u MAKEFLAGS -u MFLAGS \
-	    $(MAKE) -C $(GRACE_WORK_DIR) >> $(GRACE_LOG) 2>&1 || { \
-	    echo "  FAIL    see $(GRACE_LOG)" >&2; \
-	    tail -60 $(GRACE_LOG) >&2; exit 1; \
-	}
+	    $(MAKE) -C $(GRACE_WORK_DIR) $(call app_log,$(GRACE_LOG))
 
 # Stage the runtime tree into GRACE_HOME_DIR, the compiled-in default home.
 # Each data subdir ships an install target that copies into $(DESTDIR)$(GRACE_HOME);
 # with DESTDIR empty and GRACE_HOME pointed at the repo-local dir, nothing touches
 # the system. The tree is wiped first so re-staging is clean rather than tripping
 # the upstream "file exists, install only the .sample" branch.
-$(GRACE_RUNTIME_STAMP): $(GRACE_BIN) mk/grace.mk
+$(GRACE_RUNTIME_STAMP): $(GRACE_BIN) mk/grace.mk mk/app-template.mk
 	@echo "  STAGE   grace runtime"
 	$(Q)rm -rf $(GRACE_HOME_DIR)
 	$(Q)mkdir -p $(GRACE_HOME_DIR)
 	$(Q)set -e; for d in $(GRACE_RUNTIME_SUBDIRS); do \
 	    env -u MAKEFLAGS -u MFLAGS $(MAKE) -C $(GRACE_WORK_DIR)/$$d install \
-	        GRACE_HOME='$(GRACE_HOME_DIR)' DESTDIR= >> $(GRACE_LOG) 2>&1 || { \
-	        echo "  FAIL    see $(GRACE_LOG)" >&2; tail -40 $(GRACE_LOG) >&2; exit 1; \
-	    }; \
+	        GRACE_HOME='$(GRACE_HOME_DIR)' DESTDIR= $(call app_log,$(GRACE_LOG)); \
 	done
 	$(Q)cp $(GRACE_WORK_DIR)/gracerc $(GRACE_WORK_DIR)/gracerc.user $(GRACE_HOME_DIR)/
 	$(Q)touch $@
@@ -240,8 +174,7 @@ GRACE_FIXTURE := tests/ui/fixtures/grace/simple.agr
 GRACE_SMOKE_REGION ?= 0,0,680,700
 grace_ui_lib_path = $(abspath $(OUT))$(if $(SDL_RUNTIME_LIBDIR),:$(SDL_RUNTIME_LIBDIR))
 grace_ui_env = \
-    --env DYLD_LIBRARY_PATH=$(grace_ui_lib_path)$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH} \
-    --env LD_LIBRARY_PATH=$(grace_ui_lib_path)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} \
+    $(call ui_lib_env,$(grace_ui_lib_path)) \
     --env GRACE_HOME=$(GRACE_HOME_DIR)
 # Shell env (not the runner --env form) putting the compat libs and, when set,
 # the SDL runtime dir on the loader path. For targets that exec a Grace binary
@@ -255,46 +188,26 @@ grace_shell_lib_env = \
 # the path is spelled once.
 grace_out_root = $(abspath $(UI_SMOKE_OUT_ROOT))
 
-# One recipe body shared by every replay: $(1) is the replay name (also the
-# .replay basename and out-root subdir). Each replay gets its own disposable
-# HOME (grace-home-$(1)) so concurrent runs under make -j never race on the
-# .grace preferences xmgrace writes there.
-define grace_smoke_run
-	$(Q)rm -rf $(grace_out_root)/$(1) \
-	    $(grace_out_root)/grace-home-$(1)
-	$(Q)mkdir -p $(grace_out_root)/grace-home-$(1)
-	$(Q)$(PYTHON) scripts/run-ui-replay.py \
-	    --name $(1) \
-	    --app $(abspath $(GRACE_BIN)) \
-	    --app-arg=$(abspath $(GRACE_FIXTURE)) \
-	    --workdir $(abspath $(GRACE_WORK_DIR))/src \
-	    --replay tests/ui/replays/$(1).replay \
-	    --out-root $(grace_out_root)/$(1) \
-	    --display $(UI_REPLAY_DISPLAY) \
-	    --geometry $(UI_REPLAY_GEOMETRY) \
-	    --screenshot-command $(UI_REPLAY_SCREENSHOT_COMMAND) \
-	    --screenshot-region $(GRACE_SMOKE_REGION) \
-	    --in-process-snapshots \
-	    $(if $(UI_REPLAY_XVFB),$(UI_REPLAY_XVFB),--offscreen) \
-	    $(grace_ui_env) \
-	    --env HOME=$(grace_out_root)/grace-home-$(1)
-	$(Q)touch $@
-endef
+# Each replay gets its own disposable HOME (grace-home-NAME) so concurrent runs
+# under make -j never race on the .grace preferences xmgrace writes there.
+grace_smoke_args = --app-arg=$(abspath $(GRACE_FIXTURE)) \
+    $(if $(UI_REPLAY_XVFB),$(UI_REPLAY_XVFB),--offscreen) \
+    $(grace_ui_env) \
+    --env HOME=$(grace_out_root)/grace-home-$(1)
+GRACE_SMOKE_STAMPS := $(patsubst %,$(UI_SMOKE_OUT_ROOT)/grace-%/.stamp,startup \
+    interact resize)
 
 .PHONY: check-smoke-grace
 ## Run replay-based Grace startup, interaction, and resize smoke checks
-check-smoke-grace: $(UI_SMOKE_OUT_ROOT)/grace-startup/.stamp \
-                   $(UI_SMOKE_OUT_ROOT)/grace-interact/.stamp \
-                   $(UI_SMOKE_OUT_ROOT)/grace-resize/.stamp
+check-smoke-grace: $(GRACE_SMOKE_STAMPS)
 
-$(UI_SMOKE_OUT_ROOT)/grace-startup/.stamp: FORCE $(GRACE_BIN) $(GRACE_RUNTIME_STAMP)
-	$(call grace_smoke_run,grace-startup)
-
-$(UI_SMOKE_OUT_ROOT)/grace-interact/.stamp: FORCE $(GRACE_BIN) $(GRACE_RUNTIME_STAMP)
-	$(call grace_smoke_run,grace-interact)
-
-$(UI_SMOKE_OUT_ROOT)/grace-resize/.stamp: FORCE $(GRACE_BIN) $(GRACE_RUNTIME_STAMP)
-	$(call grace_smoke_run,grace-resize)
+$(GRACE_SMOKE_STAMPS): $(UI_SMOKE_OUT_ROOT)/grace-%/.stamp: FORCE $(GRACE_BIN) \
+    $(GRACE_RUNTIME_STAMP)
+	$(Q)rm -rf $(grace_out_root)/grace-$* \
+	    $(grace_out_root)/grace-home-grace-$*
+	$(Q)mkdir -p $(grace_out_root)/grace-home-grace-$*
+	$(call ui_replay,grace-$*,$(abspath $(GRACE_BIN)),$(abspath $(GRACE_WORK_DIR))/src,$(GRACE_SMOKE_REGION),$(call grace_smoke_args,grace-$*))
+	$(Q)touch $@
 
 # Export smoke: render the fixture to PostScript with -hardcopy (no new repo
 # deps - PostScript is Grace's built-in default device) and assert a non-empty
@@ -339,39 +252,16 @@ check-grace-export: $(GRACE_BIN) $(GRACE_RUNTIME_STAMP)
 # regression, so grace-startup-differential.replay also asserts grace-canvas-
 # content.json (region_non_background over the plot rect) on both sides, which is
 # what actually guards the axes/curve/labels from silently going blank.
-GRACE_DIFF_REMOTE ?= node11
-GRACE_DIFF_REMOTE_ROOT ?= /tmp/libx11-compat-grace-differential
 GRACE_DIFF_DISPLAY ?= 120
-GRACE_DIFF_JOBS ?= 1
-GRACE_DIFF_INSTALL_DEPS ?= 0
-GRACE_DIFF_LOCAL ?= 0
 GRACE_DIFF_MAE_THRESHOLD ?= 0.10
 GRACE_DIFF_CHANGED_THRESHOLD ?= 0.25
-GRACE_DIFF_GEOMETRY ?= 1280x1024x24
-GRACE_DIFF_TOP ?= 12
-GRACE_DIFF_COMPARE_LOCATION ?= $(if $(filter 1 yes true,$(GRACE_DIFF_LOCAL)),local,remote)
-GRACE_DIFF_OUT_ROOT ?= $(OUT)/grace-differential
 GRACE_DIFF_SCREENSHOT_REGION ?= $(GRACE_SMOKE_REGION)
-
-grace_diff_env = \
-    GRACE_DIFF_REMOTE='$(GRACE_DIFF_REMOTE)' \
-    GRACE_DIFF_REMOTE_ROOT='$(GRACE_DIFF_REMOTE_ROOT)' \
-    GRACE_DIFF_DISPLAY='$(GRACE_DIFF_DISPLAY)' \
-    GRACE_DIFF_JOBS='$(GRACE_DIFF_JOBS)' \
-    GRACE_DIFF_MAE_THRESHOLD='$(GRACE_DIFF_MAE_THRESHOLD)' \
-    GRACE_DIFF_CHANGED_THRESHOLD='$(GRACE_DIFF_CHANGED_THRESHOLD)' \
-    GRACE_DIFF_GEOMETRY='$(GRACE_DIFF_GEOMETRY)' \
-    GRACE_DIFF_TOP='$(GRACE_DIFF_TOP)' \
-    GRACE_DIFF_COMPARE_LOCATION='$(GRACE_DIFF_COMPARE_LOCATION)' \
-    GRACE_DIFF_OUT_ROOT='$(abspath $(GRACE_DIFF_OUT_ROOT))' \
-    GRACE_DIFF_SCREENSHOT_REGION='$(GRACE_DIFF_SCREENSHOT_REGION)'
+$(eval $(call app_differential_defaults,GRACE,grace))
 
 .PHONY: check-differential-grace
 ## Compare Grace startup screenshots for system OpenMotif vs libx11-compat.
 check-differential-grace:
-	$(Q)$(grace_diff_env) $(PYTHON) scripts/run-grace-differential-tests.py \
-	    $(if $(filter 1 yes true,$(GRACE_DIFF_INSTALL_DEPS)),--install-deps) \
-	    $(if $(filter 1 yes true,$(GRACE_DIFF_LOCAL)),--local)
+	$(call run_differential,GRACE,grace,GRACE_DIFF_SCREENSHOT_REGION)
 
 grace-clean:
 	@echo "  CLEAN   grace"

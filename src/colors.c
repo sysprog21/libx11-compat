@@ -287,7 +287,6 @@ Status XParseColor(Display *display,
 {
     // https://tronche.com/gui/x/xlib/color/XParseColor.html
     SET_X_SERVER_REQUEST(display, X_LookupColor);
-    (void) colormap;
     TYPE_CHECK(colormap, COLORMAP, display, 0);
     if (!spec || !exact_def_return)
         return 0;
@@ -328,8 +327,13 @@ Status XAllocNamedColor(Display *display,
 {
     // https://tronche.com/gui/x/xlib/color/XAllocNamedColor.html
     SET_X_SERVER_REQUEST(display, X_AllocNamedColor);
-    return XLookupColor(display, colormap, color_name, screen_def_return,
-                        exact_def_return);
+
+    /* Check the colormap under this request's code: XLookupColor sets its own
+     * before it could raise the error.
+     */
+    TYPE_CHECK(colormap, COLORMAP, display, 0);
+    return XLookupColor(display, colormap, color_name, exact_def_return,
+                        screen_def_return);
 }
 
 int XFreeColors(Display *display,

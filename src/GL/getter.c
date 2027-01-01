@@ -228,6 +228,7 @@ void BuildExtensionsList()
                 ++p;
             glstate->num_extensions++;
         }
+
         // and now split in array of individual extensions TODO: is all this
         // better be moved in glstate?
         glstate->extensions_list =
@@ -906,7 +907,8 @@ void APIENTRY_GL4ES gl4es_glGetBooleanv(GLenum pname, GLboolean *params)
     case GL_CURRENT_RASTER_DISTANCE:
         /* Desktop-only state gl4es does not track (rPos is viewport-relative
          * and has no w; glGetFloatv has no answer either). GLES cannot answer
-         * it, so fail here rather than forward. */
+         * it, so fail here rather than forward.
+         */
         errorShim(GL_INVALID_ENUM);
         return;
     case GL_NUM_COMPRESSED_TEXTURE_FORMATS:

@@ -39,8 +39,10 @@ typedef struct PixmapStruct {
      */
     SDL_Surface *readback;
     Bool readbackDirty;
+
     /* Incremented when X binds this pixmap for drawing, including writes that
-     * happen to leave the pixel values unchanged. */
+     * happen to leave the pixel values unchanged.
+     */
     _Atomic uint64_t writeSerial;
 
     /* Cached stipple stamp. A pixmap used as a GC stipple gets turned into a
@@ -206,8 +208,10 @@ Bool copyTextureClipped(SDL_Renderer *renderer,
                         int srcY,
                         const SDL_Rect *destRect);
 
-/* Paint rectangles in the GC fill style (tile, stipple or solid). Returns
- * False when a tiled fill could not be drawn (allocation or readback failure).
+/* Paint rectangles in the GC fill style (tile, stipple or solid).
+ *
+ * Returns False when a tiled fill could not be drawn (allocation or readback
+ * failure).
  */
 Bool fillRectsWithStyle(SDL_Renderer *renderer,
                         GC gc,

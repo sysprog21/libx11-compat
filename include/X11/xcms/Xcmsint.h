@@ -161,6 +161,7 @@ extern Status _XcmsResolveColorString(XcmsCCC ccc,
                                       XcmsColor *pColor_exact_return,
                                       XcmsColorFormat result_format);
 extern void _XUnresolveColor(XcmsCCC ccc, XColor *pXColor);
+
 /* 	DESCRIPTION
  *		Include file for defining the math macros used in the
  *		XCMS source.  Instead of using math library routines

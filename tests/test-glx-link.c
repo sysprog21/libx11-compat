@@ -126,6 +126,7 @@ int main(void)
         XVisualInfo *vis = glXChooseVisual(dpy, screen, attribs);
         if (vis) {
             GLXContext ctx = glXCreateContext(dpy, vis, NULL, True);
+
             /* Context creation may still fail on a headless provider without a
              * usable config; only assert directness/cleanup when it succeeds.
              */

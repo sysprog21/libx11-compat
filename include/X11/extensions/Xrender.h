@@ -17,6 +17,7 @@ typedef int XFixed;
 static inline XFixed _xCompatDoubleToFixed(double f)
 {
     double scaled = f * 65536.0;
+
     /* NaN compares false to every numeric, so the clamp below would let it fall
      * through to a (XFixed) cast, which is also UB.
      */

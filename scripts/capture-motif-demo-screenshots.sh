@@ -136,6 +136,7 @@ rm -rf "$screenshot_dir" "$log_dir"
 mkdir -p "$screenshot_dir" "$log_dir"
 screenshot_dir=$(cd "$screenshot_dir" && pwd)
 log_dir=$(cd "$log_dir" && pwd)
+
 # Honor MOTIF_DEMO_SCREENSHOT_RESULT_FILE if the caller set it; otherwise
 # default to the now-absolute log_dir. Don't unconditionally clobber.
 result_file=${MOTIF_DEMO_SCREENSHOT_RESULT_FILE:-"$log_dir/results.tsv"}
@@ -334,6 +335,7 @@ EOF
                 -todoFile "$todo_file"
             ;;
         programs/hellomotifi18n/helloint)
+
             # Mirror scripts/validate-motif-demos.sh: Mrm's XtResolvePathname
             # expands %L from LANG to pick a uid/ locale subdir. The demo ships
             # C/english/french/hebrew/japan/japanese/swedish; a host LANG like

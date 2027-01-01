@@ -21,6 +21,7 @@ static int comments = 1;
 //                           2D   Rectangle    3D   CubeMap  Stream
 const char *texvecsize[] = {"vec4", "vec2", "vec2", "vec3", "vec2"};
 const char *texxyzsize[] = {"stpq", "st", "st", "stp", "st"};
+
 //                          2D              Rectangle      3D          CubeMap
 //                          Stream
 const char *texname[] = {
@@ -192,7 +193,6 @@ const char *const *fpe_VertexShader(shaderconv_need_t *need, fpe_state_t *state)
     int fogmode = state->fogmode;
     int color_material = state->color_material && lighting;
     int point = state->point;
-    int pointsprite = state->pointsprite;
     int headers = 0;
     int planes = state->plane;
     char buff[1024];
@@ -441,11 +441,11 @@ const char *const *fpe_VertexShader(shaderconv_need_t *need, fpe_state_t *state)
         if (is_default && need) {
             ShadAppend("vec4 Color;\n");
             if (twosided)
-                ShadAppend("vec4 BackColor\n");
+                ShadAppend("vec4 BackColor;\n");
             if (secondary)
-                ShadAppend("vec4 SecColor\n;");
+                ShadAppend("vec4 SecColor;\n");
             if (secondary && twosided)
-                ShadAppend("vec4 SecBackColor\n");
+                ShadAppend("vec4 SecBackColor;\n");
         }
         // material emission
         char fm_emission[60], fm_ambient[60], fm_diffuse[60], fm_specular[60];
@@ -935,30 +935,35 @@ const char *const *fpe_VertexShader(shaderconv_need_t *need, fpe_state_t *state)
         shad = gl4es_inplace_insert(gl4es_getline(shad, normal_line + headers),
                                     buff, shad, &shad_cap);
     }
-    buff[0] = '\0';
+
+    // Up to 9 uniform lines per unit (4 object planes, 4 eye planes, one
+    // adjust), each under 40 bytes: too much for the 1024-byte buff when many
+    // units use texgen.
+    char uniforms[MAX_TEX * 9 * 40];
+    uniforms[0] = '\0';
     for (int i = 0; i < MAX_TEX; i++) {
         char tmp[100];
         for (int j = 0; j < 4; j++) {
             if (need_objplane[i][j]) {
                 sprintf(tmp, "uniform vec4 _gl4es_ObjectPlane%c_%d;\n",
                         texcoordNAME[j], i);
-                strcat(buff, tmp);
+                strcat(uniforms, tmp);
             }
             if (need_eyeplane[i][j]) {
                 sprintf(tmp, "uniform vec4 _gl4es_EyePlane%c_%d;\n",
                         texcoordNAME[j], i);
-                strcat(buff, tmp);
+                strcat(uniforms, tmp);
             }
         }
         if (need_adjust[i]) {
             sprintf(tmp, "uniform vec2 _gl4es_TexAdjust_%d;\n", i);
-            strcat(buff, tmp);
+            strcat(uniforms, tmp);
         }
     }
-    if (buff[0] != '\0') {
-        shad = gl4es_inplace_insert(gl4es_getline(shad, headers), buff, shad,
-                                    &shad_cap);
-        headers += gl4es_countline(buff);
+    if (uniforms[0] != '\0') {
+        shad = gl4es_inplace_insert(gl4es_getline(shad, headers), uniforms,
+                                    shad, &shad_cap);
+        headers += gl4es_countline(uniforms);
     }
     if (fog) {
         if (comments) {
@@ -2006,9 +2011,9 @@ const char *const *fpe_CustomVertexShader(const char *initial,
 
     int color = default_fragment ? (strstr(initial, "_gl4es_Color") ? 0 : 1)
                                  : 0;  // need to add a simple color variant?
-    if (default_fragment)
-        printf("fpe_CustomVertexShader(%p, %p, %d)\n%s\ncolor=%d\n", initial,
-               state, default_fragment, initial, color);
+    DBG(if (default_fragment)
+            printf("fpe_CustomVertexShader(%p, %p, %d)\n%s\ncolor=%d\n",
+                   initial, state, default_fragment, initial, color);)
     // add some uniform and varying
     if (planes) {
         for (int i = 0; i < hardext.maxplanes; i++) {

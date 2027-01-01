@@ -556,6 +556,7 @@ int XCloseDisplay(Display *display)
      * process-global displayLock monitor.
      */
     FreeDisplayLock(display);
+    Xfree(display->free_funcs);
     free(display);
     return 0;
 }
@@ -740,8 +741,8 @@ Display *XOpenDisplay(_Xconst char *display_name)
 
         /* On macOS, SDL3 opens the accents menu for a held letter and makes no
          * text for its repeats. X autorepeats, and a context types a letter
-         * from its text alone, so ask for the repeats. Named literal: older
-         * SDL has no macro for it.
+         * from its text alone, so ask for the repeats. Named literal: older SDL
+         * has no macro for it.
          */
         SDL_SetHint("SDL_MAC_PRESS_AND_HOLD", "0");
 

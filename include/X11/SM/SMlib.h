@@ -5,7 +5,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* libXt's generated Shell.h unconditionally includes this header even when
+/*
+ * libXt's generated Shell.h unconditionally includes this header even when
  * session management is compiled out via XT_NO_SM. ShellP.h also declares a
  * SmcConn slot in the WidgetClass record so the struct layout stays
  * binary-compatible. libx11-compat ships no libSM and runs in a single process

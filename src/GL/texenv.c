@@ -329,6 +329,7 @@ void APIENTRY_GL4ES gl4es_glTexEnvf(GLenum target, GLenum pname, GLfloat param)
                     case GL_SECONDARY_COLOR_ATIX:
                         state = FPE_SRC_SECONDARY_COLOR;
                         break;
+
                         // case GL_TEXTUTRE_OUTPUT: unknown, so fall back to
                         // texture...
                     }

@@ -67,13 +67,15 @@ ifeq ($(SDL_BACKEND),sdl3)
 
 # Native SDL3 leg. The pkg-config modules are sdl3 and sdl3-ttf.
 SDL3_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl3 2>/dev/null)
-SDL3_LIBS := $(shell $(PKG_CONFIG) --libs sdl3 2>/dev/null)
 SDL3_TTF_CFLAGS := $(shell $(PKG_CONFIG) --cflags sdl3-ttf 2>/dev/null)
-SDL3_TTF_LIBS := $(shell $(PKG_CONFIG) --libs sdl3-ttf 2>/dev/null)
 SDL3_LIBDIR := $(shell $(PKG_CONFIG) --variable=libdir sdl3 2>/dev/null)
 
 SDL_CPPFLAGS := $(SDL3_CFLAGS) $(SDL3_TTF_CFLAGS) -DLIBX11_COMPAT_SDL3
-SDL_COMPAT_LIBS := $(SDL3_LIBS) $(SDL3_TTF_LIBS)
+# Query both modules in one pkg-config call: sdl3-ttf's Libs already carry
+# sdl3's -L/-rpath/-lSDL3, and concatenating the two separate answers made ld64
+# warn "ignoring duplicate libraries: -lSDL3" and "duplicate -rpath" on every
+# link. A joint query deduplicates them and keeps -lSDL3_ttf ahead of -lSDL3.
+SDL_COMPAT_LIBS := $(shell $(PKG_CONFIG) --libs sdl3-ttf sdl3 2>/dev/null)
 SDL_RUNTIME_LIBDIR := $(SDL3_LIBDIR)
 SDL_USE_WRAPPER := 0
 
