@@ -1930,39 +1930,6 @@ static Bool enqueuePutBackExpose(Display *display, Window window)
     return enqueuePutBackEvent(owner, &event, False, False);
 }
 
-static void fillCrossingEvent(Display *display,
-                              XCrossingEvent *event,
-                              Window window,
-                              int type,
-                              int mode,
-                              int detail,
-                              unsigned int state)
-{
-    memset(event, 0, sizeof(*event));
-    event->type = type;
-    event->serial = currentEventSerial();
-    event->send_event = False;
-    event->display = display;
-    event->root = SCREEN_WINDOW;
-    event->window = window;
-    event->subwindow = None;
-    event->time = CurrentTime;
-    SDL_GetMouseState(&event->x_root, &event->y_root);
-    event->x = event->x_root;
-    event->y = event->y_root;
-    if (window != SCREEN_WINDOW && IS_TYPE(window, WINDOW)) {
-        translateWindowPoint(SCREEN_WINDOW, window, event->x_root,
-                             event->y_root, &event->x, &event->y);
-        event->subwindow =
-            getDirectChildContainingPoint(window, event->x, event->y);
-    }
-    event->mode = mode;
-    event->detail = detail;
-    event->same_screen = True;
-    event->focus = getKeyboardFocus() == window;
-    event->state = state;
-}
-
 static void fillCrossingEventAt(Display *display,
                                 XCrossingEvent *event,
                                 Window window,
@@ -1974,7 +1941,14 @@ static void fillCrossingEventAt(Display *display,
                                 int rootY,
                                 Time time)
 {
-    fillCrossingEvent(display, event, window, type, mode, detail, state);
+    memset(event, 0, sizeof(*event));
+    event->type = type;
+    event->serial = currentEventSerial();
+    event->send_event = False;
+    event->display = display;
+    event->root = SCREEN_WINDOW;
+    event->window = window;
+    event->subwindow = None;
     event->time = time;
     event->x_root = rootX;
     event->y_root = rootY;
@@ -1986,6 +1960,26 @@ static void fillCrossingEventAt(Display *display,
         event->subwindow =
             getDirectChildContainingPoint(window, event->x, event->y);
     }
+    event->mode = mode;
+    event->detail = detail;
+    event->same_screen = True;
+    event->focus = getKeyboardFocus() == window;
+    event->state = state;
+}
+
+/* A crossing with no event behind it takes the pointer's current position. */
+static void fillCrossingEvent(Display *display,
+                              XCrossingEvent *event,
+                              Window window,
+                              int type,
+                              int mode,
+                              int detail,
+                              unsigned int state)
+{
+    int rootX = 0, rootY = 0;
+    SDL_GetMouseState(&rootX, &rootY);
+    fillCrossingEventAt(display, event, window, type, mode, detail, state,
+                        rootX, rootY, CurrentTime);
 }
 
 static void translateRootPointToWindow(Display *display,
@@ -2264,6 +2258,31 @@ static Window selectPointerEventWindow(Display *display,
     return eventWindow;
 }
 
+/* Fill the window-relative fields for a pointer event forced to target (a grab
+ * window or the implicit button grab): the point in target's space and the
+ * direct child of target on the way to deepest, or the one under the point when
+ * deepest lies outside target.
+ */
+static void deliverPointerTo(Display *display,
+                             Window root,
+                             int rootX,
+                             int rootY,
+                             Window target,
+                             Window deepest,
+                             Window *subwindowReturn,
+                             int *eventXReturn,
+                             int *eventYReturn)
+{
+    translateRootPointToWindow(display, root, target, rootX, rootY,
+                               eventXReturn, eventYReturn);
+    if (!subwindowReturn)
+        return;
+    *subwindowReturn = directChildFromDeepest(target, deepest);
+    if (*subwindowReturn == None)
+        *subwindowReturn =
+            getDirectChildContainingPoint(target, *eventXReturn, *eventYReturn);
+}
+
 static Bool routePointerGrabEvent(Display *display,
                                   Window root,
                                   int rootX,
@@ -2293,14 +2312,8 @@ static Bool routePointerGrabEvent(Display *display,
         return True;
 
     *eventWindow = grabWindow;
-    translateRootPointToWindow(display, root, grabWindow, rootX, rootY,
-                               eventXReturn, eventYReturn);
-    if (subwindowReturn) {
-        *subwindowReturn = directChildFromDeepest(grabWindow, deepest);
-        if (*subwindowReturn == None)
-            *subwindowReturn = getDirectChildContainingPoint(
-                grabWindow, *eventXReturn, *eventYReturn);
-    }
+    deliverPointerTo(display, root, rootX, rootY, grabWindow, deepest,
+                     subwindowReturn, eventXReturn, eventYReturn);
     return True;
 }
 
@@ -4228,15 +4241,11 @@ static Bool convertMouseButtonEvent(Display *display,
         if (type == ButtonRelease && activePointerSnapshot != None &&
             windowSelectsAny(activePointerSnapshot, buttonMask)) {
             eventWindow = activePointerSnapshot;
-            translateRootPointToWindow(display, xEvent->xbutton.root,
-                                       eventWindow, xEvent->xbutton.x_root,
-                                       xEvent->xbutton.y_root,
-                                       &xEvent->xbutton.x, &xEvent->xbutton.y);
-            xEvent->xbutton.subwindow =
-                directChildFromDeepest(eventWindow, buttonHit.deepest);
-            if (xEvent->xbutton.subwindow == None)
-                xEvent->xbutton.subwindow = getDirectChildContainingPoint(
-                    eventWindow, xEvent->xbutton.x, xEvent->xbutton.y);
+            deliverPointerTo(display, xEvent->xbutton.root,
+                             xEvent->xbutton.x_root, xEvent->xbutton.y_root,
+                             eventWindow, buttonHit.deepest,
+                             &xEvent->xbutton.subwindow, &xEvent->xbutton.x,
+                             &xEvent->xbutton.y);
         } else {
             eventWindow = selectPointerEventWindow(
                 display, xEvent->xbutton.root, xEvent->xbutton.x_root,
@@ -4295,8 +4304,9 @@ static Bool convertMouseButtonEvent(Display *display,
  * Every key the client gets, a key from the host, a key XTest injects or the
  * key that types a commit, goes through here, so a grab, an explicit focus or a
  * child under the pointer treats all alike. The caller has filled the standard
- * values and
- * root, state and keycode. Returns False when no window takes the key.
+ * values and root, state and keycode.
+ *
+ * Returns False when no window takes the key.
  */
 static Bool routeKeyEvent(Display *display,
                           XEvent *xEvent,
@@ -4639,15 +4649,11 @@ static Bool convertMouseMotionEvent(Display *display,
         unlockActivePointerWindow();
         if (snapshot != None && windowSelectsAny(snapshot, motionMask)) {
             eventWindow = snapshot;
-            translateRootPointToWindow(display, xEvent->xmotion.root,
-                                       eventWindow, xEvent->xmotion.x_root,
-                                       xEvent->xmotion.y_root,
-                                       &xEvent->xmotion.x, &xEvent->xmotion.y);
-            xEvent->xmotion.subwindow =
-                directChildFromDeepest(eventWindow, motionHit.deepest);
-            if (xEvent->xmotion.subwindow == None)
-                xEvent->xmotion.subwindow = getDirectChildContainingPoint(
-                    eventWindow, xEvent->xmotion.x, xEvent->xmotion.y);
+            deliverPointerTo(display, xEvent->xmotion.root,
+                             xEvent->xmotion.x_root, xEvent->xmotion.y_root,
+                             eventWindow, motionHit.deepest,
+                             &xEvent->xmotion.subwindow, &xEvent->xmotion.x,
+                             &xEvent->xmotion.y);
         } else {
             eventWindow = selectPointerEventWindow(
                 display, xEvent->xmotion.root, xEvent->xmotion.x_root,
@@ -5315,6 +5321,66 @@ int convertEventBehind(Display *display,
     return result;
 }
 
+/* Bytes an internal event of each core type carries. Senders allocate only the
+ * per-type struct, so copying a whole XEvent would read past the end; a zero
+ * entry marks a type no sender queues.
+ */
+static const size_t internalEventSize[LASTEvent] = {
+    [KeyPress] = sizeof(XKeyEvent),
+    [KeyRelease] = sizeof(XKeyEvent),
+    [ButtonPress] = sizeof(XButtonEvent),
+    [ButtonRelease] = sizeof(XButtonEvent),
+    [MotionNotify] = sizeof(XMotionEvent),
+    [EnterNotify] = sizeof(XCrossingEvent),
+    [LeaveNotify] = sizeof(XCrossingEvent),
+    [FocusIn] = sizeof(XFocusChangeEvent),
+    [FocusOut] = sizeof(XFocusChangeEvent),
+    [KeymapNotify] = sizeof(XKeymapEvent),
+    [Expose] = sizeof(XExposeEvent),
+    [GraphicsExpose] = sizeof(XGraphicsExposeEvent),
+    [NoExpose] = sizeof(XNoExposeEvent),
+    [VisibilityNotify] = sizeof(XVisibilityEvent),
+    [CreateNotify] = sizeof(XCreateWindowEvent),
+    [DestroyNotify] = sizeof(XDestroyWindowEvent),
+    [UnmapNotify] = sizeof(XUnmapEvent),
+    [MapNotify] = sizeof(XMapEvent),
+    [MapRequest] = sizeof(XMapRequestEvent),
+    [ReparentNotify] = sizeof(XReparentEvent),
+    [ConfigureNotify] = sizeof(XConfigureEvent),
+    [ConfigureRequest] = sizeof(XConfigureRequestEvent),
+    [GravityNotify] = sizeof(XGravityEvent),
+    [ResizeRequest] = sizeof(XResizeRequestEvent),
+    [CirculateNotify] = sizeof(XCirculateEvent),
+    [CirculateRequest] = sizeof(XCirculateRequestEvent),
+    [PropertyNotify] = sizeof(XPropertyEvent),
+    [SelectionClear] = sizeof(XSelectionClearEvent),
+    [SelectionRequest] = sizeof(XSelectionRequestEvent),
+    [SelectionNotify] = sizeof(XSelectionEvent),
+    [ColormapNotify] = sizeof(XColormapEvent),
+    [ClientMessage] = sizeof(XClientMessageEvent),
+    [MappingNotify] = sizeof(XMappingEvent),
+};
+
+/* Extension events (e.g. ShmCompletion) have a type at or past LASTEvent.
+ * Contract: callers that enqueue one MUST allocate the full XEvent union, not
+ * just the per-type struct, or this copy reads past the end. See src/xshm.c
+ * XShmPutImage for the only current caller.
+ */
+static void copyInternalEvent(XEvent *xEvent, const XAnyEvent *allocEvent)
+{
+    int type = allocEvent->type;
+    if (type >= LASTEvent) {
+        memcpy(xEvent, allocEvent, sizeof(XEvent));
+        return;
+    }
+    size_t size = type >= 0 ? internalEventSize[type] : 0;
+    if (!size) {
+        LOG("convertEvent: dropping unknown INTERNAL event type %d\n", type);
+        return;
+    }
+    memcpy(xEvent, allocEvent, size);
+}
+
 static int convertSdlEvent(Display *display,
                            SDL_Event *sdlEvent,
                            XEvent *xEvent,
@@ -5422,54 +5488,18 @@ static int convertSdlEvent(Display *display,
                 triggerIOError(display);
         }
         return -1;
-    case SDL_APP_TERMINATING: /**< The application is being terminated by
-                                 the OS Called on iOS in
-                                 applicationWillTerminate() Called on
-                                 Android in onDestroy()
-                            */
-        LOG("SDL_APP_TERMINATING\n");
-        return -1;
-    case SDL_APP_LOWMEMORY: /**< The application is low on memory, free
-                               memory if possible. Called on iOS in
-                               applicationDidReceiveMemoryWarning() Called
-                               on Android in onLowMemory()
-                            */
-        LOG("SDL_APP_LOWMEMORY\n");
-        return -1;
-    case SDL_APP_WILLENTERBACKGROUND: /**< The application is about to enter
-                                 the background Called on iOS in
-                                 applicationWillResignActive() Called on
-                                 Android in onPause()
-                            */
-        LOG("SDL_APP_WILLENTERBACKGROUND\n");
-        return -1;
-    case SDL_APP_DIDENTERBACKGROUND: /**< The application did enter the
-                                 background and may not get CPU for some
-                                 time Called on iOS in
-                                 applicationDidEnterBackground() Called on
-                                 Android in onPause()
-                            */
-        LOG("SDL_APP_DIDENTERBACKGROUND\n");
-        return -1;
-    case SDL_APP_WILLENTERFOREGROUND: /**< The application is about to enter
-                                 the foreground Called on iOS in
-                                 applicationWillEnterForeground() Called on
-                                 Android in onResume()
-                            */
-        LOG("SDL_APP_WILLENTERFOREGROUND\n");
-        return -1;
-    case SDL_APP_DIDENTERFOREGROUND: /**< The application is now interactive
-                                 Called on iOS in
-                                 applicationDidBecomeActive() Called on
-                                 Android in onResume()
-                            */
-        LOG("SDL_APP_DIDENTERFOREGROUND\n");
-        return -1;
+    /* Host lifecycle notices have no X11 counterpart. */
+    case SDL_APP_TERMINATING:
+    case SDL_APP_LOWMEMORY:
+    case SDL_APP_WILLENTERBACKGROUND:
+    case SDL_APP_DIDENTERBACKGROUND:
+    case SDL_APP_WILLENTERFOREGROUND:
+    case SDL_APP_DIDENTERFOREGROUND:
 #ifndef LIBX11_COMPAT_SDL3
-    case SDL_SYSWMEVENT: /**< System specific event */
-        LOG("SDL_SYSWMEVENT\n");
-        return -1;
+    case SDL_SYSWMEVENT:
 #endif
+        LOG("convertEvent: ignoring SDL app event 0x%x\n", sdlEvent->type);
+        return -1;
     case SDL_TEXTEDITING: /**< Keyboard text editing (composition) */
         LOG("SDL_TEXTEDITING\n");
         clearTransientCommitState();
@@ -5497,92 +5527,34 @@ static int convertSdlEvent(Display *display,
     case SDL_MOUSEWHEEL: /**< Mouse wheel motion */
         convertMouseWheelEvent(display, sdlEvent, xEvent, sendEvent, serial);
         return -1;
-    case SDL_JOYAXISMOTION: /**< Joystick axis motion */
-        LOG("SDL_JOYAXISMOTION\n");
-        return -1;
-    case SDL_JOYBALLMOTION: /**< Joystick trackball motion */
-        LOG("SDL_JOYBALLMOTION\n");
-        return -1;
-    case SDL_JOYHATMOTION: /**< Joystick hat position change */
-        LOG("SDL_JOYHATMOTION\n");
-        return -1;
-    case SDL_JOYBUTTONDOWN: /**< Joystick button pressed */
-        LOG("SDL_JOYBUTTONDOWN\n");
-        return -1;
-    case SDL_JOYBUTTONUP: /**< Joystick button released */
-        LOG("SDL_JOYBUTTONUP\n");
-        return -1;
-    case SDL_JOYDEVICEADDED: /**< A new joystick has been inserted into the
-                                system
-                                */
-        LOG("SDL_JOYDEVICEADDED\n");
-        return -1;
-    case SDL_JOYDEVICEREMOVED: /**< An opened joystick has been removed */
-        LOG("SDL_JOYDEVICEREMOVED\n");
-        return -1;
-    case SDL_CONTROLLERAXISMOTION: /**< Game controller axis motion */
-        LOG("SDL_CONTROLLERAXISMOTION\n");
-        return -1;
-    case SDL_CONTROLLERBUTTONDOWN: /**< Game controller button pressed */
-        LOG("SDL_CONTROLLERBUTTONDOWN\n");
-        return -1;
-    case SDL_CONTROLLERBUTTONUP: /**< Game controller button released */
-        LOG("SDL_CONTROLLERBUTTONUP\n");
-        return -1;
-    case SDL_CONTROLLERDEVICEADDED: /**< A new Game controller has been
-                                       inserted into the system
-                                       */
-        LOG("SDL_CONTROLLERDEVICEADDED\n");
-        return -1;
-    case SDL_CONTROLLERDEVICEREMOVED: /**< An opened Game controller has
-                                         been removed
-                                         */
-        LOG("SDL_CONTROLLERDEVICEREMOVED\n");
-        return -1;
-    case SDL_CONTROLLERDEVICEREMAPPED: /**< The controller mapping was
-                                        * updated
-                                        */
-        LOG("SDL_CONTROLLERDEVICEREMAPPED\n");
-        return -1;
-    case SDL_FINGERDOWN:  // Should not happen
-        LOG("FINGER BUTTONDOWN\n");
-        return -1;
-        type = ButtonPress;
-    case SDL_FINGERUP:  // Should not happen
-        LOG("SDL_FINGERUP\n");
-        return -1;
-        if (sdlEvent->type == SDL_FINGERUP)
-            type = ButtonRelease;
-        FILL_STANDARD_VALUES(xbutton);
-        eventWindow = SCREEN_WINDOW;
-        xEvent->xbutton.root = eventWindow;
-        xEvent->xbutton.window =
-            xEvent->xbutton.root;  // The event window is always the SDL Window.
-        xEvent->xbutton.subwindow = None;
-        xEvent->xbutton.time = XC_EVENT_TIME_MS(sdlEvent->tfinger.timestamp);
-        xEvent->xbutton.x = sdlEvent->tfinger.x;
-        xEvent->xbutton.y = sdlEvent->tfinger.y;
-        xEvent->xbutton.x_root =
-            xEvent->xbutton.x;  // Because root and window are the same.
-        xEvent->xbutton.y_root = xEvent->xbutton.y;
-        xEvent->xbutton.state = convertModifierState(SDL_GetModState());
-        xEvent->xbutton.button = Button1;
-        xEvent->xbutton.same_screen = True;
-        break;
-    case SDL_FINGERMOTION:  // Should not happen
-        LOG("SDL_FINGERMOTION\n");
-        return -1;
+
+    /* Joystick, controller, touch and gesture input never becomes a core device
+     * event: the library does not open those devices, and SDL already
+     * synthesizes mouse events from touches.
+     */
+    case SDL_JOYAXISMOTION:
+    case SDL_JOYBALLMOTION:
+    case SDL_JOYHATMOTION:
+    case SDL_JOYBUTTONDOWN:
+    case SDL_JOYBUTTONUP:
+    case SDL_JOYDEVICEADDED:
+    case SDL_JOYDEVICEREMOVED:
+    case SDL_CONTROLLERAXISMOTION:
+    case SDL_CONTROLLERBUTTONDOWN:
+    case SDL_CONTROLLERBUTTONUP:
+    case SDL_CONTROLLERDEVICEADDED:
+    case SDL_CONTROLLERDEVICEREMOVED:
+    case SDL_CONTROLLERDEVICEREMAPPED:
+    case SDL_FINGERDOWN:
+    case SDL_FINGERUP:
+    case SDL_FINGERMOTION:
 #ifndef LIBX11_COMPAT_SDL3
     case SDL_DOLLARGESTURE:
-        LOG("SDL_DOLLARGESTURE\n");
-        return -1;
     case SDL_DOLLARRECORD:
-        LOG("SDL_DOLLARRECORD\n");
-        return -1;
     case SDL_MULTIGESTURE:
-        LOG("SDL_MULTIGESTURE\n");
-        return -1;
 #endif
+        LOG("convertEvent: ignoring SDL input event 0x%x\n", sdlEvent->type);
+        return -1;
     case SDL_CLIPBOARDUPDATE: /**< The clipboard changed */
         LOG("SDL_CLIPBOARDUPDATE\n");
         clipboardHandleExternalUpdate(display);
@@ -5591,12 +5563,8 @@ static int convertSdlEvent(Display *display,
         LOG("SDL_DROPFILE\n");
         return -1;
     case SDL_RENDER_TARGETS_RESET:
-        LOG("SDL_RENDER_TARGETS_RESET\n");
-        updateWindowRenderTargets(display);
-        enqueueResetExposures(display);
-        return -1;
     case SDL_RENDER_DEVICE_RESET:
-        LOG("SDL_RENDER_DEVICE_RESET\n");
+        LOG("SDL render reset 0x%x\n", sdlEvent->type);
         updateWindowRenderTargets(display);
         enqueueResetExposures(display);
         return -1;
@@ -5698,8 +5666,7 @@ static int convertSdlEvent(Display *display,
                 addressee = allocEvent->display;
                 type = allocEvent->type;
                 sendEvent = allocEvent->send_event;
-                /* Serials count the addressee's requests, not the drainer's.
-                 */
+                /* Serials count the addressee's requests, not the drainer's. */
                 serial = atomicLoadRequest(
                     isTrackedDisplay(addressee) ? addressee : display);
                 allocEvent->serial = serial;
@@ -5709,137 +5676,7 @@ static int convertSdlEvent(Display *display,
                         free(allocEvent);
                     return -1;
                 }
-                switch (type) {
-                case KeyRelease:
-                case KeyPress:
-                    memcpy(&xEvent->xkey, allocEvent, sizeof(XKeyEvent));
-                    break;
-                case ButtonPress:
-                case ButtonRelease:
-                    memcpy(&xEvent->xbutton, allocEvent, sizeof(XButtonEvent));
-                    break;
-                case MotionNotify:
-                    memcpy(&xEvent->xmotion, allocEvent, sizeof(XMotionEvent));
-                    break;
-                case EnterNotify:
-                case LeaveNotify:
-                    memcpy(&xEvent->xcrossing, allocEvent,
-                           sizeof(XCrossingEvent));
-                    break;
-                case FocusIn:
-                case FocusOut:
-                    memcpy(&xEvent->xfocus, allocEvent,
-                           sizeof(XFocusChangeEvent));
-                    break;
-                case Expose:
-                    memcpy(&xEvent->xexpose, allocEvent, sizeof(XExposeEvent));
-                    break;
-                case KeymapNotify:
-                    memcpy(&xEvent->xkeymap, allocEvent, sizeof(XKeymapEvent));
-                    break;
-                case GraphicsExpose:
-                    memcpy(&xEvent->xgraphicsexpose, allocEvent,
-                           sizeof(XGraphicsExposeEvent));
-                    break;
-                case NoExpose:
-                    memcpy(&xEvent->xnoexpose, allocEvent,
-                           sizeof(XNoExposeEvent));
-                    break;
-                case VisibilityNotify:
-                    memcpy(&xEvent->xvisibility, allocEvent,
-                           sizeof(XVisibilityEvent));
-                    break;
-                case CreateNotify:
-                    memcpy(&xEvent->xcreatewindow, allocEvent,
-                           sizeof(XCreateWindowEvent));
-                    break;
-                case DestroyNotify:
-                    memcpy(&xEvent->xdestroywindow, allocEvent,
-                           sizeof(XDestroyWindowEvent));
-                    break;
-                case UnmapNotify:
-                    memcpy(&xEvent->xunmap, allocEvent, sizeof(XUnmapEvent));
-                    break;
-                case MapNotify:
-                    memcpy(&xEvent->xmap, allocEvent, sizeof(XMapEvent));
-                    break;
-                case MapRequest:
-                    memcpy(&xEvent->xmaprequest, allocEvent,
-                           sizeof(XMapRequestEvent));
-                    break;
-                case ReparentNotify:
-                    memcpy(&xEvent->xreparent, allocEvent,
-                           sizeof(XReparentEvent));
-                    break;
-                case ConfigureNotify:
-                    memcpy(&xEvent->xconfigure, allocEvent,
-                           sizeof(XConfigureEvent));
-                    break;
-                case ConfigureRequest:
-                    memcpy(&xEvent->xconfigurerequest, allocEvent,
-                           sizeof(XConfigureRequestEvent));
-                    break;
-                case GravityNotify:
-                    memcpy(&xEvent->xgravity, allocEvent,
-                           sizeof(XGravityEvent));
-                    break;
-                case ResizeRequest:
-                    memcpy(&xEvent->xresizerequest, allocEvent,
-                           sizeof(XResizeRequestEvent));
-                    break;
-                case CirculateNotify:
-                    memcpy(&xEvent->xcirculate, allocEvent,
-                           sizeof(XCirculateEvent));
-                    break;
-                case CirculateRequest:
-                    memcpy(&xEvent->xcirculaterequest, allocEvent,
-                           sizeof(XCirculateRequestEvent));
-                    break;
-                case PropertyNotify:
-                    memcpy(&xEvent->xproperty, allocEvent,
-                           sizeof(XPropertyEvent));
-                    break;
-                case SelectionClear:
-                    memcpy(&xEvent->xselectionclear, allocEvent,
-                           sizeof(XSelectionClearEvent));
-                    break;
-                case SelectionRequest:
-                    memcpy(&xEvent->xselectionrequest, allocEvent,
-                           sizeof(XSelectionRequestEvent));
-                    break;
-                case SelectionNotify:
-                    memcpy(&xEvent->xselection, allocEvent,
-                           sizeof(XSelectionEvent));
-                    break;
-                case ColormapNotify:
-                    memcpy(&xEvent->xcolormap, allocEvent,
-                           sizeof(XColormapEvent));
-                    break;
-                case ClientMessage:
-                    memcpy(&xEvent->xclient, allocEvent,
-                           sizeof(XClientMessageEvent));
-                    break;
-                case MappingNotify:
-                    memcpy(&xEvent->xmapping, allocEvent,
-                           sizeof(XMappingEvent));
-                    break;
-                default:
-                    /* Extension events (e.g. ShmCompletion) come through here.
-                     * Contract: callers that enqueue an extension event MUST
-                     * allocate the full XEvent union, not just the per-type
-                     * struct -- otherwise this memcpy reads past the end. See
-                     * src/xshm.c XShmPutImage for the only current caller.
-                     */
-                    if (*((int *) allocEvent) >= LASTEvent) {
-                        memcpy(xEvent, allocEvent, sizeof(XEvent));
-                    } else {
-                        LOG("convertEvent: dropping unknown INTERNAL event "
-                            "type "
-                            "%d\n",
-                            *((int *) allocEvent));
-                    }
-                    break;
-                }
+                copyInternalEvent(xEvent, allocEvent);
                 if (freeInternalEvents)
                     free(allocEvent);
                 break;
@@ -6449,15 +6286,15 @@ static Bool enqueueAlias(Display *display,
  */
 typedef enum { FANOUT_FAIL, FANOUT_CONSUMED, FANOUT_KEEP } FanoutResult;
 
-static FanoutResult fanOutNotify(Display *display,
-                                 void *event,
-                                 size_t size,
-                                 size_t eventFieldOffset,
-                                 Window self,
-                                 Bool wantParent,
-                                 Bool wantSelf)
+static FanoutResult fanOutNotifyTo(Display *display,
+                                   void *event,
+                                   size_t size,
+                                   size_t eventFieldOffset,
+                                   Window self,
+                                   Window parent,
+                                   Bool wantParent,
+                                   Bool wantSelf)
 {
-    Window parent = GET_PARENT(self);
     if (wantParent && wantSelf) {
         if (!enqueueAlias(display, event, size, eventFieldOffset, parent)) {
             free(event);
@@ -6475,6 +6312,19 @@ static FanoutResult fanOutNotify(Display *display,
     return FANOUT_KEEP;
 }
 
+static FanoutResult fanOutNotify(Display *display,
+                                 void *event,
+                                 size_t size,
+                                 size_t eventFieldOffset,
+                                 Window self,
+                                 Bool wantParent,
+                                 Bool wantSelf)
+{
+    return fanOutNotifyTo(display, event, size, eventFieldOffset, self,
+                          GET_PARENT(self), wantParent, wantSelf);
+}
+
+/* The window already hangs off its new parent, so the old one is named. */
 Bool postReparentUnmapNotify(Display *display,
                              Window eventWindow,
                              Window oldParent)
@@ -6493,22 +6343,11 @@ Bool postReparentUnmapNotify(Display *display,
     event->window = eventWindow;
     event->from_configure = False;
 
-    if (wantParent && wantSelf) {
-        if (!enqueueAlias(display, event, sizeof(*event),
-                          offsetof(XUnmapEvent, event), oldParent)) {
-            free(event);
-            return False;
-        }
-    } else if (wantParent) {
-        event->event = oldParent;
-        if (!enqueueEvent(display, oldParent, event)) {
-            free(event);
-            return False;
-        }
-        return True;
-    }
-
-    event->event = eventWindow;
+    FanoutResult r = fanOutNotifyTo(display, event, sizeof(*event),
+                                    offsetof(XUnmapEvent, event), eventWindow,
+                                    oldParent, wantParent, wantSelf);
+    if (r != FANOUT_KEEP)
+        return r == FANOUT_CONSUMED;
     if (!enqueueEvent(display, eventWindow, event)) {
         free(event);
         return False;
