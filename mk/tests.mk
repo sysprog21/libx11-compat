@@ -142,6 +142,7 @@ $(eval $(call raster_reference,wide-dashed-groups,probe-polygon-reference,-DPROB
 $(eval $(call raster_reference,wide-joins,probe-polygon-reference,-DPROBE_STROKES -DPROBE_WIDE_JOINS))
 $(eval $(call raster_reference,bitmap,test-bitmap-file))
 $(eval $(call raster_reference,tile-rops,probe-polygon-reference,-DPROBE_TILE_ROPS))
+$(eval $(call raster_reference,narrowing,probe-narrowing))
 $(eval $(call raster_reference,draw-gaps,probe-draw-gaps))
 $(eval $(call raster_reference,copy-source,probe-copy-source,,-lXext))
 $(eval $(call raster_reference,clip-mask,probe-clip-mask))

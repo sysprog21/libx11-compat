@@ -5676,6 +5676,12 @@ int XDrawLine(Display *display,
     GraphicContext *gContext = GET_GC(gc);
     if (!tileFillUsable(display, d, gc))
         return 0;
+
+    /* Coordinates travel as 16 bits, so the server sees them narrowed. */
+    x1 = (int16_t) x1;
+    y1 = (int16_t) y1;
+    x2 = (int16_t) x2;
+    y2 = (int16_t) y2;
     SDL_Rect damage = lineDamageRect(x1, y1, x2, y2, lineEndWidth(gContext));
     ShapeGuard sg;
     shapeGuardBegin(&sg, d, renderer, &damage);
@@ -5735,25 +5741,32 @@ int XDrawLines(Display *display,
         sdlPoints = heapPoints;
     }
 
-    /* CoordModePrevious accumulates relative deltas in int64 so a hostile delta
-     * sequence can't signed-overflow into bogus coordinates fed to
-     * polylineDamageRect; clampToInt saturates back to the SDL_Point int.
+    /* Points are 16 bits on the wire. A running sum of relative deltas wraps at
+     * 16 bits on the server's solid thin line path and is kept in full by its
+     * dashed and wide ones. The 64-bit sum cannot overflow however long the
+     * request is; clampToInt brings it back to an int.
      */
-    int64_t accX = points[0].x, accY = points[0].y;
+    GraphicContext *gContext = GET_GC(gc);
+    const Bool wrapSums =
+        gContext->lineWidth == 0 && gContext->lineStyle == LineSolid;
+    int64_t accX = (int16_t) points[0].x, accY = (int16_t) points[0].y;
     sdlPoints[0].x = clampToInt(accX);
     sdlPoints[0].y = clampToInt(accY);
     for (int i = 1; i < npoints; i++) {
         if (mode == CoordModePrevious) {
             accX += points[i].x;
             accY += points[i].y;
+            if (wrapSums) {
+                accX = (int16_t) accX;
+                accY = (int16_t) accY;
+            }
         } else {
-            accX = points[i].x;
-            accY = points[i].y;
+            accX = (int16_t) points[i].x;
+            accY = (int16_t) points[i].y;
         }
         sdlPoints[i].x = clampToInt(accX);
         sdlPoints[i].y = clampToInt(accY);
     }
-    GraphicContext *gContext = GET_GC(gc);
     if (!tileFillUsable(display, d, gc)) {
         free(heapPoints);
         return 0;
@@ -5908,6 +5921,12 @@ int XDrawRectangle(Display *display,
     if (!tileFillUsable(display, d, gc))
         return 0;
 
+    /* The origin travels as 16 bits and the size as unsigned 16. */
+    x = (int16_t) x;
+    y = (int16_t) y;
+    width = (uint16_t) width;
+    height = (uint16_t) height;
+
     /* Exact for a thin outline, so that it keeps the stamp of text beside it.
      */
     SDL_Rect damage = arcDamageRect(
@@ -5919,9 +5938,8 @@ int XDrawRectangle(Display *display,
         gContext->joinStyle == JoinMiter && (width != 0 || height != 0)) {
         ok = drawMiteredRectangle(renderer, d, gc, x, y, width, height);
     } else {
-        /* Clamped in 64 bits, as a width near UINT_MAX would wrap. */
-        int right = clampToInt((int64_t) x + width);
-        int bottom = clampToInt((int64_t) y + height);
+        int right = x + (int) width;
+        int bottom = y + (int) height;
         SDL_Point corners[] = {
             {x, y}, {right, y}, {right, bottom}, {x, bottom}, {x, y}};
         ok = strokePolyline(renderer, d, gc, corners, 5, True);

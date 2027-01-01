@@ -7,7 +7,11 @@
 #include "sdl-compat.h"
 
 typedef struct _GraphicContext {
+    /* The server draws with 16 bits of the width asked for, and Xlib hands back
+     * the whole of it.
+     */
     int lineWidth;
+    int lineWidthRequested;
     unsigned long foreground;
     unsigned long background;
     int fillStyle;

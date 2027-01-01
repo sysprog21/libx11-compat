@@ -4123,7 +4123,8 @@ static int test_fill_tiled_strokes(Display *display)
 
     /* An off-screen prefix must not change visible rasterization or dash phase.
      * These collinear segments differ by a multiple of the dash period before
-     * reaching the drawable, but the first exceeds 16 million steps.
+     * reaching the drawable, but the first runs 30 thousand steps off it, the
+     * most 16-bit coordinates allow.
      */
     clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
     clear_drawable(display, ref, refGc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
@@ -4136,7 +4137,7 @@ static int test_fill_tiled_strokes(Display *display)
     XSetDashes(display, refGc, 1, dashPattern, 2);
     XSetLineAttributes(display, gc, 0, LineOnOffDash, CapButt, JoinMiter);
     XSetLineAttributes(display, refGc, 0, LineOnOffDash, CapButt, JoinMiter);
-    XDrawLine(display, dest, gc, -20000000, -10000001, 20000000, 9999999);
+    XDrawLine(display, dest, gc, -30000, -15001, 30000, 14999);
     XDrawLine(display, ref, refGc, -100, -51, 100, 49);
     cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
                       ZPixmap);

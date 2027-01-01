@@ -85,6 +85,7 @@ GC libx11CompatCreateGCWithId(Display *display,
     gc->foreground = 0xFF000000;
     gc->background = 0xFFFFFFFF;
     gc->lineWidth = 0;
+    gc->lineWidthRequested = 0;
     gc->lineStyle = LineSolid;
     gc->capStyle = CapButt;
     gc->joinStyle = JoinMiter;
@@ -195,8 +196,10 @@ int XChangeGC(Display *display,
         XSetForeground(display, gc, values->foreground);
     if (HAS_VALUE(valuemask, GCBackground))
         graphicContext->background = values->background;
-    if (HAS_VALUE(valuemask, GCLineWidth))
-        graphicContext->lineWidth = values->line_width;
+    if (HAS_VALUE(valuemask, GCLineWidth)) {
+        graphicContext->lineWidthRequested = values->line_width;
+        graphicContext->lineWidth = (uint16_t) values->line_width;
+    }
     if (HAS_VALUE(valuemask, GCLineStyle))
         graphicContext->lineStyle = values->line_style;
     if (HAS_VALUE(valuemask, GCCapStyle))
@@ -343,7 +346,7 @@ Status XGetGCValues(Display *display,
     if (HAS_VALUE(valuemask, GCBackground))
         values_return->background = graphicContext->background;
     if (HAS_VALUE(valuemask, GCLineWidth))
-        values_return->line_width = graphicContext->lineWidth;
+        values_return->line_width = graphicContext->lineWidthRequested;
     if (HAS_VALUE(valuemask, GCLineStyle))
         values_return->line_style = graphicContext->lineStyle;
     if (HAS_VALUE(valuemask, GCCapStyle))
@@ -680,7 +683,8 @@ int XSetLineAttributes(Display *display,
 {
     (void) display;
     GraphicContext *g = GET_GC(gc);
-    g->lineWidth = linewidth;
+    g->lineWidthRequested = (int) linewidth;
+    g->lineWidth = (uint16_t) linewidth;
     g->lineStyle = linestyle;
     g->capStyle = capstyle;
     g->joinStyle = joinstyle;
