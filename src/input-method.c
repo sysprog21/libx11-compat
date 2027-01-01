@@ -838,19 +838,20 @@ static void askHostTextInput(const TextInputRequest *request)
 
 static CandidateArea candidateAreaOf(const _XIC *ic);
 
-/* The focused IC wants host text input. Text input that runs already is its
- * method's from now on, also while a move to another window waits, unless it is
- * abandoned: then the method starts after the keys that wait. What is wanted
- * and the request change under one lock, here and below, so that calls from two
- * threads leave both saying the same.
+/* The IC that its caller found focused wants host text input. Text input that
+ * runs already is its method's from now on, also while a move to another window
+ * waits, unless it is abandoned: then the method starts after the keys that
+ * wait. What is wanted and the request change under one lock, here and below,
+ * so that calls from two threads leave both saying the same. The caller passes
+ * the IC, because another thread can move the focus meanwhile.
  */
-static void askStartForFocusedIC(TextInputChange change)
+static void askStartForIC(XIC inputConnection, TextInputChange change)
 {
     TextInputRequest request = {
         .change = change,
-        .area = candidateAreaOf(GET_XIC_STRUCT(focusedInputConnection))};
+        .area = candidateAreaOf(GET_XIC_STRUCT(inputConnection))};
     pthread_mutex_lock(&hostTextInputLock);
-    XIM method = XIMOfIC(focusedInputConnection);
+    XIM method = XIMOfIC(inputConnection);
     wantedTextInput.focused = True;
     wantedTextInput.method = method;
     wantedTextInput.area = request.area;
@@ -1889,7 +1890,7 @@ static char *setICListValues(XIC inputConnection,
                  * stop the focused one's IME.
                  */
                 if (focusedInputConnection == inputConnection)
-                    askStartForFocusedIC(RESTART_ON_FOCUS);
+                    askStartForIC(inputConnection, RESTART_ON_FOCUS);
             }
             GET_XIC_STRUCT(inputConnection)->client = clientWindow;
             if (GET_XIC_STRUCT(inputConnection)->focus == None)
@@ -1958,7 +1959,7 @@ static char *setICValues(XIC inputConnection,
                  * making text for the IC's window.
                  */
                 if (focusedInputConnection == inputConnection)
-                    askStartForFocusedIC(RESTART_ON_FOCUS);
+                    askStartForIC(inputConnection, RESTART_ON_FOCUS);
             }
             GET_XIC_STRUCT(inputConnection)->client = clientWindow;
             if (GET_XIC_STRUCT(inputConnection)->focus == None)
@@ -2144,7 +2145,7 @@ void XSetICFocus(XIC inputConnection)
             discardPreedit(GET_XIC_STRUCT(previous));
     }
     focusedInputConnection = inputConnection;
-    askStartForFocusedIC(START_ON_FOCUS);
+    askStartForIC(inputConnection, START_ON_FOCUS);
 }
 
 char *XGetIMValues(XIM inputMethod, ...)
