@@ -7,6 +7,9 @@
 #   - sources.mk + common.mk: source enumeration + Q/V verbosity and
 #     reusable helpers (shared_lib_rpath_ldflags, etc.) before any
 #     fragment that needs them.
+#   - app-template.mk: fetch/stage/alias/differential helpers for the
+#     third-party app fragments; needs common.mk's Q and comma, and must
+#     precede every app fragment (xclock.mk onward) that calls it.
 #   - per-library fragments next; pkgconfig.mk consumes targets they
 #     define.
 #   - tests.mk and examples.mk consume LIBXT/LIBXPM/compat targets.
@@ -22,6 +25,7 @@ include mk/config.mk
 include mk/sdl.mk
 include mk/sources.mk
 include mk/common.mk
+include mk/app-template.mk
 include mk/font-data.mk
 include mk/sdl-wrapper.mk
 include mk/library.mk

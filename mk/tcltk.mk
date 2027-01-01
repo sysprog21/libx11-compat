@@ -23,9 +23,8 @@ TCLTK_TK_VERSION := 8.6.10
 TCLTK_TCL_SHA256 := 5196dbf6638e3df8d5c87b5815c8c2b758496eb6f0e41446596c9a4e638d87ed
 TCLTK_TK_SHA256 := 63df418a859d0a463347f95ded5cd88a3dd3aaa1ceecaeee362194bc30f3e386
 
-TCLTK_CACHE_DIR := $(OUT)/upstream/.cache
-TCLTK_TCL_TARBALL := $(TCLTK_CACHE_DIR)/tcl$(TCLTK_TCL_VERSION)-src.tar.gz
-TCLTK_TK_TARBALL := $(TCLTK_CACHE_DIR)/tk$(TCLTK_TK_VERSION)-src.tar.gz
+TCLTK_TCL_TARBALL := $(UPSTREAM_CACHE_DIR)/tcl$(TCLTK_TCL_VERSION)-src.tar.gz
+TCLTK_TK_TARBALL := $(UPSTREAM_CACHE_DIR)/tk$(TCLTK_TK_VERSION)-src.tar.gz
 TCLTK_TCL_URL := https://prdownloads.sourceforge.net/tcl/tcl$(TCLTK_TCL_VERSION)-src.tar.gz
 TCLTK_TK_URL := https://prdownloads.sourceforge.net/tcl/tk$(TCLTK_TK_VERSION)-src.tar.gz
 
@@ -50,6 +49,11 @@ TCLTK_SYSROOT := $(TCLTK_BUILD_DIR)/sysroot
 TCLTK_SYSROOT_STAMP := $(TCLTK_SYSROOT)/.stamp
 TCLTK_LIB_ALIASES := $(TCLTK_BUILD_DIR)/lib-aliases
 TCLTK_LIB_ALIASES_STAMP := $(TCLTK_LIB_ALIASES)/.stamp
+TCLTK_LIB_ALIAS_PAIRS := \
+    libX11:libX11-compat.so \
+    libXext:libXext-compat.so \
+    libXft:libXft-compat.so \
+    libfontconfig:libXft-compat.so
 
 # Tk's Xft detection probes xft-config first and only falls back to pkg-config
 # when that fails. A host xft-config on PATH would win, dragging in host Xft
@@ -92,75 +96,39 @@ endif
 # Dropping those to warnings keeps detection working without touching sources.
 TCLTK_LEGACY_CFLAGS := -Wno-implicit-function-declaration -Wno-implicit-int
 
-$(TCLTK_TCL_TARBALL): | $(TCLTK_CACHE_DIR)
-	@echo "  FETCH   $(TCLTK_TCL_URL)"
-	$(Q)curl -fsSL --max-time 600 -o $@.tmp $(TCLTK_TCL_URL)
-	$(Q)echo "$(TCLTK_TCL_SHA256)  $@.tmp" | shasum -a 256 -c -
-	$(Q)mv $@.tmp $@
+$(TCLTK_TCL_TARBALL): | $(UPSTREAM_CACHE_DIR)
+	$(call fetch_tarball,$(TCLTK_TCL_URL),$(TCLTK_TCL_SHA256))
 
-$(TCLTK_TK_TARBALL): | $(TCLTK_CACHE_DIR)
-	@echo "  FETCH   $(TCLTK_TK_URL)"
-	$(Q)curl -fsSL --max-time 600 -o $@.tmp $(TCLTK_TK_URL)
-	$(Q)echo "$(TCLTK_TK_SHA256)  $@.tmp" | shasum -a 256 -c -
-	$(Q)mv $@.tmp $@
+$(TCLTK_TK_TARBALL): | $(UPSTREAM_CACHE_DIR)
+	$(call fetch_tarball,$(TCLTK_TK_URL),$(TCLTK_TK_SHA256))
 
-$(TCLTK_TCL_SOURCE_STAMP): $(TCLTK_TCL_TARBALL) mk/tcltk.mk
-	@echo "  EXTRACT tcl$(TCLTK_TCL_VERSION)"
-	$(Q)rm -rf $(TCLTK_TCL_SRC)
-	$(Q)mkdir -p $(dir $(TCLTK_TCL_SRC))
-	$(Q)tar -xzf $(TCLTK_TCL_TARBALL) -C $(dir $(TCLTK_TCL_SRC))
+$(TCLTK_TCL_SOURCE_STAMP): $(TCLTK_TCL_TARBALL) mk/tcltk.mk mk/app-template.mk
+	$(call extract_tarball,$(TCLTK_TCL_TARBALL),$(TCLTK_TCL_SRC))
 	$(Q)touch $@
 
-$(TCLTK_TK_SOURCE_STAMP): $(TCLTK_TK_TARBALL) mk/tcltk.mk
-	@echo "  EXTRACT tk$(TCLTK_TK_VERSION)"
-	$(Q)rm -rf $(TCLTK_TK_SRC)
-	$(Q)mkdir -p $(dir $(TCLTK_TK_SRC))
-	$(Q)tar -xzf $(TCLTK_TK_TARBALL) -C $(dir $(TCLTK_TK_SRC))
+$(TCLTK_TK_SOURCE_STAMP): $(TCLTK_TK_TARBALL) mk/tcltk.mk mk/app-template.mk
+	$(call extract_tarball,$(TCLTK_TK_TARBALL),$(TCLTK_TK_SRC))
 	$(Q)touch $@
 
 # Header farm: X11/ and X11/extensions/ symlinks to the in-tree and staged
 # upstream Xlib headers, same shape as mk/grace.mk minus the Motif subdir.
-$(TCLTK_SYSROOT_STAMP): $(UPSTREAM_HEADERS_STAMP) mk/tcltk.mk
+$(TCLTK_SYSROOT_STAMP): $(UPSTREAM_HEADERS_STAMP) mk/tcltk.mk mk/app-template.mk
 	@echo "  SYSROOT tcltk"
 	$(Q)rm -rf $(TCLTK_SYSROOT)
-	$(Q)mkdir -p $(TCLTK_SYSROOT)/X11/extensions
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/*; do \
-	    b=$$(basename "$$e"); \
-	    [ "$$b" = extensions ] && continue; \
-	    ln -sf "$$e" "$(TCLTK_SYSROOT)/X11/$$b"; \
-	done
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/extensions/* \
-	             $(abspath include)/X11/extensions/*; do \
-	    ln -sf "$$e" "$(TCLTK_SYSROOT)/X11/extensions/$$(basename "$$e")"; \
-	done
-	$(Q)for e in $(abspath include)/X11/*; do \
-	    b=$$(basename "$$e"); \
-	    [ -e "$(TCLTK_SYSROOT)/X11/$$b" ] || \
-	        ln -sf "$$e" "$(TCLTK_SYSROOT)/X11/$$b"; \
-	done
+	$(call x11_header_sysroot,$(TCLTK_SYSROOT),$(OUT)/upstream/include)
 	$(Q)touch $@
 
 # soname farm: Tk's configure emits -lX11 (and -lXext when it probes it); point
-# those canonical names at the compat shims so no host X11 is ever linked.
-$(TCLTK_LIB_ALIASES_STAMP): $(TCLTK_XLIB_DEPS) mk/tcltk.mk
+# those canonical names at the compat shims so no host X11 is ever linked. Tk's
+# Xft check also probes FcFontSort in -lfontconfig and links it when found. The
+# Fc* API lives in libXft-compat, so -lfontconfig resolves there too: a host
+# libfontconfig in the link would come ahead of libXft in symbol lookup, Tk's
+# Fc* calls would build host fontconfig objects, and libXft-compat would crash
+# reading them as its own.
+$(TCLTK_LIB_ALIASES_STAMP): $(TCLTK_XLIB_DEPS) mk/tcltk.mk mk/app-template.mk
 	@mkdir -p $(TCLTK_LIB_ALIASES)
 	$(Q)rm -f $(TCLTK_LIB_ALIASES)/lib*.so $(TCLTK_LIB_ALIASES)/lib*.dylib
-	$(Q)set -e; for pair in \
-	    libX11.so:libX11-compat.so \
-	    libXext.so:libXext-compat.so \
-	    libXft.so:libXft-compat.so; do \
-	    alias="$${pair%%:*}"; target="$${pair##*:}"; \
-	    ln -sf "$(abspath $(OUT))/$$target" "$(TCLTK_LIB_ALIASES)/$$alias"; \
-	done
-ifeq ($(UNAME_S),Darwin)
-	$(Q)set -e; for pair in \
-	    libX11.dylib:libX11-compat.so \
-	    libXext.dylib:libXext-compat.so \
-	    libXft.dylib:libXft-compat.so; do \
-	    alias="$${pair%%:*}"; target="$${pair##*:}"; \
-	    ln -sf "$(abspath $(OUT))/$$target" "$(TCLTK_LIB_ALIASES)/$$alias"; \
-	done
-endif
+	$(call lib_alias_links,$(TCLTK_LIB_ALIASES),$(TCLTK_LIB_ALIAS_PAIRS))
 	$(Q)mkdir -p $(TCLTK_PKGCONFIG)
 	$(Q)printf '%s\n' \
 	    'Name: Xft' \
@@ -191,7 +159,7 @@ endif
 
 # Build Tcl from tcl*/unix into the private prefix. Out-of-tree build keeps the
 # extracted source clean so a reconfigure does not need a fresh untar.
-$(TCLTK_TCL_BUILD_STAMP): $(TCLTK_TCL_SOURCE_STAMP) mk/tcltk.mk
+$(TCLTK_TCL_BUILD_STAMP): $(TCLTK_TCL_SOURCE_STAMP) mk/tcltk.mk mk/app-template.mk
 	@mkdir -p $(TCLTK_BUILD_DIR)/tcl $(TCLTK_PREFIX)
 	$(Q)rm -f $(TCLTK_TCL_LOG)
 	@echo "  CONF    tcl$(TCLTK_TCL_VERSION)"
@@ -200,22 +168,19 @@ $(TCLTK_TCL_BUILD_STAMP): $(TCLTK_TCL_SOURCE_STAMP) mk/tcltk.mk
 	    $(abspath $(TCLTK_TCL_SRC))/unix/configure \
 	        --prefix=$(abspath $(TCLTK_PREFIX)) \
 	        --enable-shared \
-	        >> $(TCLTK_TCL_LOG) 2>&1 || { \
-	        echo "  FAIL    see $(TCLTK_TCL_LOG)" >&2; tail -40 $(TCLTK_TCL_LOG) >&2; exit 1; }
+	        $(call app_log,$(TCLTK_TCL_LOG))
 	@echo "  MAKE    tcl$(TCLTK_TCL_VERSION)"
 	$(Q)env -u MAKEFLAGS -u MFLAGS $(MAKE) -C $(TCLTK_BUILD_DIR)/tcl \
-	    >> $(TCLTK_TCL_LOG) 2>&1 || { \
-	    echo "  FAIL    see $(TCLTK_TCL_LOG)" >&2; tail -40 $(TCLTK_TCL_LOG) >&2; exit 1; }
+	    $(call app_log,$(TCLTK_TCL_LOG))
 	$(Q)env -u MAKEFLAGS -u MFLAGS $(MAKE) -C $(TCLTK_BUILD_DIR)/tcl install \
-	    >> $(TCLTK_TCL_LOG) 2>&1 || { \
-	    echo "  FAIL    see $(TCLTK_TCL_LOG)" >&2; tail -40 $(TCLTK_TCL_LOG) >&2; exit 1; }
+	    $(call app_log,$(TCLTK_TCL_LOG))
 	$(Q)touch $@
 
 # Build TkX11 from tk*/unix against the private Tcl and the compat X stack. The
 # explicit --x-includes/--x-libraries short-circuit AC_PATH_X so configure never
 # reaches for /opt/X11 or Homebrew.
 $(TCLTK_TK_BUILD_STAMP): $(TCLTK_TK_SOURCE_STAMP) $(TCLTK_TCL_BUILD_STAMP) \
-    $(TCLTK_SYSROOT_STAMP) $(TCLTK_LIB_ALIASES_STAMP) mk/tcltk.mk
+    $(TCLTK_SYSROOT_STAMP) $(TCLTK_LIB_ALIASES_STAMP) mk/tcltk.mk mk/app-template.mk
 	@mkdir -p $(TCLTK_BUILD_DIR)/tk
 	$(Q)rm -f $(TCLTK_TK_LOG)
 	@echo "  CONF    tk$(TCLTK_TK_VERSION)"
@@ -233,17 +198,14 @@ $(TCLTK_TK_BUILD_STAMP): $(TCLTK_TK_SOURCE_STAMP) $(TCLTK_TCL_BUILD_STAMP) \
 	        --x-libraries=$(abspath $(TCLTK_LIB_ALIASES)) \
 	        --enable-xft=yes \
 	        --enable-xss=no \
-	        >> $(TCLTK_TK_LOG) 2>&1 || { \
-	        echo "  FAIL    see $(TCLTK_TK_LOG)" >&2; tail -40 $(TCLTK_TK_LOG) >&2; exit 1; }
+	        $(call app_log,$(TCLTK_TK_LOG))
 	@echo "  MAKE    tk$(TCLTK_TK_VERSION)"
 	$(Q)env -u MAKEFLAGS -u MFLAGS $(MAKE) -C $(TCLTK_BUILD_DIR)/tk \
 	    $(TCLTK_MAKE_ARGS) \
-	    >> $(TCLTK_TK_LOG) 2>&1 || { \
-	    echo "  FAIL    see $(TCLTK_TK_LOG)" >&2; tail -40 $(TCLTK_TK_LOG) >&2; exit 1; }
+	    $(call app_log,$(TCLTK_TK_LOG))
 	$(Q)env -u MAKEFLAGS -u MFLAGS $(MAKE) -C $(TCLTK_BUILD_DIR)/tk install \
 	    $(TCLTK_MAKE_ARGS) \
-	    >> $(TCLTK_TK_LOG) 2>&1 || { \
-	    echo "  FAIL    see $(TCLTK_TK_LOG)" >&2; tail -40 $(TCLTK_TK_LOG) >&2; exit 1; }
+	    $(call app_log,$(TCLTK_TK_LOG))
 	$(Q)touch $@
 
 .PHONY: tcltk tcltk-clean

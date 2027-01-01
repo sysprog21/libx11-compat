@@ -11,6 +11,12 @@ XCIRCUIT_BIN := $(XCIRCUIT_WORK_DIR)/xcircuit
 XCIRCUIT_LOG := $(abspath $(XCIRCUIT_BUILD_DIR))/build.log
 XCIRCUIT_LIB_ALIASES := $(XCIRCUIT_BUILD_DIR)/lib-aliases
 XCIRCUIT_LIB_ALIASES_STAMP := $(XCIRCUIT_LIB_ALIASES)/.stamp
+XCIRCUIT_LIB_ALIAS_PAIRS := \
+    libX11:libX11-compat.so \
+    libXt:libXt-compat.so \
+    libXpm:libXpm-compat.so \
+    libICE:libICE-compat.so \
+    libSM:libSM-compat.so
 
 XCIRCUIT_RPATH_FLAGS :=
 ifeq ($(UNAME_S),Linux)
@@ -58,45 +64,17 @@ endif
 XCIRCUIT_LDFLAGS := -L$(abspath $(XCIRCUIT_LIB_ALIASES)) \
     -L$(abspath $(TCLTK_LIBDIR)) -L$(abspath $(OUT)) $(XCIRCUIT_RPATH_FLAGS)
 
-$(XCIRCUIT_SOURCE_STAMP): mk/xcircuit.mk
-	@echo "  GIT     $(XCIRCUIT_URL)"
-	$(Q)mkdir -p $(dir $(XCIRCUIT_SRC_DIR))
-	$(Q)test -d $(XCIRCUIT_SRC_DIR)/.git || \
-	    git clone $(MOTIF_GIT_Q) $(XCIRCUIT_CLONE_FLAGS) $(XCIRCUIT_URL) $(XCIRCUIT_SRC_DIR)
-	$(Q)cd $(XCIRCUIT_SRC_DIR) && git fetch $(MOTIF_GIT_Q) origin $(XCIRCUIT_REVISION) || \
-	    (cd $(XCIRCUIT_SRC_DIR) && git fetch $(MOTIF_GIT_Q) origin)
-	$(Q)cd $(XCIRCUIT_SRC_DIR) && \
-	    git checkout $(MOTIF_GIT_Q) --detach $(XCIRCUIT_REVISION) && \
-	    git reset --hard $(MOTIF_GIT_Q) $(XCIRCUIT_REVISION) >/dev/null && \
-	    git clean $(MOTIF_GIT_Q) -fdx >/dev/null
+$(XCIRCUIT_SOURCE_STAMP): mk/xcircuit.mk mk/app-template.mk
+	$(call git_checkout_pin,$(XCIRCUIT_URL),$(XCIRCUIT_SRC_DIR),$(XCIRCUIT_REVISION),$(XCIRCUIT_CLONE_FLAGS))
 	$(Q)printf '%s\n' '$(XCIRCUIT_REVISION)' > $@
 
 $(XCIRCUIT_LIB_ALIASES_STAMP): $(LIBXT_TARGET) $(LIBXPM_TARGET) \
-    $(ICE_COMPAT_TARGET) $(SM_COMPAT_TARGET) $(TARGET) mk/xcircuit.mk
+    $(ICE_COMPAT_TARGET) $(SM_COMPAT_TARGET) $(TARGET) mk/xcircuit.mk mk/app-template.mk
 	@mkdir -p $(XCIRCUIT_LIB_ALIASES)
 	$(Q)rm -f $(XCIRCUIT_LIB_ALIASES)/libX*.so $(XCIRCUIT_LIB_ALIASES)/libX*.dylib \
 	    $(XCIRCUIT_LIB_ALIASES)/libICE*.so $(XCIRCUIT_LIB_ALIASES)/libICE*.dylib \
 	    $(XCIRCUIT_LIB_ALIASES)/libSM*.so $(XCIRCUIT_LIB_ALIASES)/libSM*.dylib
-	$(Q)set -e; for pair in \
-	    libX11.so:libX11-compat.so \
-	    libXt.so:libXt-compat.so \
-	    libXpm.so:libXpm-compat.so \
-	    libICE.so:libICE-compat.so \
-	    libSM.so:libSM-compat.so; do \
-	    alias="$${pair%%:*}"; target="$${pair##*:}"; \
-	    ln -sf "$(abspath $(OUT))/$$target" "$(XCIRCUIT_LIB_ALIASES)/$$alias"; \
-	done
-ifeq ($(UNAME_S),Darwin)
-	$(Q)set -e; for pair in \
-	    libX11.dylib:libX11-compat.so \
-	    libXt.dylib:libXt-compat.so \
-	    libXpm.dylib:libXpm-compat.so \
-	    libICE.dylib:libICE-compat.so \
-	    libSM.dylib:libSM-compat.so; do \
-	    alias="$${pair%%:*}"; target="$${pair##*:}"; \
-	    ln -sf "$(abspath $(OUT))/$$target" "$(XCIRCUIT_LIB_ALIASES)/$$alias"; \
-	done
-endif
+	$(call lib_alias_links,$(XCIRCUIT_LIB_ALIASES),$(XCIRCUIT_LIB_ALIAS_PAIRS))
 	$(Q)touch $@
 
 .PHONY: xcircuit check-differential-xcircuit xcircuit-clean
@@ -107,18 +85,8 @@ $(XCIRCUIT_BIN): $(XCIRCUIT_SOURCE_STAMP) $(XCIRCUIT_PATCHES) $(PKGCONFIG_FILES)
     $(XCIRCUIT_LIB_ALIASES_STAMP) $(TCLTK_TK_BUILD_STAMP)
 	@mkdir -p $(XCIRCUIT_BUILD_DIR)
 	$(Q)rm -f $(XCIRCUIT_LOG)
-	$(Q)rm -rf $(XCIRCUIT_WORK_DIR)
-	$(Q)mkdir -p $(XCIRCUIT_WORK_DIR)
-	# Stage the source copy through a temp tarball rather than a tar | tar
-	# pipe: a pipe reports only the reader's exit status, so a failed
-	# source-side tar (partial copy) would go undetected. Two separate
-	# recipe lines let make catch either failure.
-	$(Q)tar --exclude .git -cf $(XCIRCUIT_BUILD_DIR)/.src.tar -C $(XCIRCUIT_SRC_DIR) .
-	$(Q)tar -xf $(XCIRCUIT_BUILD_DIR)/.src.tar -C $(XCIRCUIT_WORK_DIR)
-	$(Q)rm -f $(XCIRCUIT_BUILD_DIR)/.src.tar
-	$(Q)set -e; for patch in $(XCIRCUIT_PATCHES); do \
-	    patch -d $(XCIRCUIT_WORK_DIR) -p1 < "$$patch"; \
-	done
+	$(call stage_work_tree,$(XCIRCUIT_SRC_DIR),$(XCIRCUIT_WORK_DIR),--exclude .git)
+	$(call apply_patches,$(XCIRCUIT_WORK_DIR),$(XCIRCUIT_PATCHES))
 	# The staged source is a git checkout where every file carries one commit
 	# mtime, so make sees a Makefile.am as no older than its Makefile.in and
 	# fires xcircuit's maintainer-mode rule (cd . && automake-1.16 --foreign),
@@ -159,20 +127,12 @@ $(XCIRCUIT_BIN): $(XCIRCUIT_SOURCE_STAMP) $(XCIRCUIT_PATCHES) $(PKGCONFIG_FILES)
 	        --with-xpm=$(abspath $(OUT)) \
 	        --x-includes=$(abspath include) \
 	        --x-libraries=$(abspath $(XCIRCUIT_LIB_ALIASES)) \
-	        >> $(XCIRCUIT_LOG) 2>&1 || { \
-	            echo "  FAIL    see $(XCIRCUIT_LOG)" >&2; \
-	            tail -60 $(XCIRCUIT_LOG) >&2; \
-	            exit 1; \
-	        }
+	        $(call app_log,$(XCIRCUIT_LOG))
 	@echo "  MAKE    xcircuit"
 	$(Q)env -u MAKEFLAGS -u MFLAGS $(MAKE) -C $(XCIRCUIT_WORK_DIR) tcl \
 	    librarydir=$(abspath $(XCIRCUIT_WORK_DIR))/lib \
 	    scriptsdir=$(abspath $(XCIRCUIT_WORK_DIR))/lib \
-	    >> $(XCIRCUIT_LOG) 2>&1 || { \
-	    echo "  FAIL    see $(XCIRCUIT_LOG)" >&2; \
-	    tail -60 $(XCIRCUIT_LOG) >&2; \
-	    exit 1; \
-	}
+	    $(call app_log,$(XCIRCUIT_LOG))
 	$(Q)ln -sf ../xcircexec $(XCIRCUIT_WORK_DIR)/lib/xcircexec
 	$(Q)ln -sf ../xcircdnull $(XCIRCUIT_WORK_DIR)/lib/xcircdnull
 	$(Q)ln -sf ../../xcircexec $(XCIRCUIT_WORK_DIR)/lib/tcl/xcircexec
@@ -192,38 +152,15 @@ endif
 	    > $(XCIRCUIT_BIN)
 	$(Q)chmod 0755 $(XCIRCUIT_BIN)
 
-XCIRCUIT_DIFF_REMOTE ?= node11
-XCIRCUIT_DIFF_REMOTE_ROOT ?= /tmp/libx11-compat-xcircuit-differential
 XCIRCUIT_DIFF_DISPLAY ?= 122
-XCIRCUIT_DIFF_JOBS ?= 1
-XCIRCUIT_DIFF_INSTALL_DEPS ?= 0
-XCIRCUIT_DIFF_LOCAL ?= 0
 XCIRCUIT_DIFF_MAE_THRESHOLD ?= 0.20
 XCIRCUIT_DIFF_CHANGED_THRESHOLD ?= 0.50
-XCIRCUIT_DIFF_GEOMETRY ?= 1280x1024x24
-XCIRCUIT_DIFF_TOP ?= 12
-XCIRCUIT_DIFF_COMPARE_LOCATION ?= $(if $(filter 1 yes true,$(XCIRCUIT_DIFF_LOCAL)),local,remote)
-XCIRCUIT_DIFF_OUT_ROOT ?= $(OUT)/xcircuit-differential
 XCIRCUIT_DIFF_SCREENSHOT_REGION ?= 0,0,1024,768
-
-xcircuit_diff_env = \
-    XCIRCUIT_DIFF_REMOTE='$(XCIRCUIT_DIFF_REMOTE)' \
-    XCIRCUIT_DIFF_REMOTE_ROOT='$(XCIRCUIT_DIFF_REMOTE_ROOT)' \
-    XCIRCUIT_DIFF_DISPLAY='$(XCIRCUIT_DIFF_DISPLAY)' \
-    XCIRCUIT_DIFF_JOBS='$(XCIRCUIT_DIFF_JOBS)' \
-    XCIRCUIT_DIFF_MAE_THRESHOLD='$(XCIRCUIT_DIFF_MAE_THRESHOLD)' \
-    XCIRCUIT_DIFF_CHANGED_THRESHOLD='$(XCIRCUIT_DIFF_CHANGED_THRESHOLD)' \
-    XCIRCUIT_DIFF_GEOMETRY='$(XCIRCUIT_DIFF_GEOMETRY)' \
-    XCIRCUIT_DIFF_TOP='$(XCIRCUIT_DIFF_TOP)' \
-    XCIRCUIT_DIFF_COMPARE_LOCATION='$(XCIRCUIT_DIFF_COMPARE_LOCATION)' \
-    XCIRCUIT_DIFF_OUT_ROOT='$(abspath $(XCIRCUIT_DIFF_OUT_ROOT))' \
-    XCIRCUIT_DIFF_SCREENSHOT_REGION='$(XCIRCUIT_DIFF_SCREENSHOT_REGION)'
+$(eval $(call app_differential_defaults,XCIRCUIT,xcircuit))
 
 ## Compare XCircuit screenshots for system X11 vs libx11-compat.
 check-differential-xcircuit:
-	$(Q)$(xcircuit_diff_env) $(PYTHON) scripts/run-xcircuit-differential-tests.py \
-	    $(if $(filter 1 yes true,$(XCIRCUIT_DIFF_INSTALL_DEPS)),--install-deps) \
-	    $(if $(filter 1 yes true,$(XCIRCUIT_DIFF_LOCAL)),--local)
+	$(call run_differential,XCIRCUIT,xcircuit,XCIRCUIT_DIFF_SCREENSHOT_REGION)
 
 xcircuit-clean:
 	@echo "  CLEAN   xcircuit"

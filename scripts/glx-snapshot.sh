@@ -97,8 +97,9 @@ esac
 min_seconds=$(((delay_ms + 200) / 1000 + 5))
 [ "$seconds" -ge "$min_seconds" ] || seconds=$min_seconds
 
-replay=$(mktemp /tmp/glx-snapshot-XXXX.replay)
-trap 'rm -f "$replay"' EXIT
+replay_dir=$(mktemp -d "${TMPDIR:-/tmp}/glx-snapshot.XXXXXX")
+replay="$replay_dir/snapshot.replay"
+trap 'rm -rf "$replay_dir"' EXIT
 cat >"$replay" <<EOF
 delay $delay_ms
 snapshot $shot

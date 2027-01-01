@@ -896,23 +896,29 @@ def stamp_token(with_xcb: bool) -> str:
 
 
 def _validate_dest(dest: Path) -> Path:
-    """Refuse to fetch into the source tree outside ``build/``.
+    """Refuse to fetch over tracked sources.
 
-    Prevents ``fetch include`` from wiping the tracked public header tree
-    and other in-tree footguns. Out-of-tree destinations (e.g. ``/tmp/x``)
-    are allowed for ad-hoc testing.
+    fetch replaces dest/X11, dest/xcb and the staging subdirs next to dest
+    wholesale, so pointing it at the source tree (say ``fetch include``) would
+    wipe the tracked public headers. An in-tree destination is accepted only
+    under build/, the default OUT, or a build-NAME sibling (OUT=build-sdl3);
+    no tracked directory has either name. Out-of-tree destinations
+    (OUT=/tmp/x) are always allowed.
     """
     resolved = dest.resolve()
     try:
         rel = resolved.relative_to(ROOT)
     except ValueError:
         return resolved
-    if not rel.parts or rel.parts[0] != "build":
-        raise SystemExit(
-            f"refusing to fetch into {resolved}: in-tree destinations must "
-            f"live under {ROOT / 'build'}"
-        )
-    return resolved
+    top = rel.parts[0] if rel.parts else ""
+    if top == "build" or top.startswith("build-"):
+        return resolved
+    raise SystemExit(
+        f"refusing to fetch into {resolved}: {ROOT / top} is not a build "
+        f"directory. Put OUT under {ROOT / 'build'} (for example "
+        f"OUT=build/sdl3), in a build-NAME directory (OUT=build-sdl3), or "
+        f"outside the source tree."
+    )
 
 
 def _collect_staging_subdirs() -> list[str]:

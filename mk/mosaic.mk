@@ -15,6 +15,9 @@ MOSAIC_HOME_DEFINE := -DHOME_PAGE_DEFAULT=\\\"$(MOSAIC_HOME_URL)\\\"
 MOSAIC_SMOKE_URL := file://localhost$(abspath tests/ui/fixtures/mosaic/index.html)
 MOSAIC_LINK_SMOKE_URL := file://localhost$(abspath tests/ui/fixtures/mosaic/link-index.html)
 MOSAIC_PATCHES := $(sort $(wildcard compat/mosaic-patches/*.patch))
+# Skip VCS metadata and any stale build products a reused checkout carries.
+MOSAIC_TAR_EXCLUDES := --exclude .git --exclude '*.o' --exclude '*.a' \
+    --exclude '*.dSYM' --exclude src/Mosaic
 
 MOSAIC_CFLAGS ?= -O0 -g
 MOSAIC_COMMON_CFLAGS := \
@@ -44,37 +47,22 @@ MOSAIC_X11_LIBS := \
     -lXpm-compat \
     -lX11-compat
 
-MOSAIC_LDFLAGS := -L$(abspath $(OUT))
-ifeq ($(UNAME_S),Linux)
-  MOSAIC_LDFLAGS += -Wl,-rpath,$(abspath $(OUT)) -Wl,-rpath-link,$(abspath $(OUT))
-endif
-ifeq ($(UNAME_S),Darwin)
-  MOSAIC_LDFLAGS += -Wl,-rpath,$(abspath $(OUT))
-endif
+MOSAIC_LDFLAGS := -L$(abspath $(OUT)) $(call app_rpath_ldflags,)
 
 MOSAIC_SYS_LIBS := -lm
 ifeq ($(UNAME_S),Darwin)
   MOSAIC_SYS_LIBS += -liconv
 endif
 
-$(MOSAIC_SOURCE_STAMP): mk/mosaic.mk
-	@echo "  GIT     $(MOSAIC_URL)"
-	$(Q)mkdir -p $(dir $(MOSAIC_DIR))
+$(MOSAIC_SOURCE_STAMP): mk/mosaic.mk mk/app-template.mk
 	$(Q)if [ -e $(MOSAIC_DIR) ] && [ ! -d $(MOSAIC_DIR)/.git ]; then \
 	    echo "  GIT     $(MOSAIC_DIR) exists but is not a git checkout" >&2; \
 	    exit 1; \
 	fi
-	$(Q)test -d $(MOSAIC_DIR)/.git || \
-	    git clone $(MOTIF_GIT_Q) $(MOSAIC_CLONE_FLAGS) $(MOSAIC_URL) $(MOSAIC_DIR)
-	$(Q)cd $(MOSAIC_DIR) && git fetch $(MOTIF_GIT_Q) origin $(MOSAIC_REVISION) || \
-	    (cd $(MOSAIC_DIR) && git fetch $(MOTIF_GIT_Q) origin)
-	$(Q)cd $(MOSAIC_DIR) && \
-	    git checkout $(MOTIF_GIT_Q) --detach $(MOSAIC_REVISION) && \
-	    git reset --hard $(MOTIF_GIT_Q) $(MOSAIC_REVISION) >/dev/null && \
-	    git clean $(MOTIF_GIT_Q) -fdx >/dev/null
+	$(call git_checkout_pin,$(MOSAIC_URL),$(MOSAIC_DIR),$(MOSAIC_REVISION),$(MOSAIC_CLONE_FLAGS))
 	$(Q)printf '%s\n' '$(MOSAIC_REVISION)' > $@
 
-$(MOSAIC_MOTIF_INCLUDE_STAMP): $(MOTIF_LIBXM) $(MOTIF_LIBMRM) mk/mosaic.mk
+$(MOSAIC_MOTIF_INCLUDE_STAMP): $(MOTIF_LIBXM) $(MOTIF_LIBMRM) mk/mosaic.mk mk/app-template.mk
 	@mkdir -p $(@D)
 	$(Q)if [ -L $(MOSAIC_MOTIF_INCLUDE)/Xm ]; then rm -f $(MOSAIC_MOTIF_INCLUDE)/Xm; fi
 	$(Q)mkdir -p $(MOSAIC_MOTIF_INCLUDE)/Xm
@@ -91,15 +79,8 @@ mosaic: $(MOSAIC_SOURCE_STAMP) $(MOSAIC_MOTIF_INCLUDE_STAMP) $(MOSAIC_PATCHES) $
     $(TARGET) $(LIBXT_TARGET) $(LIBXPM_TARGET) $(XEXT_COMPAT_TARGET) \
     $(XMU_COMPAT_TARGET) $(MOTIF_LIBXM) $(MOTIF_LIBMRM)
 	@mkdir -p $(MOSAIC_BUILD_DIR)
-	$(Q)rm -rf $(MOSAIC_WORK_DIR)
-	$(Q)mkdir -p $(MOSAIC_WORK_DIR)
-	$(Q)tar --exclude .git --exclude '*.o' --exclude '*.a' \
-	    --exclude '*.dSYM' --exclude src/Mosaic \
-	    -cf - -C $(MOSAIC_DIR) . | \
-	    tar -xf - -C $(MOSAIC_WORK_DIR)
-	$(Q)set -e; for patch in $(MOSAIC_PATCHES); do \
-	    patch -d $(MOSAIC_WORK_DIR) -p1 < "$$patch"; \
-	done
+	$(call stage_work_tree,$(MOSAIC_DIR),$(MOSAIC_WORK_DIR),$(MOSAIC_TAR_EXCLUDES))
+	$(call apply_patches,$(MOSAIC_WORK_DIR),$(MOSAIC_PATCHES))
 	$(Q)touch $(MOSAIC_WORK_DIR)/config.h
 	$(Q)printf '#!/bin/sh\nexec %s "$$@"\n' '$(CC)' \
 	    > $(MOSAIC_WORK_DIR)/cc-shim
@@ -135,41 +116,18 @@ ifeq ($(UNAME_S),Darwin)
 	    @rpath/libXm.5.dylib $(MOSAIC_BIN)
 endif
 
-MOSAIC_DIFF_REMOTE ?= node11
-MOSAIC_DIFF_REMOTE_ROOT ?= /tmp/libx11-compat-mosaic-differential
 MOSAIC_DIFF_DISPLAY ?= 104
-MOSAIC_DIFF_JOBS ?= 1
-MOSAIC_DIFF_INSTALL_DEPS ?= 0
-MOSAIC_DIFF_LOCAL ?= 0
 MOSAIC_DIFF_MAE_THRESHOLD ?= 0.16
 MOSAIC_DIFF_CHANGED_THRESHOLD ?= 0.42
-MOSAIC_DIFF_GEOMETRY ?= 1280x1024x24
-MOSAIC_DIFF_TOP ?= 12
-MOSAIC_DIFF_COMPARE_LOCATION ?= $(if $(filter 1 yes true,$(MOSAIC_DIFF_LOCAL)),local,remote)
-MOSAIC_DIFF_OUT_ROOT ?= $(OUT)/mosaic-differential
 MOSAIC_DIFF_REPLAY ?= mosaic-differential.replay
-
-mosaic_diff_env = \
-    MOSAIC_DIFF_REMOTE='$(MOSAIC_DIFF_REMOTE)' \
-    MOSAIC_DIFF_REMOTE_ROOT='$(MOSAIC_DIFF_REMOTE_ROOT)' \
-    MOSAIC_DIFF_DISPLAY='$(MOSAIC_DIFF_DISPLAY)' \
-    MOSAIC_DIFF_JOBS='$(MOSAIC_DIFF_JOBS)' \
-    MOSAIC_DIFF_MAE_THRESHOLD='$(MOSAIC_DIFF_MAE_THRESHOLD)' \
-    MOSAIC_DIFF_CHANGED_THRESHOLD='$(MOSAIC_DIFF_CHANGED_THRESHOLD)' \
-    MOSAIC_DIFF_GEOMETRY='$(MOSAIC_DIFF_GEOMETRY)' \
-    MOSAIC_DIFF_TOP='$(MOSAIC_DIFF_TOP)' \
-    MOSAIC_DIFF_COMPARE_LOCATION='$(MOSAIC_DIFF_COMPARE_LOCATION)' \
-    MOSAIC_DIFF_OUT_ROOT='$(abspath $(MOSAIC_DIFF_OUT_ROOT))' \
-    MOSAIC_DIFF_REPLAY='$(MOSAIC_DIFF_REPLAY)'
+$(eval $(call app_differential_defaults,MOSAIC,mosaic))
 
 ## Compare Mosaic screenshots for system libX11 vs libx11-compat. Set
 ## MOSAIC_DIFF_LOCAL=1 to run on the current host (used by the GitHub
 ## Actions differential workflow); otherwise the script SSHes to
 ## MOSAIC_DIFF_REMOTE.
 check-differential-mosaic:
-	$(Q)$(mosaic_diff_env) $(PYTHON) scripts/run-mosaic-differential-tests.py \
-	    $(if $(filter 1 yes true,$(MOSAIC_DIFF_INSTALL_DEPS)),--install-deps) \
-	    $(if $(filter 1 yes true,$(MOSAIC_DIFF_LOCAL)),--local)
+	$(call run_differential,MOSAIC,mosaic,MOSAIC_DIFF_REPLAY)
 
 MOSAIC_SMOKE_GEOMETRY ?= 900x720+0+0
 MOSAIC_SMOKE_REGION ?= 0,0,900,720
@@ -179,87 +137,36 @@ check-smoke-mosaic: $(UI_SMOKE_OUT_ROOT)/mosaic-home/.stamp \
     $(UI_SMOKE_OUT_ROOT)/mosaic-link/.stamp \
     $(UI_SMOKE_OUT_ROOT)/mosaic-url-edit/.stamp
 
+# $(call mosaic_smoke,NAME,URL[,DELAY]): one scenario with its own disposable
+# HOME, the app-defaults dir on the resource path, and URL as the start page.
+# DELAY seconds separate a scenario from the previous Mosaic instance.
+define mosaic_smoke
+$(Q)rm -rf $(abspath $(UI_SMOKE_OUT_ROOT))/$(1)
+$(Q)rm -rf $(abspath $(UI_SMOKE_OUT_ROOT))/$(1)-home
+$(Q)mkdir -p $(abspath $(UI_SMOKE_OUT_ROOT))/$(1)-home
+$(if $(3),$(Q)sleep $(3))
+$(call ui_replay,$(1),$(abspath $(MOSAIC_BIN)),$(abspath $(MOSAIC_WORK_DIR)),$(MOSAIC_SMOKE_REGION),$(call mosaic_smoke_args,$(1),$(2)))
+$(Q)touch $@
+endef
+mosaic_smoke_args = \
+    --app-arg=-geometry --app-arg=$(MOSAIC_SMOKE_GEOMETRY) --app-arg $(2) \
+    --render-stats $(abspath $(UI_SMOKE_OUT_ROOT))/$(1)/render-stats.tsv \
+    $(UI_REPLAY_XVFB) \
+    --env HOME=$(abspath $(UI_SMOKE_OUT_ROOT))/$(1)-home \
+    $(call ui_lib_env,$(abspath $(OUT))) \
+    --env XAPPLRESDIR=$(abspath $(MOSAIC_WORK_DIR)) \
+    --env XFILESEARCHPATH=$(abspath $(MOSAIC_WORK_DIR))/%N:$(abspath $(MOSAIC_WORK_DIR))/%N.ad
+
 $(UI_SMOKE_OUT_ROOT)/mosaic-home/.stamp: FORCE mosaic
-	$(Q)rm -rf $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-home
-	$(Q)rm -rf $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-home-home
-	$(Q)mkdir -p $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-home-home
-	$(Q)$(PYTHON) scripts/run-ui-replay.py \
-	    --name mosaic-home \
-	    --app $(abspath $(MOSAIC_BIN)) \
-	    --app-arg=-geometry --app-arg=$(MOSAIC_SMOKE_GEOMETRY) \
-	    --app-arg $(MOSAIC_SMOKE_URL) \
-	    --workdir $(abspath $(MOSAIC_WORK_DIR)) \
-	    --replay tests/ui/replays/mosaic-home.replay \
-	    --out-root $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-home \
-	    --display $(UI_REPLAY_DISPLAY) \
-	    --geometry $(UI_REPLAY_GEOMETRY) \
-	    --screenshot-command $(UI_REPLAY_SCREENSHOT_COMMAND) \
-	    --screenshot-region $(MOSAIC_SMOKE_REGION) \
-	    --in-process-snapshots \
-	    --render-stats $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-home/render-stats.tsv \
-	    $(UI_REPLAY_XVFB) \
-	    --env HOME=$(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-home-home \
-	    --env DYLD_LIBRARY_PATH=$(abspath $(OUT))$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH} \
-	    --env LD_LIBRARY_PATH=$(abspath $(OUT))$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} \
-	    --env XAPPLRESDIR=$(abspath $(MOSAIC_WORK_DIR)) \
-	    --env XFILESEARCHPATH=$(abspath $(MOSAIC_WORK_DIR))/%N:$(abspath $(MOSAIC_WORK_DIR))/%N.ad
-	$(Q)touch $@
+	$(call mosaic_smoke,mosaic-home,$(MOSAIC_SMOKE_URL))
 
 $(UI_SMOKE_OUT_ROOT)/mosaic-link/.stamp: FORCE mosaic \
     $(UI_SMOKE_OUT_ROOT)/mosaic-home/.stamp
-	$(Q)rm -rf $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-link
-	$(Q)rm -rf $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-link-home
-	$(Q)mkdir -p $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-link-home
-	$(Q)sleep 2
-	$(Q)$(PYTHON) scripts/run-ui-replay.py \
-	    --name mosaic-link \
-	    --app $(abspath $(MOSAIC_BIN)) \
-	    --app-arg=-geometry --app-arg=$(MOSAIC_SMOKE_GEOMETRY) \
-	    --app-arg $(MOSAIC_LINK_SMOKE_URL) \
-	    --workdir $(abspath $(MOSAIC_WORK_DIR)) \
-	    --replay tests/ui/replays/mosaic-link.replay \
-	    --out-root $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-link \
-	    --display $(UI_REPLAY_DISPLAY) \
-	    --geometry $(UI_REPLAY_GEOMETRY) \
-	    --screenshot-command $(UI_REPLAY_SCREENSHOT_COMMAND) \
-	    --screenshot-region $(MOSAIC_SMOKE_REGION) \
-	    --in-process-snapshots \
-	    --render-stats $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-link/render-stats.tsv \
-	    $(UI_REPLAY_XVFB) \
-	    --env HOME=$(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-link-home \
-	    --env DYLD_LIBRARY_PATH=$(abspath $(OUT))$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH} \
-	    --env LD_LIBRARY_PATH=$(abspath $(OUT))$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} \
-	    --env XAPPLRESDIR=$(abspath $(MOSAIC_WORK_DIR)) \
-	    --env XFILESEARCHPATH=$(abspath $(MOSAIC_WORK_DIR))/%N:$(abspath $(MOSAIC_WORK_DIR))/%N.ad
-	$(Q)touch $@
+	$(call mosaic_smoke,mosaic-link,$(MOSAIC_LINK_SMOKE_URL),2)
 
 $(UI_SMOKE_OUT_ROOT)/mosaic-url-edit/.stamp: FORCE mosaic \
     $(UI_SMOKE_OUT_ROOT)/mosaic-home/.stamp
-	$(Q)rm -rf $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-url-edit
-	$(Q)rm -rf $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-url-edit-home
-	$(Q)mkdir -p $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-url-edit-home
-	$(Q)sleep 2
-	$(Q)$(PYTHON) scripts/run-ui-replay.py \
-	    --name mosaic-url-edit \
-	    --app $(abspath $(MOSAIC_BIN)) \
-	    --app-arg=-geometry --app-arg=$(MOSAIC_SMOKE_GEOMETRY) \
-	    --app-arg $(MOSAIC_SMOKE_URL) \
-	    --workdir $(abspath $(MOSAIC_WORK_DIR)) \
-	    --replay tests/ui/replays/mosaic-url-edit.replay \
-	    --out-root $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-url-edit \
-	    --display $(UI_REPLAY_DISPLAY) \
-	    --geometry $(UI_REPLAY_GEOMETRY) \
-	    --screenshot-command $(UI_REPLAY_SCREENSHOT_COMMAND) \
-	    --screenshot-region $(MOSAIC_SMOKE_REGION) \
-	    --in-process-snapshots \
-	    --render-stats $(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-url-edit/render-stats.tsv \
-	    $(UI_REPLAY_XVFB) \
-	    --env HOME=$(abspath $(UI_SMOKE_OUT_ROOT))/mosaic-url-edit-home \
-	    --env DYLD_LIBRARY_PATH=$(abspath $(OUT))$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH} \
-	    --env LD_LIBRARY_PATH=$(abspath $(OUT))$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH} \
-	    --env XAPPLRESDIR=$(abspath $(MOSAIC_WORK_DIR)) \
-	    --env XFILESEARCHPATH=$(abspath $(MOSAIC_WORK_DIR))/%N:$(abspath $(MOSAIC_WORK_DIR))/%N.ad
-	$(Q)touch $@
+	$(call mosaic_smoke,mosaic-url-edit,$(MOSAIC_SMOKE_URL),2)
 
 mosaic-clean:
 	@echo "  CLEAN   mosaic"

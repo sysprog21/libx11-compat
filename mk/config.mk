@@ -1,3 +1,7 @@
+# Build output root: build/ (the default), a subdirectory of it such as
+# build/sdl3, a build-NAME top-level directory (build-sdl3), or a path outside
+# the tree. scripts/sync-upstream-headers.py stages the upstream headers under
+# $(OUT)/upstream and refuses any other in-tree destination (OUT=src).
 OUT ?= build
 TARGET ?= $(OUT)/libX11-compat.so
 

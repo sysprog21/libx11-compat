@@ -89,23 +89,12 @@ MOSAIC_WASM_LDFLAGS := $(abspath $(WASM_APP_YIELD_OBJS)) $(SDL_PORT_FLAGS) \
 $(MOSAIC_WASM_STAMP): $(MOSAIC_SOURCE_STAMP) $(MOSAIC_PATCHES) $(TARGET) \
     $(LIBXT_TARGET) $(LIBXPM_TARGET) $(XMU_COMPAT_TARGET) \
     $(MOTIF_WASM_LIBXM) $(MOTIF_WASM_LIBMRM) $(WASM_APP_YIELD_OBJS) \
-    $(WASM_FONT_STAMP) $(MOSAIC_WASM_FIXTURES) $(WASM_SHELL) mk/wasm-mosaic.mk
+    $(WASM_FONT_STAMP) $(MOSAIC_WASM_FIXTURES) $(WASM_SHELL) mk/wasm-mosaic.mk mk/app-template.mk
 	@echo "  SYSROOT mosaic (wasm)"
 	$(Q)rm -rf $(MOSAIC_WASM_DIR)
-	$(Q)mkdir -p $(MOSAIC_WASM_SYSROOT)/X11/extensions $(MOSAIC_WASM_SYSROOT)/Xm \
-	    $(MOSAIC_WASM_LIBDIR)
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/*; do \
-	    b=$$(basename "$$e"); [ "$$b" = extensions ] && continue; \
-	    ln -sf "$$e" "$(MOSAIC_WASM_SYSROOT)/X11/$$b"; done
-	$(Q)for e in $(abspath $(OUT)/upstream/include)/X11/extensions/* \
-	             $(abspath include)/X11/extensions/*; do \
-	    ln -sf "$$e" "$(MOSAIC_WASM_SYSROOT)/X11/extensions/$$(basename "$$e")"; done
-	$(Q)for e in $(abspath include)/X11/*; do \
-	    b=$$(basename "$$e"); [ -e "$(MOSAIC_WASM_SYSROOT)/X11/$$b" ] || \
-	        ln -sf "$$e" "$(MOSAIC_WASM_SYSROOT)/X11/$$b"; done
-	$(Q)for h in $(abspath $(MOTIF_SRC_DIR))/lib/Xm/*.h \
-	             $(abspath $(MOTIF_WASM_BUILD_DIR))/lib/Xm/*.h; do \
-	    ln -sf "$$h" "$(MOSAIC_WASM_SYSROOT)/Xm/$$(basename "$$h")"; done
+	$(Q)mkdir -p $(MOSAIC_WASM_LIBDIR)
+	$(call x11_header_sysroot,$(MOSAIC_WASM_SYSROOT),$(OUT)/upstream/include)
+	$(call motif_header_sysroot,$(MOSAIC_WASM_SYSROOT),$(MOTIF_WASM_BUILD_DIR))
 	@echo "  ALIAS   mosaic wasm libs"
 	$(Q)for pair in $(MOSAIC_WASM_REAL); do \
 	    a="$${pair%%:*}"; t="$${pair##*:}"; ln -sf "$$t" "$(MOSAIC_WASM_LIBDIR)/$$a"; \
@@ -158,7 +147,7 @@ $(OUT)/mosaic.data: $(MOSAIC_WASM_STAMP)
 # module as separate .js/.wasm/.data targets, so list them as prerequisites
 # here; without this, building (and bundling) mosaic.html stages no module and
 # the deployed showcase 404s on mosaic.js/.wasm.
-$(MOSAIC_WASM_HTML): $(MOSAIC_WASM_STAMP) $(WASM_SHELL) mk/wasm-mosaic.mk \
+$(MOSAIC_WASM_HTML): $(MOSAIC_WASM_STAMP) $(WASM_SHELL) mk/wasm-mosaic.mk mk/app-template.mk \
     $(OUT)/mosaic.js $(OUT)/mosaic.wasm $(OUT)/mosaic.data
 	@echo "  HTML    $@"
 	$(Q)sed 's#{{{ SCRIPT }}}#<script>document.body.classList.add("fullscreen-app");Module.libx11CompatFullscreenShell=true;Module.libx11CompatSkipInitialFocus=true;Module.libx11CompatBridgeDomEvents=true;Module.libx11CompatHasCcallBridge=true;Module.libx11CompatAssetVersion="20260802-mosaic-input";Module.locateFile=function(path,prefix){var p=path.replace(/^Mosaic\\./,"mosaic.");return /\\.(wasm|data)$$/.test(p)?(prefix||"")+p+"?v="+Module.libx11CompatAssetVersion:(prefix||"")+p;};</script><script src="mosaic.js?v=20260802-mosaic-input"></script>#' \

@@ -97,11 +97,9 @@ motif_runtime_env = \
 # disables all of that.
 ifeq ($(V),1)
   MOTIF_SUBMAKE := $(MAKE)
-  MOTIF_GIT_Q :=
   motif_log_redirect =
 else
   MOTIF_SUBMAKE := $(MAKE) -s
-  MOTIF_GIT_Q := --quiet
   motif_log_redirect = >> $(1) 2>&1 || { echo "  FAIL    see $(1)" >&2; tail -40 $(1) >&2; exit 1; }
 endif
 
@@ -166,14 +164,14 @@ $(MOTIF_SRC_STAMP): mk/motif.mk $(MOTIF_PATCHES) $(MOTIF_PATCH_LIST_FILE)
 	@echo "  GIT     $(MOTIF_URL)"
 	$(Q)mkdir -p $(dir $(MOTIF_SRC_DIR))
 	$(Q)test -d $(MOTIF_SRC_DIR)/.git || \
-	    git clone $(MOTIF_GIT_Q) $(MOTIF_URL) $(MOTIF_SRC_DIR)
+	    git clone $(GIT_Q) $(MOTIF_URL) $(MOTIF_SRC_DIR)
 	$(Q)cd $(MOTIF_SRC_DIR) && \
 	    { git ls-tree $(MOTIF_COMMIT) >/dev/null 2>&1 || \
-	      git fetch $(MOTIF_GIT_Q) origin $(MOTIF_COMMIT) || \
-	      git fetch $(MOTIF_GIT_Q) origin; } && \
-	    git checkout $(MOTIF_GIT_Q) -f --detach $(MOTIF_COMMIT) && \
-	    git reset --hard $(MOTIF_GIT_Q) $(MOTIF_COMMIT) >/dev/null && \
-	    git clean $(MOTIF_GIT_Q) -fdx >/dev/null
+	      git fetch $(GIT_Q) origin $(MOTIF_COMMIT) || \
+	      git fetch $(GIT_Q) origin; } && \
+	    git checkout $(GIT_Q) -f --detach $(MOTIF_COMMIT) && \
+	    git reset --hard $(GIT_Q) $(MOTIF_COMMIT) >/dev/null && \
+	    git clean $(GIT_Q) -fdx >/dev/null
 	$(Q)set -e; for patch in $(abspath $(MOTIF_PATCHES)); do \
 	    cd $(abspath $(MOTIF_SRC_DIR)); \
 	    if git apply --check "$$patch"; then \
@@ -339,13 +337,8 @@ UI_REPLAY_SCREENSHOT_COMMAND ?= auto
 UI_REPLAY_XVFB ?=
 UI_SMOKE_OUT_ROOT ?= $(OUT)/ui-smoke
 
-MOTIF_DIFF_REMOTE ?= node11
-MOTIF_DIFF_REMOTE_ROOT ?= /tmp/libx11-compat-motif-differential
 MOTIF_DIFF_DISPLAY ?= 100
-MOTIF_DIFF_JOBS ?= 1
 MOTIF_DIFF_FILTER ?=
-MOTIF_DIFF_INSTALL_DEPS ?= 0
-MOTIF_DIFF_LOCAL ?= 0
 
 # Thresholds calibrated to the GitHub Actions ubuntu-24.04 runner with
 # xfonts-base / 100dpi / 75dpi / scalable installed. Both sides now build
@@ -378,36 +371,18 @@ MOTIF_DIFF_ALLOW_MAE_CEILING ?= 0.20
 MOTIF_DIFF_ALLOW_CHANGED_CEILING ?= 0.45
 MOTIF_DIFF_CHANGED_THRESHOLD ?= 0.32
 MOTIF_DIFF_SECONDS ?= 3
-MOTIF_DIFF_GEOMETRY ?= 1280x1024x24
-MOTIF_DIFF_TOP ?= 12
-MOTIF_DIFF_COMPARE_LOCATION ?= $(if $(filter 1 yes true,$(MOTIF_DIFF_LOCAL)),local,remote)
-MOTIF_DIFF_OUT_ROOT ?= $(OUT)/motif-differential
 MOTIF_DIFF_REPRESENTATIVE_FILTER ?=
 MOTIF_DIFF_REPLAY ?= 0
 DIFFERENTIAL_REMOTE ?= 0
 
-motif_diff_env = \
-    MOTIF_DIFF_REMOTE='$(MOTIF_DIFF_REMOTE)' \
-    MOTIF_DIFF_REMOTE_ROOT='$(MOTIF_DIFF_REMOTE_ROOT)' \
-    MOTIF_DIFF_DISPLAY='$(MOTIF_DIFF_DISPLAY)' \
-    MOTIF_DIFF_JOBS='$(MOTIF_DIFF_JOBS)' \
-    MOTIF_DIFF_FILTER='$(MOTIF_DIFF_FILTER)' \
-    MOTIF_DIFF_MAE_THRESHOLD='$(MOTIF_DIFF_MAE_THRESHOLD)' \
-    MOTIF_DIFF_CHANGED_THRESHOLD='$(MOTIF_DIFF_CHANGED_THRESHOLD)' \
-    MOTIF_DIFF_ALLOW_DIFF='$(MOTIF_DIFF_ALLOW_DIFF)' \
-    MOTIF_DIFF_ALLOW_MAE_CEILING='$(MOTIF_DIFF_ALLOW_MAE_CEILING)' \
-    MOTIF_DIFF_ALLOW_CHANGED_CEILING='$(MOTIF_DIFF_ALLOW_CHANGED_CEILING)' \
-    MOTIF_DIFF_SECONDS='$(MOTIF_DIFF_SECONDS)' \
-    MOTIF_DIFF_GEOMETRY='$(MOTIF_DIFF_GEOMETRY)' \
-    MOTIF_DIFF_TOP='$(MOTIF_DIFF_TOP)' \
-    MOTIF_DIFF_COMPARE_LOCATION='$(MOTIF_DIFF_COMPARE_LOCATION)' \
-    MOTIF_DIFF_OUT_ROOT='$(abspath $(MOTIF_DIFF_OUT_ROOT))' \
-    MOTIF_DIFF_REPRESENTATIVE_FILTER='$(MOTIF_DIFF_REPRESENTATIVE_FILTER)' \
-    MOTIF_DIFF_REPLAY='$(MOTIF_DIFF_REPLAY)'
+$(eval $(call app_differential_defaults,MOTIF,motif))
+MOTIF_DIFF_EXTRA_VARS := MOTIF_DIFF_FILTER MOTIF_DIFF_ALLOW_DIFF \
+    MOTIF_DIFF_ALLOW_MAE_CEILING MOTIF_DIFF_ALLOW_CHANGED_CEILING \
+    MOTIF_DIFF_SECONDS MOTIF_DIFF_REPRESENTATIVE_FILTER MOTIF_DIFF_REPLAY
+motif_diff_args = --mode $(1) \
+    $(if $(filter 1 yes true,$(MOTIF_DIFF_REPLAY)),--replay-smoke)
 
-motif_ui_replay_env = \
-    --env DYLD_LIBRARY_PATH=$(abspath $(MOTIF_DEMOS_BUILD_DIR))/lib/Xm/.libs:$(abspath $(MOTIF_DEMOS_BUILD_DIR))/lib/Mrm/.libs:$(abspath $(MOTIF_DEMOS_BUILD_DIR))/clients/uil/.libs:$(abspath $(OUT))$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH} \
-    --env LD_LIBRARY_PATH=$(abspath $(MOTIF_DEMOS_BUILD_DIR))/lib/Xm/.libs:$(abspath $(MOTIF_DEMOS_BUILD_DIR))/lib/Mrm/.libs:$(abspath $(MOTIF_DEMOS_BUILD_DIR))/clients/uil/.libs:$(abspath $(OUT))$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}
+motif_ui_replay_env = $(call ui_lib_env,$(abspath $(MOTIF_DEMOS_BUILD_DIR))/lib/Xm/.libs:$(abspath $(MOTIF_DEMOS_BUILD_DIR))/lib/Mrm/.libs:$(abspath $(MOTIF_DEMOS_BUILD_DIR))/clients/uil/.libs:$(abspath $(OUT)))
 
 .PHONY: check-differential-motif check-differential-motif-full check-demos-motif motif-demos-screenshots check-paperplane-macos check-paperplane-linux check-smoke-motif profile-ui FORCE
 
@@ -416,19 +391,11 @@ motif_ui_replay_env = \
 ## by the GitHub Actions differential workflow); otherwise the script
 ## SSHes to MOTIF_DIFF_REMOTE.
 check-differential-motif:
-	$(Q)$(motif_diff_env) $(PYTHON) scripts/run-motif-differential-tests.py \
-	    --mode representative \
-	    $(if $(filter 1 yes true,$(MOTIF_DIFF_REPLAY)),--replay-smoke) \
-	    $(if $(filter 1 yes true,$(MOTIF_DIFF_INSTALL_DEPS)),--install-deps) \
-	    $(if $(filter 1 yes true,$(MOTIF_DIFF_LOCAL)),--local)
+	$(call run_differential,MOTIF,motif,$(MOTIF_DIFF_EXTRA_VARS),$(call motif_diff_args,representative))
 
 ## Compare all Motif demo screenshots for system libX11 vs libx11-compat.
 check-differential-motif-full:
-	$(Q)$(motif_diff_env) $(PYTHON) scripts/run-motif-differential-tests.py \
-	    --mode full \
-	    $(if $(filter 1 yes true,$(MOTIF_DIFF_REPLAY)),--replay-smoke) \
-	    $(if $(filter 1 yes true,$(MOTIF_DIFF_INSTALL_DEPS)),--install-deps) \
-	    $(if $(filter 1 yes true,$(MOTIF_DIFF_LOCAL)),--local)
+	$(call run_differential,MOTIF,motif,$(MOTIF_DIFF_EXTRA_VARS),$(call motif_diff_args,full))
 
 ## Run Motif demo process smoke checks
 check-demos-motif: $(MOTIF_DEMOS_BUILD_STAMP)
