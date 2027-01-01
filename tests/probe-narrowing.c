@@ -55,6 +55,15 @@ int main(void)
     XDrawLines(d, p, g, wideRel, 2, CoordModePrevious);
     dump(d, p, "wide-rel-cross");
     clear(d, p, g);
+
+    /* A point equal to the one before it is dropped, so the cap is on the last
+     * point that moved.
+     */
+    XSetLineAttributes(d, g, 6, LineSolid, CapProjecting, JoinMiter);
+    XPoint projecting[] = {{32767, 12}, {100, 0}, {-32768, 0}, {0, 0}};
+    XDrawLines(d, p, g, projecting, 4, CoordModePrevious);
+    dump(d, p, "wide-rel-projecting-repeat");
+    clear(d, p, g);
     XSetLineAttributes(d, g, 3, LineSolid, CapButt, JoinBevel);
     XDrawRectangle(d, p, g, 4, 4, 32780, 6);
     dump(d, p, "rect-far");
