@@ -8,6 +8,7 @@
 #include <stdlib.h>
 
 #include "drawing.h"
+#include "events.h"
 #include "display.h"
 #include "resource-types.h"
 
@@ -22,25 +23,13 @@ Bool XShapeQueryExtension(Display *dpy, int *event_basep, int *error_basep)
     return XQueryExtension(dpy, SHAPENAME, &opcode, event_basep, error_basep);
 }
 
-static Bool shapeSlots(WindowStruct *window,
-                       int kind,
-                       SDL_Surface ***maskSlot,
-                       int **offsetXSlot,
-                       int **offsetYSlot)
+static ShapeMask *shapeOf(WindowStruct *window, int kind)
 {
-    if (kind == ShapeBounding) {
-        *maskSlot = &window->shapeBoundingMask;
-        *offsetXSlot = &window->shapeBoundingOffsetX;
-        *offsetYSlot = &window->shapeBoundingOffsetY;
-        return True;
-    }
-    if (kind == ShapeClip) {
-        *maskSlot = &window->shapeClipMask;
-        *offsetXSlot = &window->shapeClipOffsetX;
-        *offsetYSlot = &window->shapeClipOffsetY;
-        return True;
-    }
-    return False;
+    if (kind == ShapeBounding)
+        return &window->shapeBounding;
+    if (kind == ShapeClip)
+        return &window->shapeClip;
+    return NULL;
 }
 
 static Bool isValidShapeOp(int op)
@@ -125,7 +114,21 @@ static SDL_Surface *copyShapeSurface(SDL_Surface *src)
     if (!copy)
         return NULL;
     Uint32 white = SDL_MapRGBA(XC_SURFACE_FORMAT(copy), 255, 255, 255, 255);
+    const Uint32 bits = standardMaskBits(src);
+    const Uint32 copyBits = standardMaskBits(copy);
     for (int y = 0; y < src->h; y++) {
+        if (bits && copyBits) {
+            const Uint32 *from =
+                (const Uint32 *) ((const Uint8 *) src->pixels +
+                                  (size_t) y * (size_t) src->pitch);
+            Uint32 *to = (Uint32 *) ((Uint8 *) copy->pixels +
+                                     (size_t) y * (size_t) copy->pitch);
+            for (int x = 0; x < src->w; x++) {
+                if (from[x] & bits)
+                    to[x] = white;
+            }
+            continue;
+        }
         for (int x = 0; x < src->w; x++) {
             if (maskPixelActive(src, x, y))
                 putPixel(copy, (unsigned int) x, (unsigned int) y, white);
@@ -267,7 +270,7 @@ static SDL_Surface *combineShapeSurfaces(WindowStruct *window,
     return out;
 }
 
-static Bool shapeActiveExtents(SDL_Surface *mask,
+static Bool shapeActiveExtents(const pixman_region32_t *region,
                                int offsetX,
                                int offsetY,
                                int *x,
@@ -275,29 +278,15 @@ static Bool shapeActiveExtents(SDL_Surface *mask,
                                unsigned int *w,
                                unsigned int *h)
 {
-    Bool found = False;
+    Bool found = pixman_region32_not_empty((pixman_region32_t *) region);
     int64_t minX = 0, minY = 0, maxX = 0, maxY = 0;
-    for (int yy = 0; yy < mask->h; yy++) {
-        for (int xx = 0; xx < mask->w; xx++) {
-            if (!maskPixelActive(mask, xx, yy))
-                continue;
-            int64_t wx = (int64_t) xx + (int64_t) offsetX;
-            int64_t wy = (int64_t) yy + (int64_t) offsetY;
-            if (!found) {
-                minX = maxX = wx;
-                minY = maxY = wy;
-                found = True;
-                continue;
-            }
-            if (wx < minX)
-                minX = wx;
-            if (wy < minY)
-                minY = wy;
-            if (wx > maxX)
-                maxX = wx;
-            if (wy > maxY)
-                maxY = wy;
-        }
+    if (found) {
+        const pixman_box32_t *box =
+            pixman_region32_extents((pixman_region32_t *) region);
+        minX = (int64_t) box->x1 + offsetX;
+        minY = (int64_t) box->y1 + offsetY;
+        maxX = (int64_t) box->x2 - 1 + offsetX;
+        maxY = (int64_t) box->y2 - 1 + offsetY;
     }
     if (!found) {
         if (x)
@@ -323,9 +312,8 @@ static Bool shapeActiveExtents(SDL_Surface *mask,
     return True;
 }
 
-static void repaintBoundingMask(Display *display, Window dest)
+static void repaintBoundingMask(Window dest)
 {
-    (void) display;
     WindowStruct *window = GET_WINDOW_STRUCT(dest);
     SDL_Renderer *destRenderer = getWindowRenderer(dest);
     if (!destRenderer)
@@ -336,35 +324,66 @@ static void repaintBoundingMask(Display *display, Window dest)
     unsigned int maxX =
         window->w > (unsigned int) INT_MAX ? (unsigned int) INT_MAX : window->w;
 
-    /* Paint the pixels outside the mask as horizontal runs, a batch of them per
-     * call, rather than one draw call for each pixel.
+    /* Paint what the mask leaves out: the window's rectangle minus the region
+     * read from the mask when it was installed, moved to where the mask sits.
+     * An offset this large puts the whole mask outside any window.
      */
+    const ShapeMask *shape = &window->shapeBounding;
+    const int64_t limit = (int64_t) 1 << 28;
+    int64_t shiftX = shape->offsetX, shiftY = shape->offsetY;
+    pixman_region32_t hole, inside;
+    pixman_region32_init_rect(&hole, 0, 0, (unsigned) maxX, (unsigned) maxY);
+    pixman_region32_init(&inside);
+    if (shiftX <= -limit || shiftX >= limit || shiftY <= -limit ||
+        shiftY >= limit) {
+        /* The mask lies wholly outside the window: all of it is cut out. */
+    } else if (pixman_region32_copy(&inside, &shape->region)) {
+        pixman_region32_translate(&inside, (int) shiftX, (int) shiftY);
+        if (!pixman_region32_subtract(&hole, &hole, &inside))
+            pixman_region32_clear(&hole);
+    } else {
+        /* Out of memory: paint nothing rather than the wrong thing. */
+        pixman_region32_clear(&hole);
+    }
+    pixman_region32_fini(&inside);
+
     enum { RUN_BATCH = 1024 };
     SDL_Rect runs[RUN_BATCH];
-    int used = 0;
-    for (unsigned int y = 0; y < maxY; y++) {
-        unsigned int x = 0;
-        while (x < maxX) {
-            unsigned int start = x;
-            while (x < maxX &&
-                   !shapeSurfaceContains(window->shapeBoundingMask,
-                                         window->shapeBoundingOffsetX,
-                                         window->shapeBoundingOffsetY, x, y))
-                x++;
-            if (x > start) {
-                runs[used++] =
-                    (SDL_Rect) {(int) start, (int) y, (int) (x - start), 1};
-                if (used == RUN_BATCH) {
-                    SDL_RenderFillRects(destRenderer, runs, used);
-                    used = 0;
-                }
-            }
-            x++;
+    int used = 0, count = 0;
+    const pixman_box32_t *boxes = pixman_region32_rectangles(&hole, &count);
+    for (int i = 0; i < count; i++) {
+        runs[used++] =
+            (SDL_Rect) {boxes[i].x1, boxes[i].y1, boxes[i].x2 - boxes[i].x1,
+                        boxes[i].y2 - boxes[i].y1};
+        if (used == RUN_BATCH) {
+            SDL_RenderFillRects(destRenderer, runs, used);
+            used = 0;
         }
     }
     if (used)
         SDL_RenderFillRects(destRenderer, runs, used);
+    pixman_region32_fini(&hole);
     presentDrawableIfVisible(dest);
+}
+
+/* What the shape cuts out of a child shows its parent. Clearing the parent over
+ * the child's frame paints only where the parent itself is visible, which after
+ * a bounding shape includes the cut-out part, and the Expose asks the parent's
+ * client to draw what it keeps there.
+ */
+void showParentThroughShape(Display *dpy, Window dest)
+{
+    WindowStruct *window = GET_WINDOW_STRUCT(dest);
+    Window parent = GET_PARENT(dest);
+    if (parent == None || parent == SCREEN_WINDOW || IS_INPUT_ONLY(dest) ||
+        window->mapState == UnMapped ||
+        GET_WINDOW_STRUCT(parent)->mapState == UnMapped ||
+        window->w > (unsigned) INT_MAX || window->h > (unsigned) INT_MAX)
+        return;
+    compatClearWindowAreaExceptChild(dpy, parent, window->x, window->y,
+                                     window->w, window->h, False, None);
+    SDL_Rect frame = {window->x, window->y, (int) window->w, (int) window->h};
+    postExposeEvent(dpy, parent, &frame, 1);
 }
 
 Status XShapeQueryVersion(Display *dpy,
@@ -407,16 +426,14 @@ static void installShapeCombine(Display *dpy,
                                 int op)
 {
     WindowStruct *window = GET_WINDOW_STRUCT(dest);
-    SDL_Surface **maskSlot = NULL;
-    int *offsetXSlot = NULL;
-    int *offsetYSlot = NULL;
-    if (!shapeSlots(window, destKind, &maskSlot, &offsetXSlot, &offsetYSlot))
+    ShapeMask *shape = shapeOf(window, destKind);
+    if (!shape)
         return;
 
     int newOffsetX = 0, newOffsetY = 0;
     SDL_Surface *newMask = combineShapeSurfaces(
-        window, *maskSlot, *offsetXSlot, *offsetYSlot, srcSurface, srcOffsetX,
-        srcOffsetY, op, &newOffsetX, &newOffsetY);
+        window, shape->mask, shape->offsetX, shape->offsetY, srcSurface,
+        srcOffsetX, srcOffsetY, op, &newOffsetX, &newOffsetY);
 
     /* NULL from a real source means the combine failed: keep the existing mask.
      * NULL from a NULL source under ShapeSet is the explicit clear, which drops
@@ -428,9 +445,6 @@ static void installShapeCombine(Display *dpy,
     /* Read the new mask's active pixels before anything is replaced, so that
      * running out of memory keeps the shape the window has.
      */
-    pixman_region32_t *regionSlot = destKind == ShapeBounding
-                                        ? &window->shapeBoundingRegion
-                                        : &window->shapeClipRegion;
     pixman_region32_t newRegion;
     pixman_region32_init(&newRegion);
     if (newMask && !initShapeMaskRegion(newMask, &newRegion)) {
@@ -438,17 +452,24 @@ static void installShapeCombine(Display *dpy,
         return;
     }
 
-    if (*maskSlot)
-        SDL_FreeSurface(*maskSlot);
-    *maskSlot = newMask;
-    pixman_region32_fini(regionSlot);
-    *regionSlot = newRegion;
-    *offsetXSlot = newMask ? newOffsetX : 0;
-    *offsetYSlot = newMask ? newOffsetY : 0;
+    /* Setting the shape a window already has changes nothing, and must not
+     * repaint its parent or send it an Expose.
+     */
+    if (newMask && shape->mask && newOffsetX == shape->offsetX &&
+        newOffsetY == shape->offsetY &&
+        pixman_region32_equal(&shape->region, &newRegion)) {
+        pixman_region32_fini(&newRegion);
+        SDL_FreeSurface(newMask);
+        return;
+    }
+
+    shapeMaskInstall(shape, newMask, &newRegion, newOffsetX, newOffsetY);
 
     invalidateShapeDependents(dest);
-    if (destKind == ShapeBounding && *maskSlot)
-        repaintBoundingMask(dpy, dest);
+    if (destKind == ShapeBounding && shape->mask) {
+        repaintBoundingMask(dest);
+        showParentThroughShape(dpy, dest);
+    }
 }
 
 /* Rasterize a rectangle list into a shape mask surface: pixels inside the union
@@ -687,10 +708,8 @@ void XShapeCombineShape(Display *dpy,
         return;
 
     WindowStruct *srcWindow = GET_WINDOW_STRUCT(src);
-    SDL_Surface **srcMaskSlot = NULL;
-    int *srcOffXSlot = NULL, *srcOffYSlot = NULL;
-    if (!shapeSlots(srcWindow, srcKind, &srcMaskSlot, &srcOffXSlot,
-                    &srcOffYSlot))
+    const ShapeMask *srcShape = shapeOf(srcWindow, srcKind);
+    if (!srcShape)
         return;
 
     /* The source is another window's installed shape. When that window is
@@ -703,9 +722,9 @@ void XShapeCombineShape(Display *dpy,
      * and XShapeQueryExtents. Real X includes the border in the bounding shape;
      * honoring that would be a layer-wide convention change, not a local one.
      */
-    SDL_Surface *srcSurface = *srcMaskSlot;
+    SDL_Surface *srcSurface = srcShape->mask;
     SDL_Surface *ownedSurface = NULL;
-    int srcBaseX = *srcOffXSlot, srcBaseY = *srcOffYSlot;
+    int srcBaseX = srcShape->offsetX, srcBaseY = srcShape->offsetY;
     if (!srcSurface) {
         if (srcWindow->w > (unsigned int) INT_MAX ||
             srcWindow->h > (unsigned int) INT_MAX)
@@ -738,27 +757,25 @@ void XShapeOffsetShape(Display *dpy, XID dest, int destKind, int xOff, int yOff)
     if (dest == None || !IS_TYPE(dest, WINDOW))
         return;
     WindowStruct *window = GET_WINDOW_STRUCT(dest);
-    SDL_Surface **maskSlot = NULL;
-    int *offsetXSlot = NULL, *offsetYSlot = NULL;
-    if (!shapeSlots(window, destKind, &maskSlot, &offsetXSlot, &offsetYSlot))
-        return;
+    ShapeMask *shape = shapeOf(window, destKind);
 
     /* Translating an absent shape is a no-op: an unshaped window stays
      * rectangular.
      */
-    if (!*maskSlot)
+    if (!shape || !shape->mask)
         return;
 
     int newX = 0, newY = 0;
-    if (!addShapeOffset(*offsetXSlot, xOff, &newX) ||
-        !addShapeOffset(*offsetYSlot, yOff, &newY))
+    if (!addShapeOffset(shape->offsetX, xOff, &newX) ||
+        !addShapeOffset(shape->offsetY, yOff, &newY))
         return;
-    *offsetXSlot = newX;
-    *offsetYSlot = newY;
+    shapeMaskMove(shape, newX, newY);
 
     invalidateShapeDependents(dest);
-    if (destKind == ShapeBounding)
-        repaintBoundingMask(dpy, dest);
+    if (destKind == ShapeBounding) {
+        repaintBoundingMask(dest);
+        showParentThroughShape(dpy, dest);
+    }
 }
 
 Status XShapeQueryExtents(Display *dpy,
@@ -778,16 +795,17 @@ Status XShapeQueryExtents(Display *dpy,
     if (w == None || !IS_TYPE(w, WINDOW))
         return 0;
     WindowStruct *window = GET_WINDOW_STRUCT(w);
-    SDL_Surface *bm = window->shapeBoundingMask;
-    SDL_Surface *cm = window->shapeClipMask;
+    SDL_Surface *bm = window->shapeBounding.mask;
+    SDL_Surface *cm = window->shapeClip.mask;
     int bx = 0, by = 0, cx = 0, cy = 0;
     unsigned int bw = window->w, bh = window->h, cw = window->w, ch = window->h;
     if (bm)
-        shapeActiveExtents(bm, window->shapeBoundingOffsetX,
-                           window->shapeBoundingOffsetY, &bx, &by, &bw, &bh);
+        shapeActiveExtents(&window->shapeBounding.region,
+                           window->shapeBounding.offsetX,
+                           window->shapeBounding.offsetY, &bx, &by, &bw, &bh);
     if (cm)
-        shapeActiveExtents(cm, window->shapeClipOffsetX,
-                           window->shapeClipOffsetY, &cx, &cy, &cw, &ch);
+        shapeActiveExtents(&window->shapeClip.region, window->shapeClip.offsetX,
+                           window->shapeClip.offsetY, &cx, &cy, &cw, &ch);
     if (bShaped)
         *bShaped = bm != NULL;
     if (cShaped)
@@ -907,11 +925,11 @@ XRectangle *XShapeGetRectangles(Display *dpy,
 
     WindowStruct *win = GET_WINDOW_STRUCT(window);
     SDL_Surface *mask =
-        kind == ShapeBounding ? win->shapeBoundingMask : win->shapeClipMask;
-    int offsetX = kind == ShapeBounding ? win->shapeBoundingOffsetX
-                                        : win->shapeClipOffsetX;
-    int offsetY = kind == ShapeBounding ? win->shapeBoundingOffsetY
-                                        : win->shapeClipOffsetY;
+        kind == ShapeBounding ? win->shapeBounding.mask : win->shapeClip.mask;
+    int offsetX = kind == ShapeBounding ? win->shapeBounding.offsetX
+                                        : win->shapeClip.offsetX;
+    int offsetY = kind == ShapeBounding ? win->shapeBounding.offsetY
+                                        : win->shapeClip.offsetY;
     if (!mask) {
         if (win->w > USHRT_MAX || win->h > USHRT_MAX)
             return NULL;

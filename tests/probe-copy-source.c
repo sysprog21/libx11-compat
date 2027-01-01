@@ -165,6 +165,32 @@ static void shapedAncestors(Window top, Pixmap target)
     XDestroyWindow(dpy, holder);
 }
 
+/* A child moved partly outside the shape of its parent. What lies outside the
+ * shape belongs to the grandparent, so the child must not paint there, and the
+ * pixels it left behind show the parent again.
+ */
+static void movedUnderShape(Window top)
+{
+    Window stage = XCreateSimpleWindow(dpy, top, 50, 0, W, H, 0, 0, 0x606060);
+    waitExposed(stage);
+    Window parent = XCreateSimpleWindow(dpy, stage, 0, 0, W, H, 0, 0, 0x505050);
+    XRectangle inside = {0, 0, 20, H};
+    XShapeCombineRectangles(dpy, parent, ShapeBounding, 0, 0, &inside, 1,
+                            ShapeSet, Unsorted);
+    Window child =
+        XCreateSimpleWindow(dpy, parent, 0, 0, 10, 10, 0, 0, SIBLING);
+    waitExposed(parent);
+    waitExposed(child);
+    XSync(dpy, False);
+    printf("before the move\n");
+    report(stage);
+    XMoveWindow(dpy, child, 18, 0);
+    XSync(dpy, False);
+    printf("child moved from x 0 to 18 under a parent shaped to x < 20\n");
+    report(stage);
+    XDestroyWindow(dpy, stage);
+}
+
 int main(void)
 {
     dpy = XOpenDisplay(NULL);
@@ -290,6 +316,7 @@ int main(void)
         }
     }
     shapedAncestors(top, target);
+    movedUnderShape(top);
     XCloseDisplay(dpy);
     return 0;
 }

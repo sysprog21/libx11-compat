@@ -494,6 +494,7 @@ static void checkSharedFaceThreads(Display *display)
         {display, openMono(display, 0, 16), 2, 0},
     };
     pthread_t threads[2];
+    CHECK(workers[0].font && workers[1].font);
     for (int i = 0; i < 2; i++)
         CHECK(pthread_create(&threads[i], NULL, faceWorker, &workers[i]) == 0);
     for (int i = 0; i < 2; i++)

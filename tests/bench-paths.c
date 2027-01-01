@@ -13,6 +13,16 @@
  * the output can be read as it is.
  */
 static int jsonMode;
+
+/* With --only NAME, run just the benchmarks whose function name contains NAME,
+ * so one case can be profiled without the rest.
+ */
+static const char *onlyName;
+#define RUN(fn, ...)                            \
+    do {                                        \
+        if (!onlyName || strstr(#fn, onlyName)) \
+            fn(__VA_ARGS__);                    \
+    } while (0)
 #define INFO (jsonMode ? stderr : stdout)
 
 static double now_seconds(void)
@@ -462,13 +472,63 @@ static void bench_xft_text(Display *display, Window root)
     XFreePixmap(display, target);
 }
 
+/* Installing a 1000x1000 round mask reads every pixel of it, and asking for the
+ * extents afterwards is a query that can be answered from what is installed.
+ */
+static void bench_shape_mask(Display *display, Window root)
+{
+    enum { SIZE = 1000, INSTALLS = 20, QUERIES = 100 };
+    Window window =
+        XCreateSimpleWindow(display, root, 0, 0, SIZE, SIZE, 0, 0, 0);
+
+    /* Two different masks, installed in turn: setting the shape a window
+     * already has does nothing, and that is not what is being timed.
+     */
+    Pixmap mask = XCreatePixmap(display, root, SIZE, SIZE, 1);
+    Pixmap other = XCreatePixmap(display, root, SIZE, SIZE, 1);
+    GC gc = XCreateGC(display, mask, 0, NULL);
+    Pixmap masks[2] = {mask, other};
+    for (int i = 0; i < 2; i++) {
+        XSetForeground(display, gc, 0);
+        XFillRectangle(display, masks[i], gc, 0, 0, SIZE, SIZE);
+        XSetForeground(display, gc, 1);
+        XFillArc(display, masks[i], gc, i * 100, i * 100, SIZE - i * 200,
+                 SIZE - i * 200, 0, 360 * 64);
+    }
+    XSync(display, False);
+
+    double start = now_seconds();
+    for (int i = 0; i < INSTALLS; i++)
+        XShapeCombineMask(display, window, ShapeBounding, 0, 0, masks[i & 1],
+                          ShapeSet);
+    XSync(display, False);
+    report("shape-XShapeCombineMask-1000", now_seconds() - start, INSTALLS);
+
+    start = now_seconds();
+    for (int i = 0; i < QUERIES; i++) {
+        Bool bounding, clip;
+        int x, y, cx, cy;
+        unsigned int w, h, cw, ch;
+        XShapeQueryExtents(display, window, &bounding, &x, &y, &w, &h, &clip,
+                           &cx, &cy, &cw, &ch);
+    }
+    report("shape-XShapeQueryExtents", now_seconds() - start, QUERIES);
+
+    XFreeGC(display, gc);
+    XFreePixmap(display, mask);
+    XFreePixmap(display, other);
+    XDestroyWindow(display, window);
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--json") == 0) {
             jsonMode = 1;
+        } else if (strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
+            onlyName = argv[++i];
         } else {
-            fprintf(stderr, "usage: bench-paths [--json]\n");
+            fprintf(stderr, "usage: bench-paths [--json] [--only NAME]\n");
             return 2;
         }
     }
@@ -482,20 +542,21 @@ int main(int argc, char **argv)
         XCreatePixmap(display, root, 128, 128, DefaultDepth(display, 0));
     GC gc = XCreateGC(display, pixmap, 0, NULL);
     XSetForeground(display, gc, 0xFFFF0000);
-    bench_many_small_draw_arcs(display, pixmap, gc);
-    bench_large_fill_arc(display, pixmap, gc);
-    bench_convex_polygon(display, pixmap, gc);
-    bench_self_intersecting_polygon(display, pixmap, gc);
-    bench_wide_line(display, pixmap, gc);
-    bench_idle_window_flush(display, root);
-    bench_visible_window_fill_rectangles(display, root);
-    bench_visible_window_draw_strings(display, root);
-    bench_next_event_with_queued_motion(display, root);
-    bench_checkerboard_clip_draw_point(display, root);
-    bench_shaped_window_copy(display, root);
-    bench_software_xor_reads(display, root);
-    bench_pixmap_requests(display, root);
-    bench_xft_text(display, root);
+    RUN(bench_many_small_draw_arcs, display, pixmap, gc);
+    RUN(bench_large_fill_arc, display, pixmap, gc);
+    RUN(bench_convex_polygon, display, pixmap, gc);
+    RUN(bench_self_intersecting_polygon, display, pixmap, gc);
+    RUN(bench_wide_line, display, pixmap, gc);
+    RUN(bench_idle_window_flush, display, root);
+    RUN(bench_visible_window_fill_rectangles, display, root);
+    RUN(bench_visible_window_draw_strings, display, root);
+    RUN(bench_next_event_with_queued_motion, display, root);
+    RUN(bench_checkerboard_clip_draw_point, display, root);
+    RUN(bench_shaped_window_copy, display, root);
+    RUN(bench_software_xor_reads, display, root);
+    RUN(bench_pixmap_requests, display, root);
+    RUN(bench_shape_mask, display, root);
+    RUN(bench_xft_text, display, root);
     XFreeGC(display, gc);
     XFreePixmap(display, pixmap);
     XCloseDisplay(display);

@@ -130,6 +130,12 @@ Bool shapeSurfaceContains(SDL_Surface *mask,
                           int offsetY,
                           int64_t x,
                           int64_t y);
+
+/* Repaint the parent over the frame of a window whose bounding shape cuts part
+ * of it out, so the cut-out shows the parent and not what was painted there.
+ */
+void showParentThroughShape(Display *dpy, Window dest);
+
 SDL_Renderer *getWindowRenderer(Window window);
 unsigned char *glxAcquireCompositeReadback(Window window, size_t need);
 void glxCompositeToWindow(Window window,

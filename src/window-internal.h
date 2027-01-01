@@ -182,6 +182,23 @@ const pixman_region32_t *ensureUnobscuredRegion(Window window);
  */
 Bool initShapeMaskRegion(SDL_Surface *mask, pixman_region32_t *out);
 
+/* The colour bits of a pixel of a mask made by the library, or 0 when the
+ * surface has another layout and its pixels must be read one at a time.
+ */
+Uint32 standardMaskBits(SDL_Surface *mask);
+
+/* The only writers of a ShapeMask. Install takes ownership of the mask and the
+ * region and frees what it replaces; a NULL mask clears the shape.
+ */
+void shapeMaskInit(ShapeMask *shape);
+void shapeMaskInstall(ShapeMask *shape,
+                      SDL_Surface *mask,
+                      pixman_region32_t *region,
+                      int offsetX,
+                      int offsetY);
+void shapeMaskMove(ShapeMask *shape, int offsetX, int offsetY);
+void shapeMaskFree(ShapeMask *shape);
+
 /* The part of a region kept in coordinates based at (baseX, baseY) that lies
  * inside within, given in the coordinates of the result, into the uninitialized
  * out. Regions are banded, so the rows are found by bisection and the cost

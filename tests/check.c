@@ -20057,6 +20057,90 @@ static int test_shape_mask(Display *display)
     return 1;
 }
 
+/* Sliding a bounding shape uncovers part of what lies behind the window, which
+ * has to show the parent and ask the parent's client to draw it.
+ */
+static int test_shape_offset_exposes_parent(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window parent = XCreateSimpleWindow(display, root, 0, 0, 100, 100, 0, 0, 0);
+    Window child =
+        XCreateSimpleWindow(display, parent, 10, 10, 40, 40, 0, 0, 0);
+    CHECK(parent != None && child != None, "shape expose: window creation");
+    XSelectInput(display, parent, ExposureMask);
+    XMapWindow(display, parent);
+    XMapWindow(display, child);
+    XRectangle half = {0, 0, 20, 40};
+    XShapeCombineRectangles(display, child, ShapeBounding, 0, 0, &half, 1,
+                            ShapeSet, Unsorted);
+    XSync(display, False);
+    XEvent event;
+    while (XCheckTypedWindowEvent(display, parent, Expose, &event))
+        ;
+
+    XShapeOffsetShape(display, child, ShapeBounding, 10, 0);
+    XSync(display, False);
+    Bool exposed = XCheckTypedWindowEvent(display, parent, Expose, &event);
+    XDestroyWindow(display, child);
+    XDestroyWindow(display, parent);
+    XSync(display, False);
+    CHECK(exposed, "shape expose: sliding a shape did not expose the parent");
+    return 1;
+}
+
+/* A shape offset far outside the window leaves the mask wholly outside it, so
+ * the bounding shape cuts out the whole window instead of leaving it painted.
+ */
+static int test_shape_mask_far_offset(Display *display)
+{
+    enum { W = 16, H = 16, FAR = 1 << 28 };
+    Window root = DefaultRootWindow(display);
+    int depth = DefaultDepth(display, DefaultScreen(display));
+    Window window = XCreateSimpleWindow(display, root, 0, 0, W, H, 0, 0, 0);
+    CHECK(window != None, "shape far: window creation failed");
+    CHECK(XMapWindow(display, window), "shape far: window map failed");
+    GC gc = XCreateGC(display, window, 0, NULL);
+    CHECK(gc, "shape far: GC creation failed");
+    XSetForeground(display, gc, 0xFF0000FF);
+    CHECK(XFillRectangle(display, window, gc, 0, 0, W, H),
+          "shape far: baseline fill failed");
+
+    Pixmap mask = XCreatePixmap(display, window, W, H, depth);
+    CHECK(mask != None, "shape far: mask creation failed");
+    GC maskGC = XCreateGC(display, mask, 0, NULL);
+    CHECK(maskGC, "shape far: mask GC creation failed");
+    XSetForeground(display, maskGC, 0xFFFFFFFF);
+    CHECK(XFillRectangle(display, mask, maskGC, 0, 0, W, H),
+          "shape far: mask fill failed");
+    XFreeGC(display, maskGC);
+
+    const int offsets[][2] = {
+        {FAR, 0},           {-FAR, 0},         {0, FAR},     {0, -FAR},
+        {INT_MAX, 0},       {INT_MIN, 0},      {0, INT_MAX}, {0, INT_MIN},
+        {INT_MAX, INT_MAX}, {INT_MIN, INT_MIN}};
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+        XSetForeground(display, gc, 0xFF0000FF);
+        CHECK(XFillRectangle(display, window, gc, 0, 0, W, H),
+              "shape far: refill failed");
+        XShapeCombineMask(display, window, ShapeBounding, offsets[i][0],
+                          offsets[i][1], mask, ShapeSet);
+        XImage *image =
+            XGetImage(display, window, 0, 0, W, H, AllPlanes, ZPixmap);
+        CHECK(image != NULL, "shape far: readback failed");
+        int blue = 0;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                blue += (XGetPixel(image, x, y) & 0xFFFFFF) == 0x0000FF;
+        XDestroyImage(image);
+        CHECK(blue == 0, "shape far: window kept pixels outside the shape");
+        XShapeCombineMask(display, window, ShapeBounding, 0, 0, None, ShapeSet);
+    }
+    XFreePixmap(display, mask);
+    XFreeGC(display, gc);
+    XDestroyWindow(display, window);
+    return 1;
+}
+
 /* Bounding and clip masks must compose by intersection: a pixel is preserved
  * when EITHER mask excludes it. Install two disjoint holes, one via
  * ShapeBounding and one via ShapeClip, and verify that pixels in either hole
@@ -23557,6 +23641,8 @@ int main(void)
     run_test("im_commit_ownership", test_im_commit_ownership);
     run_test("defaults", test_defaults);
     run_test("shape_mask", test_shape_mask);
+    run_test("shape_mask_far_offset", test_shape_mask_far_offset);
+    run_test("shape_offset_exposes_parent", test_shape_offset_exposes_parent);
     run_test("shape_mask_intersection", test_shape_mask_intersection);
     run_test("shape_line_tips", test_shape_line_tips);
     run_test("kept_pixels", test_kept_pixels);

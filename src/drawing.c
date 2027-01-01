@@ -3235,12 +3235,12 @@ static Bool resolveShapeMasks(const WindowStruct *window, ShapeMaskView *out)
 {
     if (!window || !out)
         return False;
-    out->boundingMask = window->shapeBoundingMask;
-    out->boundingOffsetX = window->shapeBoundingOffsetX;
-    out->boundingOffsetY = window->shapeBoundingOffsetY;
-    out->clipMask = window->shapeClipMask;
-    out->clipOffsetX = window->shapeClipOffsetX;
-    out->clipOffsetY = window->shapeClipOffsetY;
+    out->boundingMask = window->shapeBounding.mask;
+    out->boundingOffsetX = window->shapeBounding.offsetX;
+    out->boundingOffsetY = window->shapeBounding.offsetY;
+    out->clipMask = window->shapeClip.mask;
+    out->clipOffsetX = window->shapeClip.offsetX;
+    out->clipOffsetY = window->shapeClip.offsetY;
     return out->boundingMask != NULL || out->clipMask != NULL;
 }
 
