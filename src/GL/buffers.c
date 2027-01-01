@@ -192,6 +192,19 @@ void APIENTRY_GL4ES gl4es_glBufferData(GLenum target,
              target);
         return;
     }
+
+    /* Grow the CPU mirror before touching any other state, so running out of
+     * memory leaves the buffer, its GLES store and the VAO as they were.
+     */
+    if (!buff->data || buff->size < size) {
+        void *grown = malloc(size ? (size_t) size : 1);
+        if (!grown) {
+            errorShim(GL_OUT_OF_MEMORY);
+            return;
+        }
+        free(buff->data);
+        buff->data = grown;
+    }
     if (target == GL_ARRAY_BUFFER)
         VaoSharedClear(glstate->vao);
 
@@ -221,17 +234,6 @@ void APIENTRY_GL4ES gl4es_glBufferData(GLenum target,
         DBG(printf(" => real VBO %d\n", buff->real_buffer);)
     }
 
-    if (buff->data && buff->size < size) {
-        free(buff->data);
-        buff->data = NULL;
-    }
-    if (!buff->data)
-        buff->data = malloc(size);
-    if (!buff->data && size) {
-        buff->size = 0;
-        errorShim(GL_OUT_OF_MEMORY);
-        return;
-    }
     buff->size = size;
     buff->usage = usage;
     DBG(printf("\t buff->data = %p (size=%zd)\n", buff->data, size);)

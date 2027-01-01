@@ -647,6 +647,10 @@ void APIENTRY_GL4ES gl4es_glDrawPixels(GLsizei width,
         return;
     }
 
+    // Nothing to draw, and nothing valid to offset into.
+    if (width <= 0 || height <= 0 || !data)
+        return;
+
     init_raster(width, height);
 
     GLsizei bmp_width = (glstate->texture.unpack_row_length)

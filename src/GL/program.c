@@ -666,8 +666,15 @@ static void fill_program(program_t *glprogram)
         glprogram->cache.cache = malloc(uniform_cache);
         glprogram->cache.cap = glprogram->cache.cache ? uniform_cache : 0;
     }
-    if (glprogram->cache.cache)
+    if (glprogram->cache.cache) {
         memset(glprogram->cache.cache, 0, glprogram->cache.cap);
+    } else if (uniform_cache && glprogram->uniform) {
+        // No cache to back the uniforms: drop them, so every uniform call
+        // misses with GL_INVALID_OPERATION instead of reading a NULL cache.
+        uniform_t *m;
+        kh_foreach_value(glprogram->uniform, m, free(m->name); free(m););
+        kh_clear(uniformlist, glprogram->uniform);
+    }
 
     // Maybe Sampler uniform should not be initialized to 0, but to -1, to be
     // sure the value is initialized?

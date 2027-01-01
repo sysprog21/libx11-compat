@@ -40,10 +40,11 @@ static void *alloc_scratch(GLsizei width,
                            GLenum type,
                            int zeroed)
 {
-    if (width < 0 || height < 0)
+    const size_t pixel = pixel_sizeof(format, type);
+    if (width < 0 || height < 0 ||
+        (pixel && (size_t) width > (SIZE_MAX - 8) / pixel))
         return NULL;
-    const size_t row =
-        widthalign((size_t) width * pixel_sizeof(format, type), 8);
+    const size_t row = widthalign((size_t) width * pixel, 8);
     if (height && row > (SIZE_MAX - 1) / (size_t) height)
         return NULL;
     return zeroed ? calloc(1, row * height + 1) : malloc(row * height + 1);

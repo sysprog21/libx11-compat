@@ -520,7 +520,11 @@ void APIENTRY_GL4ES gl4es_glFramebufferTexture2D(GLenum target,
             LOGE("texture for FBO not found, name=%u\n", texture);
         } else {
             texture = tex->glname;
-            texture_drop_shadow(tex);
+
+            // Rendering into level 0 makes the shadow stale; other levels go
+            // through a scratch texture and leave level 0 alone.
+            if (level == 0)
+                texture_drop_shadow(tex);
             tex->fbtex_ratio =
                 (globals4es.fbtexscale > 0.0f) ? globals4es.fbtexscale : 0.0f;
 
