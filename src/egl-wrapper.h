@@ -47,7 +47,6 @@ typedef void (*EGLFuncPointer)(void);
 /* eglQueryString names. */
 #define EGL_VENDOR 0x3053
 #define EGL_VERSION 0x3054
-#define EGL_EXTENSIONS 0x3055
 #define EGL_CLIENT_APIS 0x308D
 
 /* Config attributes. */
@@ -61,7 +60,6 @@ typedef void (*EGLFuncPointer)(void);
 #define EGL_SAMPLE_BUFFERS 0x3032
 #define EGL_SURFACE_TYPE 0x3033
 #define EGL_RENDERABLE_TYPE 0x3040
-#define EGL_RENDERABLE_TYPE_VALUE_NONE 0
 #define EGL_NATIVE_VISUAL_ID 0x302E
 #define EGL_CONFIG_ID 0x3028
 
@@ -71,12 +69,10 @@ typedef void (*EGLFuncPointer)(void);
 
 /* EGL_RENDERABLE_TYPE bits. */
 #define EGL_OPENGL_ES2_BIT 0x0004
-#define EGL_OPENGL_ES3_BIT 0x00000040
 #define EGL_OPENGL_BIT 0x0008
 
 /* Context / surface creation attributes. */
 #define EGL_CONTEXT_CLIENT_VERSION 0x3098
-#define EGL_CONTEXT_MAJOR_VERSION 0x3098
 #define EGL_WIDTH 0x3057
 #define EGL_HEIGHT 0x3056
 

@@ -417,6 +417,27 @@ int main(void)
     glXQueryDrawable(dpy, pbuf, GLX_WIDTH, &pw);
     glXQueryDrawable(dpy, pbuf, GLX_HEIGHT, &ph);
     CHECK(pw == 32 && ph == 16, "glXQueryDrawable returns the pbuffer size");
+    {
+        /* A False value for a boolean pbuffer attribute must not end the
+         * list before the size tokens that follow it.
+         */
+        int falseFirst[] = {GLX_LARGEST_PBUFFER,
+                            False,
+                            GLX_PBUFFER_WIDTH,
+                            24,
+                            GLX_PRESERVED_CONTENTS,
+                            False,
+                            GLX_PBUFFER_HEIGHT,
+                            12,
+                            None};
+        GLXPbuffer pb2 = glXCreatePbuffer(dpy, fbs[0], falseFirst);
+        unsigned int w2 = 0, h2 = 0;
+        glXQueryDrawable(dpy, pb2, GLX_WIDTH, &w2);
+        glXQueryDrawable(dpy, pb2, GLX_HEIGHT, &h2);
+        CHECK(pb2 != None && w2 == 24 && h2 == 12,
+              "a zero attribute value does not terminate the pbuffer list");
+        glXDestroyPbuffer(dpy, pb2);
+    }
 
     GLXContext pbCtx =
         glXCreateNewContext(dpy, fbs[0], GLX_RGBA_TYPE, NULL, True);

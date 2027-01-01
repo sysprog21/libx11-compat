@@ -40,27 +40,19 @@ static void *realSdlSymbol(const char *name)
 #define SDL_WRAP_VOID(name, args, callargs) \
     DLWRAP_THUNK_VOID(realSdlSymbol, name, args, callargs)
 
-/* Lazily resolve a symbol into a function-local cache slot using the same
- * atomic ACQUIRE/RELEASE dance as the SDL_WRAP macros, then bind it to a
- * variable named "cached". Type is a typedef'd function-pointer type, slot is a
- * static variable of that type, and resolve is the expression that produces the
- * symbol (realSdlSymbol(...) or dlsym(...)).
+/* Bind "cached" to the real SDL function name for a hand-written thunk that
+ * does its own work around the forwarded call. ret and params spell the
+ * function type, as in SDL_WRAP.
  */
-#define CACHED_SYMBOL(Type, slot, resolve)                    \
-    Type cached = __atomic_load_n(&(slot), __ATOMIC_ACQUIRE); \
-    if (!cached) {                                            \
-        cached = (Type) (resolve);                            \
-        __atomic_store_n(&(slot), cached, __ATOMIC_RELEASE);  \
-    }
+#define REAL_SDL_FUNC(ret, name, params)   \
+    typedef ret(SDLCALL *RealFunc) params; \
+    static RealFunc realFunc;              \
+    CACHED_SYMBOL(RealFunc, realFunc, realSdlSymbol(#name))
 
 SDL_WRAP(SDL_TimerID,
          SDL_AddTimer,
          (Uint32 interval, SDL_TimerCallback callback, void *param),
          (interval, callback, param))
-SDL_WRAP(SDL_PixelFormat *,
-         SDL_AllocFormat,
-         (Uint32 pixel_format),
-         (pixel_format))
 SDL_WRAP(int, SDL_AtomicAdd, (SDL_atomic_t * a, int v), (a, v))
 SDL_WRAP(int, SDL_AtomicGet, (SDL_atomic_t * a), (a))
 SDL_WRAP(SDL_bool,
@@ -155,7 +147,6 @@ SDL_WRAP(int,
          (SDL_Surface * dst, const SDL_Rect *rect, Uint32 color),
          (dst, rect, color))
 SDL_WRAP_VOID(SDL_FreeCursor, (SDL_Cursor * cursor), (cursor))
-SDL_WRAP_VOID(SDL_FreeFormat, (SDL_PixelFormat * format), (format))
 SDL_WRAP_VOID(SDL_FreeSurface, (SDL_Surface * surface), (surface))
 SDL_WRAP(char *, SDL_GetClipboardText, (void), ())
 SDL_WRAP(int,
@@ -209,6 +200,7 @@ SDL_WRAP(SDL_bool, SDL_GetRelativeMouseMode, (void), ())
 SDL_WRAP(const char *, SDL_GetVideoDriver, (int index), (index))
 SDL_WRAP(Uint32, SDL_GetWindowFlags, (SDL_Window * window), (window))
 SDL_WRAP(SDL_Window *, SDL_GetWindowFromID, (Uint32 id), (id))
+
 /* Metal view/layer, used by the GLX layer to give ANGLE a CAMetalLayer window
  * surface for on-screen rendering (src/glx.c). macOS-only; SDL_Metal_GetLayer
  * is a 2.0.14 addition (CreateView/DestroyView are 2.0.12), absent on node11's
@@ -273,6 +265,7 @@ SDL_WRAP_VOID(SDL_GetWindowPosition,
 SDL_WRAP_VOID(SDL_GetWindowSize,
               (SDL_Window * window, int *w, int *h),
               (window, w, h))
+
 /* SDL_GetWindowSizeInPixels landed in SDL 2.26.0; older hosts (focal ships
  * 2.0.10) lack the symbol, so the dlsym in probeGlobalHiDpiScale would resolve
  * to NULL and calling through it would crash. Gate the thunk and let callers
@@ -304,6 +297,7 @@ SDL_WRAP(Uint32,
          (format, r, g, b, a))
 SDL_WRAP_VOID(SDL_MaximizeWindow, (SDL_Window * window), (window))
 SDL_WRAP_VOID(SDL_MinimizeWindow, (SDL_Window * window), (window))
+
 /* sdl2-compat (the SDL2 API implemented over SDL3) crashes inside SDL_PushEvent
  * / SDL_PeepEvents when an SDL_TEXTINPUT or SDL_TEXTEDITING event is *pushed*
  * into its queue: SDL2 carries the text inline in a fixed char[] field, SDL3
@@ -675,9 +669,7 @@ void SDLCALL SDL_FlushEvent(Uint32 type)
 {
     flushSavedNativeEvents(type, type);
     sideQueueRemoveRange(type, type);
-    typedef void(SDLCALL * RealFunc)(Uint32);
-    static RealFunc realFunc;
-    CACHED_SYMBOL(RealFunc, realFunc, realSdlSymbol("SDL_FlushEvent"));
+    REAL_SDL_FUNC(void, SDL_FlushEvent, (Uint32));
     cached(type);
 }
 
@@ -685,9 +677,7 @@ SDL_bool SDLCALL SDL_HasEvent(Uint32 type)
 {
     if (hasSavedNativeEvents(type, type) || sideQueueHasRange(type, type))
         return SDL_TRUE;
-    typedef SDL_bool(SDLCALL * RealFunc)(Uint32);
-    static RealFunc realFunc;
-    CACHED_SYMBOL(RealFunc, realFunc, realSdlSymbol("SDL_HasEvent"));
+    REAL_SDL_FUNC(SDL_bool, SDL_HasEvent, (Uint32));
     return cached(type);
 }
 
@@ -698,9 +688,7 @@ void SDLCALL SDL_FlushEvents(Uint32 minType, Uint32 maxType)
 {
     flushSavedNativeEvents(minType, maxType);
     sideQueueRemoveRange(minType, maxType);
-    typedef void(SDLCALL * RealFunc)(Uint32, Uint32);
-    static RealFunc realFunc;
-    CACHED_SYMBOL(RealFunc, realFunc, realSdlSymbol("SDL_FlushEvents"));
+    REAL_SDL_FUNC(void, SDL_FlushEvents, (Uint32, Uint32));
     cached(minType, maxType);
 }
 
@@ -709,9 +697,7 @@ SDL_bool SDLCALL SDL_HasEvents(Uint32 minType, Uint32 maxType)
     if (hasSavedNativeEvents(minType, maxType) ||
         sideQueueHasRange(minType, maxType))
         return SDL_TRUE;
-    typedef SDL_bool(SDLCALL * RealFunc)(Uint32, Uint32);
-    static RealFunc realFunc;
-    CACHED_SYMBOL(RealFunc, realFunc, realSdlSymbol("SDL_HasEvents"));
+    REAL_SDL_FUNC(SDL_bool, SDL_HasEvents, (Uint32, Uint32));
     return cached(minType, maxType);
 }
 
@@ -723,6 +709,7 @@ int SDLCALL SDL_PeepEvents(SDL_Event *events,
 {
     if (action == SDL_ADDEVENT) {
         NativePeepFunc peep = nativePeepEvents();
+
         /* SDL_ADDEVENT is the queue's other enqueue door; route inline-text
          * events through the side queue so they never reach sdl2-compat's
          * crashing translation. SDL_ADDEVENT does not run the event filter, so
@@ -771,6 +758,7 @@ SDL_WRAP(SDL_bool,
           Uint32 *Bmask,
           Uint32 *Amask),
          (format, bpp, Rmask, Gmask, Bmask, Amask))
+
 /* Non-blocking single-event dequeue. Composed over the wrapped SDL_PumpEvents /
  * SDL_PeepEvents so it honors the side queue and pipe-drain model, rather than
  * dlsym'ing the host SDL_PollEvent, which would bypass them. Mirrors real SDL:
@@ -796,9 +784,7 @@ int SDLCALL SDL_PushEvent(SDL_Event *event)
     int diverted = sideQueueTextPush(event);
     if (diverted != INT_MIN)
         return diverted;
-    typedef int(SDLCALL * RealFunc)(SDL_Event *);
-    static RealFunc realFunc;
-    CACHED_SYMBOL(RealFunc, realFunc, realSdlSymbol("SDL_PushEvent"));
+    REAL_SDL_FUNC(int, SDL_PushEvent, (SDL_Event *) );
     return cached(event);
 }
 SDL_WRAP(int,
@@ -808,9 +794,7 @@ SDL_WRAP(int,
 void SDLCALL SDL_Quit(void)
 {
     flushSavedNativeEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
-    typedef void(SDLCALL * QuitFunc)(void);
-    static QuitFunc realQuit;
-    CACHED_SYMBOL(QuitFunc, realQuit, realSdlSymbol("SDL_Quit"));
+    REAL_SDL_FUNC(void, SDL_Quit, (void) );
     cached();
 }
 SDL_WRAP_VOID(SDL_RaiseWindow, (SDL_Window * window), (window))
@@ -832,14 +816,6 @@ SDL_WRAP(int,
           const SDL_Rect *srcrect,
           const SDL_Rect *dstrect),
          (renderer, texture, srcrect, dstrect))
-SDL_WRAP(int,
-         SDL_RenderDrawLine,
-         (SDL_Renderer * renderer, int x1, int y1, int x2, int y2),
-         (renderer, x1, y1, x2, y2))
-SDL_WRAP(int,
-         SDL_RenderDrawLines,
-         (SDL_Renderer * renderer, const SDL_Point *points, int count),
-         (renderer, points, count))
 SDL_WRAP(int,
          SDL_RenderDrawPoint,
          (SDL_Renderer * renderer, int x, int y),
@@ -927,6 +903,7 @@ SDL_WRAP(int,
          SDL_SetTextureBlendMode,
          (SDL_Texture * texture, SDL_BlendMode blendMode),
          (texture, blendMode))
+
 /* SDL_ScaleMode and SDL_SetTextureScaleMode arrived in SDL 2.0.12. Guard the
  * thunk so the SDL2 wrapper still builds against older headers (e.g. Ubuntu
  * focal ships 2.0.10); font.c gates its only call site on the same version, so

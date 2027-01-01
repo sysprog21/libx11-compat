@@ -18,6 +18,7 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,11 @@
 static EglApi api;
 static EGLDisplay defaultDisplay = EGL_NO_DISPLAY;
 static EglClientApi clientApi = EGL_CLIENT_API_NONE;
-static bool available = false;
+
+/* available is read lock-free by eglIsAvailable while readyImpl may clear it on
+ * another thread, so it is atomic. ready is only read after pthread_once.
+ */
+static atomic_bool available = false;
 static bool ready = false;
 static pthread_once_t loadOnce = PTHREAD_ONCE_INIT;
 static pthread_once_t readyOnce = PTHREAD_ONCE_INIT;
@@ -157,6 +162,7 @@ static void loadImpl(void)
     api.querySurface = resolve(handle, "eglQuerySurface", &ok);
     api.makeCurrent = resolve(handle, "eglMakeCurrent", &ok);
     api.swapBuffers = resolve(handle, "eglSwapBuffers", &ok);
+
     /* Optional: swap-interval control is not essential to rendering, so a
      * provider lacking it must not disable all of GLX. Soft-resolve (no ok
      * flag) and NULL-guard the one caller (glXSwapIntervalEXT).
