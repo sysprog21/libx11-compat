@@ -180,7 +180,7 @@ gimp_ui_replay_env = $(call ui_lib_env,$(gimp_ui_replay_lib_path))
 GIMP_SMOKE_HOME := $(UI_SMOKE_OUT_ROOT)/gimp-motif-home
 
 # Opt-in: like xfig/mosaic, promote into check-smoke after 20 consecutive
-# runs across local + node11 (see TODO.md "GIMP 0.54 Motif validation").
+# runs across local + remote (see TODO.md "GIMP 0.54 Motif validation").
 .PHONY: check-smoke-gimp-motif
 ## Run the replay-based Motif GIMP startup smoke against libx11-compat
 check-smoke-gimp-motif: $(UI_SMOKE_OUT_ROOT)/gimp-motif-startup/.stamp
@@ -212,11 +212,11 @@ $(UI_SMOKE_OUT_ROOT)/gimp-motif-startup/.stamp: FORCE $(GIMP_BUILD_STAMP)
 # and against libx11-compat + bundled Motif, capture the toolbox startup
 # screen on each, and compare. GIMP is the heaviest Motif client here, so the
 # system OpenMotif baseline diverges more than xfig/mosaic; thresholds start
-# loose and tighten as Xm parity work lands. node11 ships OpenMotif 2.3.8,
+# loose and tighten as Xm parity work lands. The remote ships OpenMotif 2.3.8,
 # which is the same toolkit the balooii patch set targets. See TODO.md
 # "GIMP 0.54 Motif validation" for the promotion gate.
 GIMP_DIFF_DISPLAY ?= 110
-# Calibrated on node11 (OpenMotif 2.3.8 vs compat: MAE 0.072, changed 0.194 for
+# Calibrated remotely (OpenMotif 2.3.8 vs compat: MAE 0.072, changed 0.194 for
 # the toolbox startup screen); thresholds carry headroom over that baseline.
 GIMP_DIFF_MAE_THRESHOLD ?= 0.16
 GIMP_DIFF_CHANGED_THRESHOLD ?= 0.42

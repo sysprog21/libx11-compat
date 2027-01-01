@@ -1,30 +1,19 @@
 #!/usr/bin/env python3
-import argparse
 import os
-import re
-import subprocess
 import sys
-from pathlib import Path
+import differential
 from differential import (
-    NEED_SH,
-    run_logged_sh,
-    compare,
+    CAPTURE_FINISH_SH,
     compiler_setup_sh,
-    check_local_paths,
-    execute,
-    fetch_results,
-    parse_env_bool,
-    parse_env_default,
+    NEED_SH,
     q,
-    sync_repo,
+    run_logged_sh,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
 REPRESENTATIVE_FILTER = (
     r"programs/(ColorSel/colordemo|Ext18List/ext18list|TabStack/tabstack|"
     r"draw/draw|fileview/fileview|i18ninput/i18ninput|workspace/wsm)"
 )
-DEFAULT_OUT_ROOT = ROOT / "build" / "motif-differential"
 
 
 def effective_filter(args):
@@ -172,8 +161,7 @@ run_motif_replay() {{
 }}
 
 {clean_remote}
-rm -rf "$remote_root/screens" "$remote_root/logs" "$remote_root/diff" \\
-    "$remote_root/report.tsv" "$remote_root/junit.xml" "$remote_root"/replay-*
+rm -rf "$remote_root/screens" "$remote_root/logs" "$remote_root"/replay-*
 mkdir -p "$system_build" "$system_out" "$system_screens" "$compat_screens" \\
     "$system_logs" "$compat_logs"
 : >"$system_build_log"
@@ -296,27 +284,7 @@ system_cap_pid=$!
 ) >"$compat_cap_log" 2>&1 &
 compat_cap_pid=$!
 
-system_cap_status=0
-wait "$system_cap_pid" || system_cap_status=$?
-compat_cap_status=0
-wait "$compat_cap_pid" || compat_cap_status=$?
-
-# Stage Xvfb logs into $remote_root/logs so the artifact upload picks
-# them up regardless of capture success, then surface the diagnostics
-# for any side that failed.
-cp "$remote_root"/xvfb-*.log "$remote_root/logs/" 2>/dev/null || true
-
-if [ "$system_cap_status" -ne 0 ]; then
-    echo "system screenshot capture failed (exit $system_cap_status); see $system_cap_log" >&2
-    tail -60 "$system_cap_log" >&2 || true
-fi
-if [ "$compat_cap_status" -ne 0 ]; then
-    echo "compat screenshot capture failed (exit $compat_cap_status); see $compat_cap_log" >&2
-    tail -60 "$compat_cap_log" >&2 || true
-fi
-[ "$system_cap_status" -eq 0 ] || exit "$system_cap_status"
-[ "$compat_cap_status" -eq 0 ] || exit "$compat_cap_status"
-
+{CAPTURE_FINISH_SH}
 if [ {q("1" if args.replay_smoke else "0")} = 1 ]; then
     export DISPLAY="$display"
     mkdir -p "$remote_root/home-system" "$remote_root/home-compat" \\
@@ -367,266 +335,93 @@ fi
 """
 
 
-def remote_compare_script(args):
-    return f"""
-set -eu
-remote_root={q(args.remote_root)}
-repo="$remote_root/repo"
-python3 "$repo/scripts/compare-motif-reference.py" \\
-    --skip-local \\
-    --skip-remote \\
-    --local-dir "$remote_root/screens/compat" \\
-    --ref-dir "$remote_root/screens/system" \\
-    --diff-dir "$remote_root/diff" \\
-    --report "$remote_root/report.tsv" \\
-    --junit "$remote_root/junit.xml" \\
-    --local-results "$remote_root/logs/compat/results.tsv" \\
-    --ref-results "$remote_root/logs/system/results.tsv" \\
-    --mae-threshold {q(args.mae_threshold)} \\
-    --changed-threshold {q(args.changed_threshold)} \\
-    --allow-diff {q(args.allow_diff)} \\
-    --allow-diff-mae-ceiling {q(args.allow_diff_mae_ceiling)} \\
-    --allow-diff-changed-ceiling {q(args.allow_diff_changed_ceiling)} \\
-    --top {q(args.top)}
-"""
+def compare_args(args):
+    return [
+        "--allow-diff",
+        args.allow_diff,
+        "--allow-diff-mae-ceiling",
+        str(args.allow_diff_mae_ceiling),
+        "--allow-diff-changed-ceiling",
+        str(args.allow_diff_changed_ceiling),
+    ]
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description=(
-            "Build thentenaar/motif on a Linux SSH host against system libX11 "
-            "and libx11-compat, capture demo screenshots under Xvfb, and "
-            "compare the rendered output."
-        )
-    )
-    parser.add_argument(
-        "--remote",
-        default=parse_env_default("MOTIF_DIFF_REMOTE", "node11"),
-    )
-    parser.add_argument(
-        "--remote-root",
-        default=None,
-        help=(
-            "staging directory. Precedence: CLI flag > MOTIF_DIFF_REMOTE_ROOT "
-            "env > local-mode default (out_root/_work) > SSH default "
-            "(/tmp/libx11-compat-motif-differential)."
-        ),
-    )
-    parser.add_argument(
-        "--display",
-        default=parse_env_default("MOTIF_DIFF_DISPLAY", "100"),
-    )
-    parser.add_argument(
-        "--geometry",
-        default=parse_env_default("MOTIF_DIFF_GEOMETRY", "1280x1024x24"),
-    )
-    parser.add_argument(
-        "--jobs",
-        default=parse_env_default("MOTIF_DIFF_JOBS", os.environ.get("JOBS", "1")),
-    )
-    parser.add_argument(
-        "--seconds",
-        default=parse_env_default("MOTIF_DIFF_SECONDS", "3"),
-    )
+def add_arguments(parser):
+    differential.add_knob(parser, "--seconds", "MOTIF_DIFF_SECONDS")
     parser.add_argument(
         "--mode",
         choices=("representative", "full"),
         default="representative",
-        help="representative checks selected high-signal demos; full compares all demos",
+        help="representative checks selected high-signal demos; full compares all",
     )
     parser.add_argument(
         "--filter",
-        default=parse_env_default("MOTIF_DIFF_FILTER", None),
+        default=differential.parse_env_default("MOTIF_DIFF_FILTER", None),
         help="regex passed to screenshot capture",
     )
     parser.add_argument(
         "--representative-filter",
-        default=parse_env_default(
-            "MOTIF_DIFF_REPRESENTATIVE_FILTER",
-            REPRESENTATIVE_FILTER,
+        default=differential.parse_env_default(
+            "MOTIF_DIFF_REPRESENTATIVE_FILTER", REPRESENTATIVE_FILTER
         ),
         help="regex used by --mode representative when --filter is not set",
     )
-    parser.add_argument("--clean", action="store_true")
-    parser.add_argument(
-        "--install-deps",
-        action="store_true",
-        help="install minimal Ubuntu packages on the remote via sudo apt-get",
-    )
-    parser.add_argument(
-        "--local",
-        action="store_true",
-        default=parse_env_bool("MOTIF_DIFF_LOCAL"),
-        help=(
-            "run the build / capture / compare pipeline on the local host "
-            "instead of SSHing to --remote. Used by the GitHub Actions "
-            "differential workflow."
-        ),
-    )
-    # Defaults match mk/motif.mk and scripts/compare-motif-reference.py.
-    # The MAE gate tolerates font hinting / AA differences between Xft on
-    # system X11 and our SDL_ttf path; the changed-pixel gate stays tighter so
-    # missing widgets or wrong-color backgrounds still trip the representative
-    # comparison.
-    parser.add_argument(
-        "--mae-threshold",
-        type=float,
-        default=float(parse_env_default("MOTIF_DIFF_MAE_THRESHOLD", "0.11")),
-    )
-    parser.add_argument(
-        "--changed-threshold",
-        type=float,
-        default=float(parse_env_default("MOTIF_DIFF_CHANGED_THRESHOLD", "0.32")),
-    )
+    # Not add_knob: an empty MOTIF_DIFF_ALLOW_DIFF means no exemptions, so only
+    # an unset variable counts as missing.
     parser.add_argument(
         "--allow-diff",
-        default=parse_env_default("MOTIF_DIFF_ALLOW_DIFF", "ColorSel,Ext18List"),
+        default=os.environ.get("MOTIF_DIFF_ALLOW_DIFF"),
         help="capture-name substrings reported as expected-diff (known bitmap"
         " font parity gaps) that do not fail the suite",
     )
-    parser.add_argument(
-        "--allow-diff-mae-ceiling",
-        type=float,
-        default=float(parse_env_default("MOTIF_DIFF_ALLOW_MAE_CEILING", "0.20")),
+    differential.add_knob(
+        parser, "--allow-diff-mae-ceiling", "MOTIF_DIFF_ALLOW_MAE_CEILING", type=float
     )
-    parser.add_argument(
+    differential.add_knob(
+        parser,
         "--allow-diff-changed-ceiling",
+        "MOTIF_DIFF_ALLOW_CHANGED_CEILING",
         type=float,
-        default=float(parse_env_default("MOTIF_DIFF_ALLOW_CHANGED_CEILING", "0.45")),
-    )
-    parser.add_argument(
-        "--top",
-        type=int,
-        default=int(parse_env_default("MOTIF_DIFF_TOP", "12")),
-    )
-    parser.add_argument(
-        "--out-root",
-        type=Path,
-        default=Path(parse_env_default("MOTIF_DIFF_OUT_ROOT", DEFAULT_OUT_ROOT)),
-        help="local artifact directory for synced screenshots, diffs, TSV, and JUnit",
-    )
-    parser.add_argument(
-        "--compare-location",
-        choices=("remote", "local"),
-        default=None,
-        help=(
-            "where to run screenshot image comparison; defaults to local "
-            "when --local is set, otherwise remote"
-        ),
     )
     parser.add_argument(
         "--replay-smoke",
         action="store_true",
-        default=parse_env_default("MOTIF_DIFF_REPLAY", "0").lower()
-        in ("1", "yes", "true"),
-        help=(
-            "also run replay-based Motif UI interactions on system-X11 and "
-            "libx11-compat; currently includes the fileview Done-button path"
-        ),
+        default=differential.parse_env_bool("MOTIF_DIFF_REPLAY"),
+        help="also run the replay-based fileview Done-button interaction",
     )
-    args = parser.parse_args()
 
-    if not re.fullmatch(r"\d+", args.display):
-        parser.error("--display must be a numeric X display index")
-    if not re.fullmatch(r"\d+", str(args.jobs)):
-        parser.error("--jobs must be a positive integer")
-    if int(args.jobs) <= 0:
-        parser.error("--jobs must be a positive integer")
+
+def check_arguments(parser, args):
+    knobs = (
+        "seconds",
+        "allow_diff",
+        "allow_diff_mae_ceiling",
+        "allow_diff_changed_ceiling",
+    )
+    missing = [k for k in knobs if getattr(args, k) is None]
+    if missing:
+        parser.error(
+            ", ".join("--" + k.replace("_", "-") for k in missing)
+            + " not set: run through make check-differential-motif"
+        )
     if args.filter and args.mode == "representative":
         print(
             "--filter overrides --mode representative's default filter",
             file=sys.stderr,
         )
 
-    # Resolve --remote-root precedence: explicit CLI flag wins, then
-    # the MOTIF_DIFF_REMOTE_ROOT env var, then the local-mode default
-    # (out_root/_work) or the SSH default.
-    if args.remote_root is None:
-        env_remote_root = os.environ.get("MOTIF_DIFF_REMOTE_ROOT")
-        if env_remote_root:
-            args.remote_root = env_remote_root
-        elif args.local:
-            args.remote_root = str(args.out_root / "_work")
-        else:
-            args.remote_root = "/tmp/libx11-compat-motif-differential"
-
-    # Resolve --compare-location precedence: explicit CLI flag wins,
-    # then the MOTIF_DIFF_COMPARE_LOCATION env var, then the local-mode
-    # default (local) or the SSH default (remote).
-    if args.compare_location is None:
-        env_compare_location = os.environ.get("MOTIF_DIFF_COMPARE_LOCATION")
-        if env_compare_location:
-            if env_compare_location not in ("remote", "local"):
-                parser.error("MOTIF_DIFF_COMPARE_LOCATION must be 'remote' or 'local'")
-            args.compare_location = env_compare_location
-        elif args.local:
-            args.compare_location = "local"
-        else:
-            args.compare_location = "remote"
-
-    if args.local:
-        try:
-            check_local_paths(args.out_root, Path(args.remote_root))
-        except ValueError as error:
-            parser.error(str(error))
-
-    remote_repo = sync_repo(args)
-    remote_status = 0
-    compare_status = 0
-    fetch_status = 0
-    try:
-        execute(args, remote_script(args, remote_repo))
-    except subprocess.CalledProcessError as error:
-        remote_status = error.returncode
-
-    if args.compare_location == "remote" and not remote_status:
-        try:
-            execute(args, remote_compare_script(args))
-        except subprocess.CalledProcessError as error:
-            compare_status = error.returncode
-
-    # Catch rsync failures here so an unrelated transfer hiccup can't
-    # mask the original remote/compare failure on the exit path below.
-    try:
-        system_dir, compat_dir, out_root = fetch_results(
-            args, fetch_remote_compare=args.compare_location == "remote"
-        )
-    except subprocess.CalledProcessError as error:
-        fetch_status = error.returncode
-        system_dir = compat_dir = out_root = None
-        print(
-            f"warning: result fetch failed (exit {fetch_status})",
-            file=sys.stderr,
-        )
-
-    if args.compare_location == "local" and system_dir is not None:
-        try:
-            compare(
-                args,
-                system_dir,
-                compat_dir,
-                out_root,
-                extra_args=[
-                    "--allow-diff",
-                    args.allow_diff,
-                    "--allow-diff-mae-ceiling",
-                    str(args.allow_diff_mae_ceiling),
-                    "--allow-diff-changed-ceiling",
-                    str(args.allow_diff_changed_ceiling),
-                ],
-            )
-        except subprocess.CalledProcessError as error:
-            compare_status = error.returncode
-
-    # Precedence: original remote failure first, then compare failure,
-    # then fetch failure last so rsync issues don't shadow real bugs.
-    if remote_status:
-        sys.exit(remote_status)
-    if compare_status:
-        sys.exit(compare_status)
-    if fetch_status:
-        sys.exit(fetch_status)
-
 
 if __name__ == "__main__":
-    main()
+    differential.main(
+        "motif",
+        (
+            "Build thentenaar/motif on a Linux SSH host against system libX11 "
+            "and libx11-compat, capture demo screenshots under Xvfb, and "
+            "compare the rendered output."
+        ),
+        remote_script,
+        add_arguments=add_arguments,
+        check_arguments=check_arguments,
+        compare_args=compare_args,
+        region=False,
+    )

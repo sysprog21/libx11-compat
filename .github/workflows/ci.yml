@@ -1918,7 +1918,7 @@ jobs:
   # Magic build does not slow the core PR gate. No Xvfb: the smoke drives SDL's
   # offscreen dummy driver and captures via the in-process snapshot path.
   # MAGIC_OPENGL=0 gates the 2D TkX11 layout window, not the optional 3D OpenGL
-  # display. Built with gcc, matching the local and node11 validation; Magic
+  # display. Built with gcc, matching the local and remote validation; Magic
   # 8.3's pre-C99 idioms are already softened to warnings for it.
   magic:
     runs-on: ubuntu-24.04

@@ -3,7 +3,6 @@ import argparse
 import csv
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -166,6 +165,8 @@ def capture_remote(args):
     remote_out = f"{remote_root}/out"
     remote_script_dir = f"{remote_root}/scripts"
 
+    if not args.remote:
+        raise SystemExit("set DIFF_REMOTE or --remote, or pass --skip-remote")
     run(["ssh", args.remote, "mkdir", "-p", remote_root, remote_script_dir])
     rsync(str(ROOT / "build/upstream/motif") + "/", f"{args.remote}:{remote_src}")
     rsync(
@@ -438,7 +439,7 @@ def write_junit(path, rows):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--remote", default="node11")
+    parser.add_argument("--remote", default=os.environ.get("DIFF_REMOTE", ""))
     parser.add_argument("--remote-root", default="/tmp/libx11-compat-motif-ref")
     parser.add_argument("--display", default="119")
     parser.add_argument("--filter", help="regex passed to screenshot capture")

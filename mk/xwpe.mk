@@ -103,7 +103,7 @@ XWPE_DIFF_DISPLAY ?= 114
 # heights, so the File-Manager dialog centers a bit differently and every
 # text row carries an antialiasing fringe. That puts the baseline mean
 # error near 0.14 and the changed-pixel ratio near 0.24 (measured on
-# node11); the thresholds leave headroom for that structural gap plus
+# remote); the thresholds leave headroom for that structural gap plus
 # runner-to-runner font variance while still failing on a gross regression
 # (a blank pane, an unpainted background, or inverted colors all push the
 # error well past these).

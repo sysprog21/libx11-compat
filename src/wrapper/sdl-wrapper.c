@@ -203,9 +203,9 @@ SDL_WRAP(SDL_Window *, SDL_GetWindowFromID, (Uint32 id), (id))
 
 /* Metal view/layer, used by the GLX layer to give ANGLE a CAMetalLayer window
  * surface for on-screen rendering (src/glx.c). macOS-only; SDL_Metal_GetLayer
- * is a 2.0.14 addition (CreateView/DestroyView are 2.0.12), absent on node11's
- * SDL2 2.0.10. Gate all three at 2.0.14 since they are used together, matching
- * the on-screen path's guard in src/glx.c.
+ * is a 2.0.14 addition (CreateView/DestroyView are 2.0.12), absent from the
+ * supported SDL2 2.0.10 floor. Gate all three at 2.0.14 since they are used
+ * together, matching the on-screen path's guard in src/glx.c.
  */
 #if defined(__APPLE__) && SDL_VERSION_ATLEAST(2, 0, 14)
 SDL_WRAP(SDL_MetalView, SDL_Metal_CreateView, (SDL_Window * window), (window))

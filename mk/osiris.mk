@@ -138,6 +138,10 @@ osiris_t1_smoke_args = --app-arg=-geometry --app-arg=100x30+0+0 \
     --render-stats $(abspath $(UI_SMOKE_OUT_ROOT))/osiris-t1/render-stats.tsv \
     $(UI_REPLAY_XVFB) $(call ui_lib_env,$(abspath $(OUT)))
 
+OSIRIS_DESIGNER_SMOKE_REGION ?= 0,0,940,740
+osiris_designer_smoke_args = --app-arg=-geometry --app-arg=940x740+0+0 \
+    $(UI_REPLAY_XVFB) $(call ui_lib_env,$(abspath $(OSIRIS_BUILD_DIR)):$(abspath $(OUT)))
+
 ## Run replay-based local Osiris tutorial/t1 smoke checks
 check-smoke-osiris: $(UI_SMOKE_OUT_ROOT)/osiris-t1/.stamp $(UI_SMOKE_OUT_ROOT)/osiris-designer-menu/.stamp
 
@@ -148,18 +152,7 @@ $(UI_SMOKE_OUT_ROOT)/osiris-t1/.stamp: FORCE osiris
 
 $(UI_SMOKE_OUT_ROOT)/osiris-designer-menu/.stamp: FORCE osiris
 	$(Q)rm -rf $(abspath $(UI_SMOKE_OUT_ROOT))/osiris-designer-menu
-	$(Q)$(PYTHON) scripts/run-ui-replay.py \
-	    --name osiris-designer-menu \
-	    --app $(abspath $(OSIRIS_BUILD_DIR))/designer \
-	    --app-arg=-geometry --app-arg=940x740+0+0 \
-	    --workdir $(abspath $(OSIRIS_SRC_DIR))/tools/designer/designer \
-	    --replay tests/ui/replays/osiris-designer-menu.replay \
-	    --out-root $(abspath $(UI_SMOKE_OUT_ROOT))/osiris-designer-menu \
-	    --display $(UI_REPLAY_DISPLAY) \
-	    --geometry $(UI_REPLAY_GEOMETRY) \
-	    --screenshot-command $(UI_REPLAY_SCREENSHOT_COMMAND) \
-	    $(UI_REPLAY_XVFB) \
-	    $(call ui_lib_env,$(abspath $(OSIRIS_BUILD_DIR)):$(abspath $(OUT)))
+	$(call ui_replay,osiris-designer-menu,$(abspath $(OSIRIS_BUILD_DIR))/designer,$(abspath $(OSIRIS_SRC_DIR))/tools/designer/designer,$(OSIRIS_DESIGNER_SMOKE_REGION),$(osiris_designer_smoke_args))
 	$(Q)touch $@
 
 ## Compare Osiris screenshots for system libX11 vs libx11-compat. Set

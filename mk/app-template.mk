@@ -255,22 +255,22 @@ endef
 # variables (capture region, replay, duration) passed to the script verbatim;
 # SCRIPT_ARGS are extra command-line arguments for it.
 # PREFIX_DIFF_LOCAL=1 runs the pipeline on this host (the CI path); otherwise
-# the script SSHes to PREFIX_DIFF_REMOTE. Every knob stays overridable from the
-# command line or the environment.
+# the script SSHes to PREFIX_DIFF_REMOTE, which defaults to DIFF_REMOTE (there
+# is no built-in host). Every knob stays overridable from the command line or
+# the environment.
 define app_differential_defaults
-$(1)_DIFF_REMOTE ?= node11
+$(1)_DIFF_REMOTE ?= $$(DIFF_REMOTE)
 $(1)_DIFF_REMOTE_ROOT ?= /tmp/libx11-compat-$(2)-differential
 $(1)_DIFF_JOBS ?= 1
 $(1)_DIFF_INSTALL_DEPS ?= 0
 $(1)_DIFF_LOCAL ?= 0
 $(1)_DIFF_GEOMETRY ?= 1280x1024x24
 $(1)_DIFF_TOP ?= 12
-$(1)_DIFF_COMPARE_LOCATION ?= $$(if $$(filter 1 yes true,$$($(1)_DIFF_LOCAL)),local,remote)
 $(1)_DIFF_OUT_ROOT ?= $$(OUT)/$(2)-differential
 endef
 
 differential_knobs := REMOTE REMOTE_ROOT DISPLAY JOBS MAE_THRESHOLD \
-    CHANGED_THRESHOLD GEOMETRY TOP COMPARE_LOCATION
+    CHANGED_THRESHOLD GEOMETRY TOP
 
 define run_differential
 $(Q)$(foreach k,$(differential_knobs),$(1)_DIFF_$(k)='$($(1)_DIFF_$(k))') \

@@ -88,7 +88,7 @@ $(UI_SMOKE_OUT_ROOT)/xephem-startup/.stamp: FORCE $(XEPHEM_BIN)
 	$(Q)touch $@
 
 XEPHEM_DIFF_DISPLAY ?= 118
-# Calibrated on node11 (OpenMotif 2.3.8): the startup control window
+# Calibrated remotely (OpenMotif 2.3.8): the startup control window
 # measures MAE 0.140, changed-pixel 0.387 against the libx11-compat
 # stack. XEphem mixes Motif chrome with a custom-drawn sky canvas and
 # the two sides render text through different font engines (system core

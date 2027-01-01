@@ -1128,10 +1128,10 @@ static EGLSurface createOnScreenWindowSurface(GLXDrawable drawable,
                                               EGLConfig config)
 {
     /* SDL_Metal_CreateView is a 2.0.12 addition but SDL_Metal_GetLayer (used
-     * below) landed in 2.0.14, so gate on 2.0.14 (node11 ships 2.0.10). Gate on
-     * both Apple and the version so a macOS SDL2 build older than 2.0.14 falls
-     * cleanly to the offscreen pbuffer path below instead of failing to compile
-     * or link. SDL3 satisfies the version test.
+     * below) landed in 2.0.14, so gate on 2.0.14 (the supported floor is
+     * 2.0.10). Gate on both Apple and the version so a macOS SDL2 build older
+     * than 2.0.14 falls cleanly to the offscreen pbuffer path below instead of
+     * failing to compile or link. SDL3 satisfies the version test.
      */
 #if defined(__APPLE__) && SDL_VERSION_ATLEAST(2, 0, 14)
     if (GET_XID_TYPE(drawable) != WINDOW)

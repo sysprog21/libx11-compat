@@ -371,14 +371,11 @@ MOTIF_DIFF_CHANGED_THRESHOLD ?= 0.32
 MOTIF_DIFF_SECONDS ?= 3
 MOTIF_DIFF_REPRESENTATIVE_FILTER ?=
 MOTIF_DIFF_REPLAY ?= 0
-DIFFERENTIAL_REMOTE ?= 0
-
 $(eval $(call app_differential_defaults,MOTIF,motif))
 MOTIF_DIFF_EXTRA_VARS := MOTIF_DIFF_FILTER MOTIF_DIFF_ALLOW_DIFF \
     MOTIF_DIFF_ALLOW_MAE_CEILING MOTIF_DIFF_ALLOW_CHANGED_CEILING \
     MOTIF_DIFF_SECONDS MOTIF_DIFF_REPRESENTATIVE_FILTER MOTIF_DIFF_REPLAY
-motif_diff_args = --mode $(1) \
-    $(if $(filter 1 yes true,$(MOTIF_DIFF_REPLAY)),--replay-smoke)
+motif_diff_args = --mode $(1)
 
 motif_ui_replay_env = $(call ui_lib_env,$(abspath $(MOTIF_DEMOS_BUILD_DIR))/lib/Xm/.libs:$(abspath $(MOTIF_DEMOS_BUILD_DIR))/lib/Mrm/.libs:$(abspath $(MOTIF_DEMOS_BUILD_DIR))/clients/uil/.libs:$(abspath $(OUT)))
 

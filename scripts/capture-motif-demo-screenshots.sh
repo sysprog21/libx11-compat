@@ -66,15 +66,19 @@ capture_screen() {
 image_has_visible_content() {
     shot=$1
 
+    # %[max] is the largest sample over all channels. The older fx:maxima.r +
+    # maxima.g + maxima.b form has no red channel to read on a grayscale
+    # capture, and ImageMagick 7.1.2 returns garbage for it there, which flagged
+    # gray-only demo windows as all black.
     if command -v magick >/dev/null 2>&1; then
-        magick "$shot" -format '%[fx:maxima.r + maxima.g + maxima.b]\n' info: \
-            | awk '{ exit ($1 > 0.0) ? 0 : 1 }'
+        magick "$shot" -format '%[max]\n' info: \
+            | awk '{ exit ($1 > 0) ? 0 : 1 }'
         return
     fi
 
     if command -v identify >/dev/null 2>&1; then
-        identify -format '%[fx:maxima.r + maxima.g + maxima.b]\n' "$shot" \
-            | awk '{ exit ($1 > 0.0) ? 0 : 1 }'
+        identify -format '%[max]\n' "$shot" \
+            | awk '{ exit ($1 > 0) ? 0 : 1 }'
         return
     fi
 
