@@ -392,11 +392,23 @@ XImage *XCreateImage(Display *display,
     return image;
 }
 
-static char *getImageDataPointer(XImage *image, unsigned int x, unsigned int y)
+/* Row offsets go through size_t: bytes_per_line * y overflows int well before a
+ * large image runs out of address space.
+ */
+static char *imageRowPointer(XImage *image, int y)
 {
-    char *pointer = image->data;
-    pointer += image->bytes_per_line * y;
-    return pointer + ((image->bits_per_pixel + 7) / 8) * x;
+    return image->data + (size_t) image->bytes_per_line * (size_t) y;
+}
+
+static char *getImageDataPointer(XImage *image, int x, int y)
+{
+    return imageRowPointer(image, y) +
+           (size_t) ((image->bits_per_pixel + 7) / 8) * (size_t) x;
+}
+
+static char *imageBitPointer(XImage *image, int x, int y)
+{
+    return imageRowPointer(image, y) + x / 8;
 }
 
 static unsigned char bitMaskForImage(XImage *image, int x)
@@ -419,8 +431,7 @@ static char *xyPixmapPlanePointer(XImage *image, int plane, int x, int y)
 {
     size_t planeStride =
         (size_t) image->bytes_per_line * (size_t) image->height;
-    return image->data + planeStride * (size_t) plane +
-           (size_t) image->bytes_per_line * (size_t) y + x / 8;
+    return imageBitPointer(image, x, y) + planeStride * (size_t) plane;
 }
 
 static Bool imageCoordinatesValid(XImage *image, int x, int y)
@@ -485,7 +496,7 @@ int XPutPixel(XImage *image, int x, int y, unsigned long pixel)
             *pointer = (char) pixel;
             break;
         case 1:
-            pointer = image->data + image->bytes_per_line * y + x / 8;
+            pointer = imageBitPointer(image, x, y);
             if (pixel)
                 *pointer |= bitMaskForImage(image, x);
             else
@@ -494,7 +505,7 @@ int XPutPixel(XImage *image, int x, int y, unsigned long pixel)
         }
         break;
     case XYBitmap:
-        pointer = image->data + image->bytes_per_line * y + x / 8;
+        pointer = imageBitPointer(image, x, y);
         if (pixel)
             *pointer |= bitMaskForImage(image, x);
         else
@@ -543,12 +554,12 @@ unsigned long XGetPixel(XImage *image, int x, int y)
         case 8:
             return (unsigned char) *pointer;
         case 1:
-            pointer = image->data + image->bytes_per_line * y + x / 8;
+            pointer = imageBitPointer(image, x, y);
             return (*pointer & bitMaskForImage(image, x)) != 0;
         }
         break;
     case XYBitmap:
-        pointer = image->data + image->bytes_per_line * y + x / 8;
+        pointer = imageBitPointer(image, x, y);
         return (*pointer & bitMaskForImage(image, x)) != 0;
     case XYPixmap:
         if (x < 0 || y < 0 || x >= image->width || y >= image->height)
@@ -842,7 +853,7 @@ int XPutImage(Display *display,
          */
         for (unsigned int y = 0; y < height; y++) {
             const char *srcRow = zpixmap32Row(image, src_x, src_y, y);
-            Uint32 *dst = data + y * width;
+            Uint32 *dst = data + (size_t) y * width;
             for (unsigned int x = 0; x < width; x++) {
                 Uint32 color;
                 memcpy(&color, srcRow + x * sizeof(Uint32), sizeof(Uint32));
@@ -869,7 +880,7 @@ int XPutImage(Display *display,
                 const unsigned char *srcRow =
                     (const unsigned char *) image->data +
                     (size_t) image->bytes_per_line * ((size_t) src_y + y);
-                Uint32 *dst = data + y * width;
+                Uint32 *dst = data + (size_t) y * width;
                 unsigned int x = 0;
                 unsigned int srcBitX = (unsigned int) src_x;
 
@@ -899,7 +910,7 @@ int XPutImage(Display *display,
             }
         } else {
             for (unsigned int y = 0; y < height; y++) {
-                Uint32 *dst = data + y * width;
+                Uint32 *dst = data + (size_t) y * width;
                 for (unsigned int x = 0; x < width; x++) {
                     const char *byte =
                         image->data +
@@ -916,7 +927,7 @@ int XPutImage(Display *display,
             for (unsigned int x = 0; x < width; x++) {
                 unsigned long color =
                     XGetPixel(image, src_x + (int) x, src_y + (int) y);
-                data[y * width + x] =
+                data[(size_t) y * width + x] =
                     pixelToRgba8888((Uint32) color, planes, opaque);
             }
         }
@@ -1061,9 +1072,8 @@ XImage *XGetImage(Display *display,
              * the Uint32 store below sets its effective type and stays safe.
              */
             const char *srcRow = (const char *) drawableSurface->pixels +
-                                 currY * drawableSurface->pitch;
-            Uint32 *dst =
-                (Uint32 *) (image->data + currY * image->bytes_per_line);
+                                 (size_t) currY * drawableSurface->pitch;
+            Uint32 *dst = (Uint32 *) imageRowPointer(image, (int) currY);
             for (unsigned int currX = 0; currX < width; currX++) {
                 Uint32 rgba;
                 memcpy(&rgba, srcRow + currX * sizeof(Uint32), sizeof(Uint32));

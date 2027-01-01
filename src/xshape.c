@@ -225,6 +225,7 @@ static SDL_Surface *combineShapeSurfaces(WindowStruct *window,
         return NULL;
 
     Uint32 white = SDL_MapRGBA(XC_SURFACE_FORMAT(out), 255, 255, 255, 255);
+
     /* A window is shaped iff a mask was installed, exactly like real X: a
      * combine that ends up admitting every window pixel still leaves the window
      * shaped (ShapeSet keeps such a mask too), so do not special-case full
@@ -334,15 +335,35 @@ static void repaintBoundingMask(Display *display, Window dest)
         window->h > (unsigned int) INT_MAX ? (unsigned int) INT_MAX : window->h;
     unsigned int maxX =
         window->w > (unsigned int) INT_MAX ? (unsigned int) INT_MAX : window->w;
+
+    /* Paint the pixels outside the mask as horizontal runs, a batch of them per
+     * call, rather than one draw call for each pixel.
+     */
+    enum { RUN_BATCH = 1024 };
+    SDL_Rect runs[RUN_BATCH];
+    int used = 0;
     for (unsigned int y = 0; y < maxY; y++) {
-        for (unsigned int x = 0; x < maxX; x++) {
-            if (shapeSurfaceContains(window->shapeBoundingMask,
-                                     window->shapeBoundingOffsetX,
-                                     window->shapeBoundingOffsetY, x, y))
-                continue;
-            SDL_RenderDrawPoint(destRenderer, (int) x, (int) y);
+        unsigned int x = 0;
+        while (x < maxX) {
+            unsigned int start = x;
+            while (x < maxX &&
+                   !shapeSurfaceContains(window->shapeBoundingMask,
+                                         window->shapeBoundingOffsetX,
+                                         window->shapeBoundingOffsetY, x, y))
+                x++;
+            if (x > start) {
+                runs[used++] =
+                    (SDL_Rect) {(int) start, (int) y, (int) (x - start), 1};
+                if (used == RUN_BATCH) {
+                    SDL_RenderFillRects(destRenderer, runs, used);
+                    used = 0;
+                }
+            }
+            x++;
         }
     }
+    if (used)
+        SDL_RenderFillRects(destRenderer, runs, used);
     presentDrawableIfVisible(dest);
 }
 
@@ -383,6 +404,7 @@ static void installShapeCombine(Display *dpy,
     SDL_Surface *newMask = combineShapeSurfaces(
         window, *maskSlot, *offsetXSlot, *offsetYSlot, srcSurface, srcOffsetX,
         srcOffsetY, op, &newOffsetX, &newOffsetY);
+
     /* NULL from a real source means the combine failed: keep the existing mask.
      * NULL from a NULL source under ShapeSet is the explicit clear, which drops
      * the installed mask and stops treating the window as shaped.
@@ -508,6 +530,7 @@ void XShapeCombineRegion(Display *dpy,
             BOX *box = &region->rects[i];
             rects[i].x = box->x1;
             rects[i].y = box->y1;
+
             /* Canonical pixman boxes have x2 >= x1; clamp an inverted box to a
              * zero-size rect (filtered by the rasterizer) rather than wrapping
              * the unsigned width into a huge span.
@@ -693,6 +716,7 @@ void XShapeOffsetShape(Display *dpy, XID dest, int destKind, int xOff, int yOff)
     int *offsetXSlot = NULL, *offsetYSlot = NULL;
     if (!shapeSlots(window, destKind, &maskSlot, &offsetXSlot, &offsetYSlot))
         return;
+
     /* Translating an absent shape is a no-op: an unshaped window stays
      * rectangular.
      */
@@ -801,6 +825,7 @@ static XRectangle *maskToRectangles(SDL_Surface *mask,
             int start = x;
             while (x < mask->w && maskPixelActive(mask, x, y))
                 x++;
+
             /* XRectangle carries 16-bit coordinates, matching X's own rect
              * type. Skip a run whose window coordinates or width do not fit
              * rather than emit wrapped values; only an absurd offset or a run

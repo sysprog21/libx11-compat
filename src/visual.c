@@ -5,10 +5,11 @@
 #include "util.h"
 #include "sdl-compat.h"
 #include "errors.h"
+#include "colors.h"
 
 static Visual *VISUAL_LIST = NULL;
 static size_t NUM_VISUALS = 0;
-static int VISUAL_DEPTH = 24;
+static const int VISUAL_DEPTH = 24;
 
 /* The shared Visual table is screen-0 visuals; a per-screen variant would need
  * a separate entry per screen. Keeping this a constant avoids global mutation
@@ -34,28 +35,18 @@ Bool initVisuals()
         return False;
     }
     NUM_VISUALS = 1;
-    Uint32 pixelFormat = SDL_PIXELFORMAT_RGBA8888;
-    SDL_DisplayMode displayMode;
-    if (SDL_GetCurrentDisplayMode(0, &displayMode) == 0 &&
-        displayMode.format != SDL_PIXELFORMAT_UNKNOWN) {
-        pixelFormat = displayMode.format;
-    }
-    int bitsPerPixel = 32;
-    Uint32 redMask = 0x00FF0000;
-    Uint32 greenMask = 0x0000FF00;
-    Uint32 blueMask = 0x000000FF;
-    Uint32 alphaMask = 0xFF000000;
-    if (!SDL_PixelFormatEnumToMasks(pixelFormat, &bitsPerPixel, &redMask,
-                                    &greenMask, &blueMask, &alphaMask)) {
-        bitsPerPixel = 32;
-    }
-    VISUAL_DEPTH = bitsPerPixel == 32 ? 24 : bitsPerPixel;
+
+    /* Every drawable stores pixels in the fixed layout of colors.h, whatever
+     * the host display uses, and the root is depth 24. Advertising the host
+     * masks or depth instead would have clients build pixels that render with
+     * red and blue swapped, or find no depth-24 visual at all.
+     */
     VISUAL_LIST->ext_data = NULL;
     VISUAL_LIST->visualid = 0; /* visual id of this visual */
     VISUAL_LIST->CLASS_ATTRIBUTE = TrueColor;
-    VISUAL_LIST->red_mask = redMask;
-    VISUAL_LIST->green_mask = greenMask;
-    VISUAL_LIST->blue_mask = blueMask;
+    VISUAL_LIST->red_mask = 0xFFul << RED_SHIFT;
+    VISUAL_LIST->green_mask = 0xFFul << GREEN_SHIFT;
+    VISUAL_LIST->blue_mask = 0xFFul << BLUE_SHIFT;
     VISUAL_LIST->bits_per_rgb = 8;  // sizeof(SDL_Color);
     VISUAL_LIST->map_entries = 256;
     return True;

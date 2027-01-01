@@ -1,4 +1,5 @@
-/* Scanline path rasterization
+/*
+ * Scanline path rasterization
  *
  * Copyright 2026 libx11-compat contributors
  * SPDX-License-Identifier: MIT
@@ -293,9 +294,11 @@ static void tiledCoverAddLine(TiledCover *cover,
     }
 }
 
-/* Merge overlapping or touching runs on each row into disjoint ones, then
- * paint everything once in the GC fill style. Returns False if the cover
- * overflowed or the allocation failed (nothing is painted then).
+/* Merge overlapping or touching runs on each row into disjoint ones, then paint
+ * everything once in the GC fill style.
+ *
+ * Returns False if the cover overflowed or the allocation failed (nothing is
+ * painted then).
  */
 static Bool tiledCoverFlush(TiledCover *cover,
                             SDL_Renderer *renderer,
@@ -314,6 +317,7 @@ static Bool tiledCoverFlush(TiledCover *cover,
     for (size_t i = 0; i < cover->count; i++) {
         SDL_Rect cur = cover->runs[i];
         Bool merged = False;
+
         /* Only rows directly above in sort order can match when each row has a
          * single run; otherwise just keep the run.
          */
@@ -321,7 +325,7 @@ static Bool tiledCoverFlush(TiledCover *cover,
             SDL_Rect *prev = &cover->runs[stacked - 1];
             if (prev->x == cur.x && prev->w == cur.w &&
                 prev->y + prev->h == cur.y) {
-                prev->h++;
+                prev->h += cur.h;
                 merged = True;
             }
         }
@@ -370,8 +374,9 @@ static void coverRecordRows(TiledCover *cover, int top, int bottom)
         cover->lastRow = bottom;
 }
 
-/* Include the top and left ties of an integer-center circle. The caller
- * unions these caps and the segment before applying its raster operation. */
+/* Include the top and left ties of an integer-center circle. The caller unions
+ * these caps and the segment before applying its raster operation.
+ */
 static void coverRoundCap(TiledCover *cover, PathPoint center, int width)
 {
     int cx = (int) center.x, cy = (int) center.y;
@@ -1466,12 +1471,15 @@ static Bool coverAddDashedStroke(SDL_Renderer *renderer,
     double dashLeft = dash.remaining;
     Bool dashOn = dash.on;
     ok = True;
+
     /* Dash state lives outside the contour loop: X11 carries phase across
      * MoveTo boundaries instead of restarting per subpath.
      */
     int dashedLineStyle = gContext->lineStyle;
+
     /* A dash that runs through a polyline vertex stays one sub-path, so the
-     * stroker applies the join style there instead of capping both sides. */
+     * stroker applies the join style there instead of capping both sides.
+     */
     Bool onOpen = False, offOpen = False;
     for (size_t i = 0; ok && i + 1 < pointCount; i++) {
         if (pathPointIsBreak(points[i]) || pathPointIsBreak(points[i + 1])) {
@@ -1515,8 +1523,10 @@ static Bool coverAddDashedStroke(SDL_Renderer *renderer,
                 onOpen = offOpen = False;
             }
         }
+
         /* The wide-dash protocol renderer carries an integer dash remainder
-         * between segments even for a segment with a fractional length. */
+         * between segments even for a segment with a fractional length.
+         */
         if (gContext->lineWidth > 0) {
             dashLeft = floor(dashLeft);
             if (dashLeft == 0.0) {

@@ -1,6 +1,5 @@
 #include <X11/extensions/Xrender.h>
 #include "display.h"
-#include "errors.h"
 
 Bool XRenderQueryExtension(Display *dpy,
                            int *event_base_return,
@@ -46,10 +45,15 @@ Picture XRenderCreatePicture(Display *dpy,
                              unsigned long valuemask,
                              _Xconst void *attributes)
 {
+    /* libXrender answers None without a protocol error when the extension is
+     * missing, as XRenderQueryExtension reports here. An X error would exit a
+     * client that never installed a handler.
+     */
+    (void) dpy;
+    (void) drawable;
     (void) format;
     (void) valuemask;
     (void) attributes;
-    handleError(0, dpy, drawable, 0, BadDrawable, 0);
     return None;
 }
 

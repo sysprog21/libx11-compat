@@ -276,15 +276,15 @@ int XShrinkRegion(Region region, int dx, int dy)
      * axis-aligned dilation, so reuse the simpler path there.
      */
     pixman_region16_t *pixmanRegion = GET_P_REGION(region);
-    Bool ok = True;
-    if (dx > 0 && ok)
-        ok = erodeAxis(pixmanRegion, dx, 1, 0);
-    if (dy > 0 && ok)
-        ok = erodeAxis(pixmanRegion, dy, 0, 1);
-    if (dx < 0 && ok)
-        ok = dilateAxis(pixmanRegion, -dx, 0);
-    if (dy < 0 && ok)
-        ok = dilateAxis(pixmanRegion, 0, -dy);
+
+    /* Like Xlib, finish the x axis before the y axis: with mixed signs the
+     * erosion and the dilation do not commute.
+     */
+    Bool ok = dx >= 0 ? erodeAxis(pixmanRegion, dx, 1, 0)
+                      : dilateAxis(pixmanRegion, -dx, 0);
+    if (ok)
+        ok = dy >= 0 ? erodeAxis(pixmanRegion, dy, 0, 1)
+                     : dilateAxis(pixmanRegion, 0, -dy);
     if (!ok)
         return 0;
     return syncRegionPublicFields(region) ? 1 : 0;
