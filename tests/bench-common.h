@@ -2,6 +2,7 @@
 #define BENCH_COMMON_H
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 
 /* What the benchmarks that feed scripts/bench-gate.py share: a monotonic clock
@@ -10,8 +11,11 @@
 
 static inline double benchNowNs(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        perror("clock_gettime");
+        exit(2);
+    }
     return (double) ts.tv_sec * 1e9 + (double) ts.tv_nsec;
 }
 

@@ -69,6 +69,7 @@ replay, state, timeline, and renderer artifacts without a visible desktop.
     timeline-summary <rule.json>
     assert-exit running|any|<status>
     assert-rss <max_bytes>          # requires --sample-rss
+    assert-texture-bytes <max_bytes>  # requires --render-counters
 
 See docs/UI-REPLAY.md for the full verb reference and the JSON rule
 schemas accepted by assert-image, assert-state, and timeline-summary.
@@ -289,6 +290,14 @@ class RssSampler:
         value = self.reader(pid)
         if value is not None and (self.peak_bytes is None or value > self.peak_bytes):
             self.peak_bytes = value
+
+
+def byte_limit(verb, text):
+    """The byte count a replay verb was given, or a ReplayError naming it."""
+    try:
+        return int(text)
+    except ValueError:
+        raise ReplayError(f"{verb} expects a whole number of bytes, got {text!r}")
 
 
 def check_rss_limit(sampler, limit_bytes):
@@ -669,6 +678,7 @@ def write_internal_replay(source_path, dest_path, snapshot_dir=None, sync_dir=No
             "assert-image",
             "assert-exit",
             "assert-rss",
+            "assert-texture-bytes",
             "assert-state",
             "timeline-summary",
             "wait-exit",
@@ -1452,8 +1462,8 @@ def summarize_timeline_file(path):
     return {"counts": counts, "malformed": malformed}
 
 
-def write_render_counters(raw, out):
-    """Turn the counter file the library keeps into {name: total}."""
+def read_render_counters(raw):
+    """The counter file the library keeps, as {name: total}; {} if not there."""
     names_path = raw.with_name(raw.name + ".names")
     counters = {}
     if raw.exists() and names_path.exists():
@@ -1463,7 +1473,30 @@ def write_render_counters(raw, out):
             chunk = data[index * 8 : index * 8 + 8]
             if name and len(chunk) == 8:
                 counters[name] = int.from_bytes(chunk, sys.byteorder)
-    write_json(out, counters)
+    return counters
+
+
+def write_render_counters(raw, out):
+    """Turn the counter file the library keeps into {name: total}."""
+    write_json(out, read_render_counters(raw))
+
+
+def check_texture_bytes(counters, limit_bytes):
+    """Raise ReplayError unless the peak of live pixmap and backing texture
+    bytes was counted and is within limit.
+    """
+    if counters is None:
+        raise ReplayError("assert-texture-bytes needs --render-counters")
+    peak = counters.get("texture_bytes_peak")
+    if peak is None:
+        raise ReplayError("the library counted no texture bytes")
+    # The level is raised before the peak, and the client runs while this reads.
+    peak = max(peak, counters.get("texture_bytes", 0))
+    if peak > limit_bytes:
+        raise ReplayError(
+            f"peak texture bytes {peak} is over the {limit_bytes} ceiling"
+        )
+    return peak
 
 
 def summarize_tsv_file(path):
@@ -2054,12 +2087,30 @@ def run_replay(args):
                         raise ReplayError("assert-rss expects <max_bytes>")
                     if rss is not None:
                         rss.sample(proc.pid)
-                    check_rss_limit(rss, int(parts[1]))
+                    check_rss_limit(rss, byte_limit("assert-rss", parts[1]))
                     rows.append(
                         {
                             "status": "ok",
                             "relative_path": f"assert-rss:{parts[1]}",
                             "detail": f"peak {rss.peak_bytes}",
+                        }
+                    )
+                elif command == "assert-texture-bytes":
+                    if len(parts) != 2:
+                        raise ReplayError("assert-texture-bytes expects <max_bytes>")
+                    counters = (
+                        read_render_counters(counters_raw)
+                        if counters_raw is not None
+                        else None
+                    )
+                    peak = check_texture_bytes(
+                        counters, byte_limit("assert-texture-bytes", parts[1])
+                    )
+                    rows.append(
+                        {
+                            "status": "ok",
+                            "relative_path": f"assert-texture-bytes:{parts[1]}",
+                            "detail": f"peak {peak}",
                         }
                     )
                 elif command == "assert-exit":

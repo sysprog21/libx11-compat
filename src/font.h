@@ -99,7 +99,7 @@ typedef struct {
     void (*close)(TTF_Font *font, void *context);
 
     /* Held around each probe of a candidate, which reads glyphs from a face
-     * that other handles may be using. Either may be NULL.
+     * that other handles may be using. Both or neither: one alone is ignored.
      */
     void (*lock)(TTF_Font *font, void *context);
     void (*unlock)(TTF_Font *font, void *context);

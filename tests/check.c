@@ -5405,6 +5405,97 @@ static int test_raster_op_sparse_batches(Display *display)
     return 1;
 }
 
+/* The texture byte counters follow a pixmap and a window backing through their
+ * allocation, a resize that holds the old and new backing together, and their
+ * release, with areas known in advance.
+ */
+static int test_texture_byte_counters(Display *display)
+{
+    enum { PW = 64, PH = 32, WW = 40, WH = 30, NW = 80, NH = 60 };
+    int screen = DefaultScreen(display);
+    Window root = RootWindow(display, screen);
+    RenderStatsSnapshot base, s;
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&base);
+    const uint64_t pixmapBytes = (uint64_t) PW * PH * 4;
+    const uint64_t oldBacking = (uint64_t) WW * WH * 4;
+    const uint64_t newBacking = (uint64_t) NW * NH * 4;
+
+    Pixmap pm = XCreatePixmap(display, root, PW, PH,
+                              (unsigned int) DefaultDepth(display, screen));
+    CHECK(pm != None, "texture bytes: XCreatePixmap failed");
+    renderStatsSnapshot(&s);
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES] ==
+              base.counts[RENDER_STAT_TEXTURE_BYTES] + pixmapBytes,
+          "texture bytes: a pixmap was not charged its area");
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES_PEAK] >=
+              s.counts[RENDER_STAT_TEXTURE_BYTES],
+          "texture bytes: the peak is under the level");
+    XFreePixmap(display, pm);
+    renderStatsSnapshot(&s);
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES] ==
+              base.counts[RENDER_STAT_TEXTURE_BYTES],
+          "texture bytes: a freed pixmap was not released");
+
+    Window window = XCreateSimpleWindow(display, root, 10, 10, WW, WH, 0, 0, 0);
+    CHECK(window != None, "texture bytes: window creation failed");
+    XMapWindow(display, window);
+    GC gc = XCreateGC(display, window, 0, NULL);
+    XFillRectangle(display, window, gc, 0, 0, WW, WH);
+    XFlush(display);
+    renderStatsSnapshot(&s);
+    uint64_t withWindow = s.counts[RENDER_STAT_TEXTURE_BYTES];
+    CHECK(withWindow == base.counts[RENDER_STAT_TEXTURE_BYTES] + oldBacking,
+          "texture bytes: a window backing was not charged its area");
+
+    /* Start the peak from the level so the resize's own high-water mark shows,
+     * and resize once: the old and new backing are alive together.
+     */
+    renderStatsTexturePeakReset();
+    XResizeWindow(display, window, NW, NH);
+    XFlush(display);
+    renderStatsSnapshot(&s);
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES] ==
+              base.counts[RENDER_STAT_TEXTURE_BYTES] + newBacking,
+          "texture bytes: a resized backing left the old one charged");
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES_PEAK] >=
+              base.counts[RENDER_STAT_TEXTURE_BYTES] + oldBacking + newBacking,
+          "texture bytes: the peak missed the old and new backing together");
+
+    XFreeGC(display, gc);
+    XDestroyWindow(display, window);
+    XFlush(display);
+    renderStatsSnapshot(&s);
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES] ==
+              base.counts[RENDER_STAT_TEXTURE_BYTES],
+          "texture bytes: a destroyed window was not released");
+
+    /* A pixmap made while counting was off is not charged, and freeing it must
+     * not take the bytes of one made after counting came on.
+     */
+    renderStatsSetEnabled(False);
+    Pixmap unseen = XCreatePixmap(display, root, PW, PH,
+                                  (unsigned int) DefaultDepth(display, screen));
+    renderStatsSetEnabled(True);
+    Pixmap seen = XCreatePixmap(display, root, PW, PH,
+                                (unsigned int) DefaultDepth(display, screen));
+    CHECK(unseen != None && seen != None, "texture bytes: pixmaps failed");
+    XFreePixmap(display, unseen);
+    renderStatsSnapshot(&s);
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES] ==
+              base.counts[RENDER_STAT_TEXTURE_BYTES] + pixmapBytes,
+          "texture bytes: freeing an uncounted pixmap took a counted one's");
+    renderStatsSetEnabled(False);
+    XFreePixmap(display, seen);
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&s);
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES] ==
+              base.counts[RENDER_STAT_TEXTURE_BYTES],
+          "texture bytes: a counted pixmap freed while off stayed charged");
+    renderStatsSetEnabled(False);
+    return 1;
+}
+
 /* The lazy readback cache must collapse a run of XGetImage calls on an
  * unchanged Pixmap into a single SDL_RenderReadPixels, and a draw between reads
  * must invalidate the cache so the next read reflects the new pixels.
@@ -23562,6 +23653,7 @@ int main(void)
     run_test("present_dirty_rect_coalescing",
              test_present_dirty_rect_coalescing);
     run_test("present_read_accounting", test_present_read_accounting);
+    run_test("texture_byte_counters", test_texture_byte_counters);
     run_test("suppressed_show_echo_reports_no_event",
              test_suppressed_show_echo_reports_no_event);
     run_test("fonts", test_fonts);

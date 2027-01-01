@@ -25,6 +25,7 @@
 
 typedef struct PixmapStruct {
     SDL_Texture *texture;
+    uint64_t textureBytes; /* what renderStatsTextureCharge took for it */
     unsigned int width, height;
     unsigned int depth;
     _Atomic unsigned int refs;

@@ -1612,12 +1612,13 @@ static Bool fallbackFontProvides(TTF_Font *font,
                                  Uint32 codepoint,
                                  const CompatFaceOpener *opener)
 {
-    if (opener && opener->lock)
+    Bool locked = opener && opener->lock && opener->unlock;
+    if (locked)
         opener->lock(font, opener->context);
     Bool provides = codepoint == UINT32_MAX
                         ? compatFontCanRenderText(font)
                         : xc_TTF_GlyphIsProvidedUcs4(font, codepoint);
-    if (opener && opener->unlock)
+    if (locked)
         opener->unlock(font, opener->context);
     return provides;
 }

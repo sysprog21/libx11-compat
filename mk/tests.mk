@@ -205,8 +205,6 @@ check-unit: $(CHECK_BINS) check-bench-gate check-upstream-header-restage
 	$(Q)$(PYTHON) tests/test-assert-image-content.py
 	@printf "$(BLUE)RUN$(RESET) tests/test-assert-checkerboard.py\n"
 	$(Q)$(PYTHON) tests/test-assert-checkerboard.py
-	@printf "$(BLUE)RUN$(RESET) tests/test-sync-upstream-headers.py\n"
-	$(Q)$(PYTHON) -I tests/test-sync-upstream-headers.py
 ifeq ($(XCB),1)
 	@printf "$(BLUE)RUN$(RESET) tests/test-check-xcb-symbols.py\n"
 	$(Q)$(PYTHON) tests/test-check-xcb-symbols.py

@@ -17,7 +17,12 @@ spec = importlib.util.spec_from_file_location(
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
-KEY = {"os": "linux", "arch": "x86_64", "runner_image": "ubuntu-24.04", "sdl_backend": "sdl2"}
+KEY = {
+    "os": "linux",
+    "arch": "x86_64",
+    "runner_image": "ubuntu-24.04",
+    "sdl_backend": "sdl2",
+}
 CASES = {"fill": 10_000.0, "copy": 50_000.0}
 
 
@@ -131,6 +136,25 @@ def check_required_spans_and_advisory():
             print("FAIL: a map in the press's own millisecond was dropped")
             return 1
 
+        # A map recorded before the press in the same millisecond is the
+        # answer to an earlier input, not to this one.
+        map_first = [
+            {"t_ms": 40, "kind": "MapNotify", "window": 2},
+            {"t_ms": 40, "kind": "ButtonPress", "window": 1},
+        ]
+        if miner.extract_spans(map_first, "ButtonPress", "MapNotify", 200) != []:
+            print("FAIL: a map before the press was taken as its answer")
+            return 1
+        # A present exactly at the deadline is inside the window.
+        edge = [
+            {"t_ms": 0, "kind": "ButtonPress", "window": 1},
+            {"t_ms": 10, "kind": "Present", "window": 1},
+            {"t_ms": 200, "kind": "Present", "window": 1},
+        ]
+        if miner.extract_present_intervals(edge, 200) != [190]:
+            print("FAIL: a present at the deadline was dropped")
+            return 1
+
         # Within budget, and every required span present: strict passes.
         baseline.write_text(json.dumps({"menu_open_ms": {"median_ms": 190}}))
         if miner.main(base + ["--require-span", "menu_open_ms"]) != 0:
@@ -181,8 +205,10 @@ def check_rss_rules():
 def check_render_stats_budget():
     import render_stats
 
-    header = ("event\telapsed_ms\treadback_ms\tupdate_ms\twindows\tpixels\tread_calls"
-              "\tread_pixels\tread_bytes\tupdate_rects\tupdate_bytes\twindow\tpath\n")
+    header = (
+        "event\telapsed_ms\treadback_ms\tupdate_ms\twindows\tpixels\tread_calls"
+        "\tread_pixels\tread_bytes\tupdate_rects\tupdate_bytes\twindow\tpath\n"
+    )
 
     def tsv(rows, head=header):
         return head + "".join(
@@ -190,8 +216,11 @@ def check_render_stats_budget():
             for e, w, px, c, b in rows
         )
 
-    two = [("window", 1, 100, 1, 400), ("window", 1, 400, 2, 1600),
-           ("drawWindowDataToScreen", 2, 500, 3, 2000)]
+    two = [
+        ("window", 1, 100, 1, 400),
+        ("window", 1, 400, 2, 1600),
+        ("drawWindowDataToScreen", 2, 500, 3, 2000),
+    ]
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         runs = []
@@ -220,7 +249,9 @@ def check_render_stats_budget():
             stats.write_text(stats_text)
             limits = tmp / "bad.json"
             limits.write_text(
-                budget_doc if budget_doc is not None else json.dumps({"budgets": {name: entry}})
+                budget_doc
+                if budget_doc is not None
+                else json.dumps({"budgets": {name: entry}})
             )
             try:
                 render_stats.assert_render_stats(stats, limits, key)
@@ -229,7 +260,17 @@ def check_render_stats_budget():
             print(f"FAIL: render stats budget accepted {label}")
             return 1
 
-        over = lambda **kw: tsv([("window", kw.get("w", 1), kw.get("px", 100), kw.get("c", 1), kw.get("b", 400))])
+        over = lambda **kw: tsv(
+            [
+                (
+                    "window",
+                    kw.get("w", 1),
+                    kw.get("px", 100),
+                    kw.get("c", 1),
+                    kw.get("b", 400),
+                )
+            ]
+        )
         failures = (
             bad("more presents", tsv([("window", 1, 1, 1, 4)] * 3)),
             bad("more read calls", over(c=3)),
@@ -238,16 +279,25 @@ def check_render_stats_budget():
             bad("no window rows", tsv([("drawWindowDataToScreen", 1, 1, 1, 4)])),
             bad("a missing column", "event\twindows\nwindow\t1\n"),
             bad("a negative count", over(c=-1)),
-            bad("a count that is not a number", over().replace("\t400\t", "\tmany\t", 1)),
+            bad(
+                "a count that is not a number", over().replace("\t400\t", "\tmany\t", 1)
+            ),
             bad("a malformed budget", over(), "not json"),
             bad("no path column", over().replace("\tpath", "\tpth", 1)),
             bad("a blank path", over().replace("software", "")),
+            bad(
+                "a repeated column that hides a count",
+                over().replace("\tupdate_rects", "\tread_calls", 1),
+            ),
             bad("a misspelled path", over().replace("software", "softwrae")),
             bad("a short row", over().replace("\tsoftware", "")),
             bad("an unknown event", over().replace("window\t1.0", "window \t1.0", 1)),
             bad("an empty budget", over(), json.dumps({"budgets": {}})),
-            bad("a cap that is missing", over(), json.dumps(
-                {"budgets": {name: {"caps": {"successful_presents": 1}}}})),
+            bad(
+                "a cap that is missing",
+                over(),
+                json.dumps({"budgets": {name: {"caps": {"successful_presents": 1}}}}),
+            ),
         )
         if any(failures):
             return 1
@@ -261,10 +311,10 @@ def check_render_stats_budget():
 
         # A window that fell back tried the accelerated path first, so the run
         # is keyed as an accelerated one and not moved to a key of its own.
-        if render_stats.present_path(["overlay", "software"]) != "software" or (
-            render_stats.present_path(["fallback", "software"]) != "accelerated"
-        ) or (
-            render_stats.present_path(["scaled", "software"]) != "software"
+        if (
+            render_stats.present_path(["overlay", "software"]) != "software"
+            or (render_stats.present_path(["fallback", "software"]) != "accelerated")
+            or (render_stats.present_path(["scaled", "software"]) != "software")
         ):
             print("FAIL: present paths were keyed wrongly")
             return 1
@@ -276,8 +326,50 @@ def check_render_stats_budget():
         return 1
 
 
+def check_texture_byte_rule():
+    spec = importlib.util.spec_from_file_location(
+        "run_ui_replay_tex", ROOT / "scripts" / "run-ui-replay.py"
+    )
+    replay = importlib.util.module_from_spec(spec)
+    sys.modules["run_ui_replay_tex"] = replay
+    spec.loader.exec_module(replay)
+    counters = {"texture_bytes": 100, "texture_bytes_peak": 5000}
+    if replay.check_texture_bytes(counters, 5000) != 5000:  # at the ceiling
+        print("FAIL: the peak at the ceiling was not returned")
+        return 1
+    for label, fixture, limit in (
+        ("above the ceiling", counters, 4999),
+        (
+            "a level over the ceiling the peak has not caught up to",
+            {"texture_bytes": 6000, "texture_bytes_peak": 5000},
+            5500,
+        ),
+        ("no counters", None, 10**12),
+        ("no texture counter", {"read_calls": 1}, 10**12),
+    ):
+        try:
+            replay.check_texture_bytes(fixture, limit)
+        except replay.ReplayError:
+            continue
+        print(f"FAIL: assert-texture-bytes accepted {label}")
+        return 1
+    with tempfile.TemporaryDirectory() as tmp:
+        raw = Path(tmp) / "c.bin"
+        names = ["read_calls", "texture_bytes", "texture_bytes_peak"]
+        raw.with_name("c.bin.names").write_text("\n".join(names) + "\n")
+        raw.write_bytes(b"".join(v.to_bytes(8, sys.byteorder) for v in (3, 7, 9)))
+        if replay.read_render_counters(raw) != {
+            "read_calls": 3,
+            "texture_bytes": 7,
+            "texture_bytes_peak": 9,
+        }:
+            print("FAIL: the counter file was misread")
+            return 1
+    return 0
+
+
 def main():
-    if check_render_stats_budget():
+    if check_texture_byte_rule() or check_render_stats_budget():
         return 1
     if check_percentile_agrees_with_median() or check_rss_rules():
         return 1
@@ -310,7 +402,9 @@ def main():
             return 1
 
         other = dict(KEY, runner_image="macos-14")
-        mismatched = [write(tmp, f"m{i}.json", sample(rng, key=other)) for i in range(5)]
+        mismatched = [
+            write(tmp, f"m{i}.json", sample(rng, key=other)) for i in range(5)
+        ]
         if gate.main([baseline, *mismatched]) != 2:
             print("FAIL: a different configuration was compared")
             return 1
@@ -321,6 +415,26 @@ def main():
         if gate.main([baseline, *bare]) != 2:
             print("FAIL: a sample that is not an object was not rejected as input")
             return 1
+
+        # Malformed nested data is unusable input (2), not a crash or a pass.
+        nan_sample = write(
+            tmp,
+            "nan.json",
+            {
+                "key": KEY,
+                "cases": [
+                    {"case_id": "c", "elapsed_ns": float("nan"), "operations": 1}
+                ],
+            },
+        )
+        bad_cases = write(tmp, "badcases.json", {"key": KEY, "cases": "oops"})
+        for label, path in (
+            ("a NaN time", nan_sample),
+            ("cases of the wrong type", bad_cases),
+        ):
+            if gate.main([baseline, path]) != 2:
+                print(f"FAIL: {label} was not rejected as unusable input")
+                return 1
 
         # Startup rows have one operation each and a few big phases; a seeded
         # slowdown of the cold font lookup is caught and the others are not.
@@ -359,10 +473,23 @@ def main():
             return 1
 
         # The floor keeps a case too quick to measure from failing.
-        tiny = {"key": KEY, "cases": {"quick": {"median_ns_per_op": 10.0,
-                                                "samples_ns_per_op": [10.0, 10.0, 10.0]}}}
-        quick = write(tmp, "quick.json", {"key": KEY, "cases": [
-            {"case_id": "quick", "elapsed_ns": 400, "operations": 1}]})
+        tiny = {
+            "key": KEY,
+            "cases": {
+                "quick": {
+                    "median_ns_per_op": 10.0,
+                    "samples_ns_per_op": [10.0, 10.0, 10.0],
+                }
+            },
+        }
+        quick = write(
+            tmp,
+            "quick.json",
+            {
+                "key": KEY,
+                "cases": [{"case_id": "quick", "elapsed_ns": 400, "operations": 1}],
+            },
+        )
         if gate.main([write(tmp, "tiny.json", tiny), quick]) != 0:
             print("FAIL: a case under the floor was failed")
             return 1

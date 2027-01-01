@@ -29,6 +29,13 @@ typedef enum {
     RENDER_STAT_TILE_SNAPSHOTS, /* tile pixmaps converted to ARGB for a fill */
     RENDER_STAT_XFT_MEASURES,   /* TTF_SizeUTF8 calls made for Xft extents */
     RENDER_STAT_XFT_FACE_OPENS, /* faces Xft opened from a file by itself */
+
+    /* Levels, not counts: the bytes of the pixmap and window backing textures
+     * alive now, and the most there have been at once. Only what
+     * renderStatsTextureCharge and renderStatsTextureRelease are told of.
+     */
+    RENDER_STAT_TEXTURE_BYTES,
+    RENDER_STAT_TEXTURE_BYTES_PEAK,
     RENDER_STAT_COUNT
 } RenderStat;
 
@@ -52,6 +59,33 @@ void renderStatsStartFromEnvironment(void);
  */
 void *mapCounterFile(const char *path, size_t bytes);
 void renderStatsAdd(RenderStat stat, uint64_t amount);
+
+/* A pixmap or window backing texture now exists.
+ *
+ * Returns the bytes it added to the level (its size in its own pixel format),
+ * or 0 for NULL or while counting is off. Keep the result with the texture and
+ * pass it back to renderStatsTextureRelease when the texture is destroyed, so a
+ * texture is released exactly as it was charged however counting was switched
+ * between the two, and the texture is not queried again once it may be gone.
+ */
+uint64_t renderStatsTextureCharge(SDL_Texture *texture);
+
+/* Take bytes a renderStatsTextureCharge returned back off the level, which
+ * never goes below zero. Applies while counting is off too.
+ */
+void renderStatsTextureRelease(uint64_t bytes);
+
+/* Every backing texture went with the renderer that owned them (the last
+ * display closing), whatever was charged for pixmaps a client never freed. Put
+ * the level back to zero. A leaked pixmap freed afterwards gives its bytes back
+ * against the new level, which never goes below zero.
+ */
+void renderStatsTextureLevelReset(void);
+
+/* Start the peak again from the level now. For tests, with no other thread
+ * charging textures: the read and the store are two steps.
+ */
+void renderStatsTexturePeakReset(void);
 
 /* Count one read of rect (the whole target when NULL) in format. */
 void renderStatsCountRead(SDL_Renderer *renderer,

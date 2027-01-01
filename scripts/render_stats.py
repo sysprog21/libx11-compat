@@ -69,12 +69,17 @@ def totals(path):
     except OSError as error:
         raise BudgetError(f"render stats {path}: {error}")
     with f:
-        reader = csv.DictReader(f, delimiter="\t")
-        names = reader.fieldnames or []
-        missing = [c for c in REQUIRED_COLUMNS if c not in names]
-        if missing:
-            raise BudgetError(f"{path}: missing column(s) {', '.join(missing)}")
-        every = list(reader)
+        try:
+            reader = csv.DictReader(f, delimiter="\t")
+            names = reader.fieldnames or []
+            missing = [c for c in REQUIRED_COLUMNS if c not in names]
+            if missing:
+                raise BudgetError(f"{path}: missing column(s) {', '.join(missing)}")
+            if len(set(names)) != len(names):
+                raise BudgetError(f"{path}: a column name is repeated")
+            every = list(reader)
+        except (UnicodeDecodeError, csv.Error) as error:
+            raise BudgetError(f"{path}: unreadable render stats: {error}")
     for row in every:
         if None in row or None in row.values():
             raise BudgetError(f"{path}: malformed row {row!r}")

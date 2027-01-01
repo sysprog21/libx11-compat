@@ -37,14 +37,23 @@ int main(void)
     start = benchNowNs();
     font = XLoadQueryFont(display, "fixed");
     row("startup-repeat-XLoadQueryFont", start);
-    if (font)
-        XFreeFont(display, font);
+    if (!font) {
+        fprintf(stderr, "the repeated XLoadQueryFont failed\n");
+        XCloseDisplay(display);
+        return 1;
+    }
+    XFreeFont(display, font);
 
     start = benchNowNs();
     Window window = XCreateSimpleWindow(display, DefaultRootWindow(display), 0,
                                         0, 200, 100, 0, 0, 0);
     XSync(display, False);
     row("startup-first-XCreateWindow", start);
+    if (window == None) {
+        fprintf(stderr, "XCreateSimpleWindow failed\n");
+        XCloseDisplay(display);
+        return 1;
+    }
     XDestroyWindow(display, window);
     XCloseDisplay(display);
     return 0;

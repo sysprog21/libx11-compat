@@ -27,6 +27,8 @@ static const char *const statNames[RENDER_STAT_COUNT] = {
     [RENDER_STAT_TILE_SNAPSHOTS] = "tile_snapshots",
     [RENDER_STAT_XFT_MEASURES] = "xft_measures",
     [RENDER_STAT_XFT_FACE_OPENS] = "xft_face_opens",
+    [RENDER_STAT_TEXTURE_BYTES] = "texture_bytes",
+    [RENDER_STAT_TEXTURE_BYTES_PEAK] = "texture_bytes_peak",
 };
 
 void *mapCounterFile(const char *path, size_t bytes)
@@ -92,6 +94,62 @@ void renderStatsAdd(RenderStat stat, uint64_t amount)
         !atomic_load_explicit(&statsEnabled, memory_order_relaxed))
         return;
     atomic_fetch_add_explicit(&statCounts[stat], amount, memory_order_relaxed);
+}
+
+static uint64_t textureBytes(SDL_Texture *texture)
+{
+    Uint32 format = 0;
+    int w = 0, h = 0;
+    if (SDL_QueryTexture(texture, &format, NULL, &w, &h) != 0 || w <= 0 ||
+        h <= 0)
+        return 0;
+    return (uint64_t) w * (uint64_t) h * (uint64_t) SDL_BYTESPERPIXEL(format);
+}
+
+uint64_t renderStatsTextureCharge(SDL_Texture *texture)
+{
+    if (!texture || !atomic_load_explicit(&statsEnabled, memory_order_relaxed))
+        return 0;
+    uint64_t bytes = textureBytes(texture);
+    uint64_t now =
+        atomic_fetch_add_explicit(&statCounts[RENDER_STAT_TEXTURE_BYTES], bytes,
+                                  memory_order_relaxed) +
+        bytes;
+    uint64_t peak = atomic_load_explicit(
+        &statCounts[RENDER_STAT_TEXTURE_BYTES_PEAK], memory_order_relaxed);
+    while (now > peak && !atomic_compare_exchange_weak_explicit(
+                             &statCounts[RENDER_STAT_TEXTURE_BYTES_PEAK], &peak,
+                             now, memory_order_relaxed, memory_order_relaxed))
+        ;
+    return bytes;
+}
+
+void renderStatsTextureRelease(uint64_t bytes)
+{
+    if (!bytes)
+        return;
+    uint64_t level = atomic_load_explicit(
+        &statCounts[RENDER_STAT_TEXTURE_BYTES], memory_order_relaxed);
+    while (!atomic_compare_exchange_weak_explicit(
+        &statCounts[RENDER_STAT_TEXTURE_BYTES], &level,
+        level > bytes ? level - bytes : 0, memory_order_relaxed,
+        memory_order_relaxed))
+        ;
+}
+
+void renderStatsTextureLevelReset(void)
+{
+    atomic_store_explicit(&statCounts[RENDER_STAT_TEXTURE_BYTES], 0,
+                          memory_order_relaxed);
+}
+
+void renderStatsTexturePeakReset(void)
+{
+    atomic_store_explicit(
+        &statCounts[RENDER_STAT_TEXTURE_BYTES_PEAK],
+        atomic_load_explicit(&statCounts[RENDER_STAT_TEXTURE_BYTES],
+                             memory_order_relaxed),
+        memory_order_relaxed);
 }
 
 void renderStatsCountRead(SDL_Renderer *renderer,

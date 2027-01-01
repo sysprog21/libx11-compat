@@ -13,6 +13,7 @@
 #include "input.h"
 #include "colors.h"
 #include "replay-target.h"
+#include "render-stats.h"
 #include "selection.h"
 #include "timeline.h"
 #include "util.h"
@@ -189,6 +190,7 @@ void initWindowStruct(WindowStruct *windowStruct,
     windowStruct->colormap = colormap;
     windowStruct->visual = visual;
     windowStruct->sdlTexture = NULL;
+    windowStruct->sdlTextureBytes = 0;
     windowStruct->sdlWindow = NULL;
     windowStruct->borrowedSdlWindow = False;
     windowStruct->glxMetalView = NULL;
@@ -435,6 +437,7 @@ static void destroyScreenWindowImpl(Display *display)
         releaseActiveGrabsForUnviewableWindow(display, SCREEN_WINDOW);
         destroyWindowRenderer(windowStruct->sdlRenderer);
         windowStruct->sdlRenderer = NULL;
+        renderStatsTextureLevelReset();
         SDL_FreeSurface(screenSurface);
         screenSurface = NULL;
 
@@ -1292,8 +1295,11 @@ void destroyWindow(Display *display, Window window, Bool freeParentData)
      */
     releaseWindowPresentResources(windowStruct);
     destroyWindowRenderer(windowStruct->sdlRenderer);
-    if (windowStruct->sdlTexture)
+    if (windowStruct->sdlTexture) {
+        renderStatsTextureRelease(windowStruct->sdlTextureBytes);
+        windowStruct->sdlTextureBytes = 0;
         SDL_DestroyTexture(windowStruct->sdlTexture);
+    }
 
     /* GLX offscreen-composite scratch (destroyed before the top-level renderer
      * that owns the staging texture, since children tear down before parents).
@@ -2568,9 +2574,16 @@ void resizeWindowTexture(Window window)
             window, SDL_GetError());
         return;
     }
+
+    /* The old backing stays alive and charged until the swap below, so the peak
+     * sees both.
+     */
+    uint64_t oldBytes = windowStruct->sdlTextureBytes;
+    uint64_t newBytes = renderStatsTextureCharge(newTexture);
     SDL_Texture *prevTarget = SDL_GetRenderTarget(windowRenderer);
     if (SDL_SetRenderTarget(windowRenderer, newTexture) != 0) {
         LOG("SDL_SetRenderTarget failed in %s: %s\n", __func__, SDL_GetError());
+        renderStatsTextureRelease(newBytes);
         SDL_DestroyTexture(newTexture);
         return;
     }
@@ -2613,6 +2626,7 @@ void resizeWindowTexture(Window window)
         }
     }
     windowStruct->sdlTexture = newTexture;
+    windowStruct->sdlTextureBytes = newBytes;
     windowStruct->needsPresent = True;
     windowStruct->hasPresentRect = False;
 
@@ -2626,6 +2640,7 @@ void resizeWindowTexture(Window window)
     markWindowNeedsPresent(window);
     SDL_SetRenderTarget(windowRenderer,
                         prevTarget == oldTexture ? newTexture : prevTarget);
+    renderStatsTextureRelease(oldBytes);
     SDL_DestroyTexture(oldTexture);
     invalidateSdlDrawStateCache();
 }
@@ -2650,6 +2665,8 @@ Bool mergeWindowDrawables(Window parent, Window child)
     }
 
     presentDrawableRectIfVisible(parent, &destRect);
+    renderStatsTextureRelease(childWindowStruct->sdlTextureBytes);
+    childWindowStruct->sdlTextureBytes = 0;
     SDL_DestroyTexture(childWindowStruct->sdlTexture);
     childWindowStruct->sdlTexture = NULL;
     childWindowStruct->contentsMergedToParent = True;

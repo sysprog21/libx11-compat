@@ -178,11 +178,23 @@ run_idle_profile() {
     sleep "$seconds"
     second=$("$reader" "$stats")
     kill "$pid" >/dev/null 2>&1 || true
-    wait "$pid" >/dev/null 2>&1 || true
+    sleep 1
+    kill -KILL "$pid" >/dev/null 2>&1 || true
+    status=0
+    wait "$pid" >/dev/null 2>&1 || status=$?
+    # 137 and 143 are our own kill; anything else non-zero is the demo failing.
+    if [ "$status" -ne 0 ] && [ "$status" -ne 137 ] && [ "$status" -ne 143 ]; then
+        echo "FAIL $rel exited with status $status; see $log" >&2
+        return 1
+    fi
+    if grep -Eiq '(^|[^A-Za-z])(abort|segmentation fault|bus error|xt error|x error|cannot open|fatal)' "$log"; then
+        echo "FAIL $rel emitted fatal diagnostics; see $log" >&2
+        return 1
+    fi
 
     printf 'demo\tdriver\tseconds\ttimer_per_s\tpipe_writes_per_s\tidle_waits_per_s\n' >"$summary"
-    printf '%s\n%s\n' "$first" "$second" |
-        awk -v demo="$rel" -v driver="${SDL_VIDEODRIVER:-dummy}" -v secs="$seconds" '
+    printf '%s\n%s\n' "$first" "$second" \
+        | awk -v demo="$rel" -v driver="${SDL_VIDEODRIVER:-dummy}" -v secs="$seconds" '
             NR == 1 { a = $1; b = $2; c = $3 }
             NR == 2 { printf "%s\t%s\t%s\t%.1f\t%.1f\t%.1f\n", demo, driver, secs, ($1 - a) / secs, ($2 - b) / secs, ($3 - c) / secs }' >>"$summary"
     cat "$summary"

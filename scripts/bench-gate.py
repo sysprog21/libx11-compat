@@ -16,6 +16,7 @@ is not usable. `--emit-baseline` prints a baseline from the samples instead.
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -41,6 +42,12 @@ def load(path):
     key = data.get("key")
     if not isinstance(key, dict) or any(f not in key for f in KEY_FIELDS):
         raise GateError(f"{path}: key needs {', '.join(KEY_FIELDS)}")
+    cases = data.get("cases")
+    if isinstance(cases, list):
+        if not all(isinstance(c, dict) and "case_id" in c for c in cases):
+            raise GateError(f"{path}: every case needs a case_id")
+    elif not isinstance(cases, dict):
+        raise GateError(f"{path}: cases is missing or not a list or object")
     return data
 
 
@@ -51,6 +58,10 @@ def per_op(case):
         operations = case["operations"]
     except (KeyError, TypeError):
         raise GateError(f"a case needs case_id, elapsed_ns and operations: {case!r}")
+    if not all(
+        isinstance(v, (int, float)) and math.isfinite(v) for v in (elapsed, operations)
+    ):
+        raise GateError(f"{name}: elapsed_ns and operations must be finite numbers")
     if operations <= 0:
         raise GateError(f"{name}: no operations")
     if elapsed < 0:

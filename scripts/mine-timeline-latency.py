@@ -49,24 +49,32 @@ def load_records(path):
 
 
 def extract_spans(records, anchor_kind, target_kind, max_window_ms):
-    """Match each anchor to the first target in (anchor, anchor+window].
+    """Match each anchor to the first target in [anchor, anchor+window].
 
-    A target is consumed by at most one anchor so a bursty present after a
+    A target in the anchor's own millisecond counts only if it follows the
+    anchor in the file: a map that came first belongs to an earlier input. A
+    target is consumed by at most one anchor so a bursty present after a
     single press doesn't inflate every later press's reported latency.
     """
     spans = []
     target_idx = 0
-    targets = [r for r in records if r.get("kind") == target_kind]
-    for record in records:
+    targets = [(i, r) for i, r in enumerate(records) if r.get("kind") == target_kind]
+    for position, record in enumerate(records):
         if record.get("kind") != anchor_kind:
             continue
         anchor_t = record["t_ms"]
         deadline = anchor_t + max_window_ms
-        while target_idx < len(targets) and targets[target_idx]["t_ms"] < anchor_t:
+        while target_idx < len(targets) and (
+            targets[target_idx][1]["t_ms"] < anchor_t
+            or (
+                targets[target_idx][1]["t_ms"] == anchor_t
+                and targets[target_idx][0] < position
+            )
+        ):
             target_idx += 1
         if target_idx >= len(targets):
             break
-        target = targets[target_idx]
+        target = targets[target_idx][1]
         if target["t_ms"] > deadline:
             continue
         spans.append(target["t_ms"] - anchor_t)
@@ -95,7 +103,7 @@ def extract_present_intervals(records, max_window_ms):
         if kind in INPUT_KINDS:
             start = t
             last = {}
-        elif kind == "Present" and start is not None and t < start + max_window_ms:
+        elif kind == "Present" and start is not None and t <= start + max_window_ms:
             window = record.get("window")
             if window in last:
                 gaps.append(t - last[window])

@@ -76,6 +76,7 @@ typedef struct {
      * unmapped. Might be NULL.
      */
     SDL_Texture *sdlTexture;
+    uint64_t sdlTextureBytes; /* what renderStatsTextureCharge took for it */
 
     /* This is the SDL Window handler to the real window of this window. Only
      * set if this window is a mapped top level window.

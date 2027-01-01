@@ -2315,6 +2315,8 @@ SDL_Renderer *getWindowRenderer(Window window)
 #endif
             } else {
                 GET_WINDOW_STRUCT(drawWindow)->sdlTexture = texture;
+                GET_WINDOW_STRUCT(drawWindow)->sdlTextureBytes =
+                    renderStatsTextureCharge(texture);
                 justCreatedRenderer = True;
                 GET_WINDOW_STRUCT(drawWindow)->needsPresent = True;
                 schedulePresentWake();
