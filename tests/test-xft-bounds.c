@@ -7,6 +7,8 @@
 #include <unistd.h>
 
 #include "font.h"
+#include "render-stats.h"
+#include "sdl-ttf-compat.h"
 
 #if defined(__has_include) && !defined(XC_NO_FREETYPE)
 #if __has_include(<ft2build.h>)
@@ -325,6 +327,231 @@ static int test_fallback_size(Display *d)
     return 0;
 }
 
+static uint64_t measures(void)
+{
+    RenderStatsSnapshot now;
+    renderStatsSnapshot(&now);
+    return now.counts[RENDER_STAT_XFT_MEASURES];
+}
+
+static int same_extents(const XGlyphInfo *a, const XGlyphInfo *b)
+{
+    return a->width == b->width && a->height == b->height && a->x == b->x &&
+           a->y == b->y && a->xOff == b->xOff && a->yOff == b->yOff;
+}
+
+/* A string measured again is answered from the font, until 64 others have
+ * pushed it out, and the answer does not change.
+ */
+static int test_extents_cache(Display *d)
+{
+    FcPattern *p = FcPatternCreate();
+    CHECK(p != NULL);
+    CHECK(FcPatternAddString(p, FC_FAMILY, (const FcChar8 *) "sans"));
+    CHECK(FcPatternAddDouble(p, FC_PIXEL_SIZE, 12));
+    XftFont *font = XftFontOpenPattern(d, p);
+    CHECK(font != NULL);
+    const FcChar8 *label = (const FcChar8 *) "Open file";
+    XGlyphInfo first, again, third;
+    renderStatsSetEnabled(True);
+    uint64_t start = measures();
+    XftTextExtentsUtf8(d, font, label, 9, &first);
+    CHECK(measures() == start + 1);
+    XftTextExtentsUtf8(d, font, label, 9, &again);
+    CHECK(measures() == start + 1);
+    CHECK(same_extents(&first, &again));
+
+    for (int i = 0; i < 64; i++) {
+        char other[16];
+        int n = snprintf(other, sizeof other, "label %d", i);
+        XGlyphInfo scratch;
+        XftTextExtentsUtf8(d, font, (const FcChar8 *) other, n, &scratch);
+    }
+    uint64_t before = measures();
+    XftTextExtentsUtf8(d, font, label, 9, &third);
+    CHECK(measures() == before + 1); /* evicted, so measured once more */
+    CHECK(same_extents(&first, &third));
+    XftTextExtentsUtf8(d, font, label, 9, &third);
+    CHECK(measures() == before + 1);
+    renderStatsSetEnabled(False);
+    XftFontClose(d, font);
+    return 0;
+}
+
+static uint64_t stat_now(RenderStat which)
+{
+    RenderStatsSnapshot now;
+    renderStatsSnapshot(&now);
+    return now.counts[which];
+}
+
+static XftColor make_color(Display *d,
+                           unsigned short r,
+                           unsigned short g,
+                           unsigned short b,
+                           unsigned short a)
+{
+    XRenderColor value = {r, g, b, a};
+    XftColor color;
+    XftColorAllocValue(d, DefaultVisual(d, DefaultScreen(d)),
+                       DefaultColormap(d, DefaultScreen(d)), &value, &color);
+    return color;
+}
+
+/* All pixels of a 64x24 pixmap, for comparing two draws. */
+static unsigned long *pixels_of(Display *d, Pixmap pm)
+{
+    XImage *image = XGetImage(d, pm, 0, 0, 64, 24, AllPlanes, ZPixmap);
+    if (!image)
+        return NULL;
+    unsigned long *out = malloc(64 * 24 * sizeof(*out));
+    for (int y = 0; out && y < 24; y++)
+        for (int x = 0; x < 64; x++)
+            out[y * 64 + x] = XGetPixel(image, x, y);
+    XDestroyImage(image);
+    return out;
+}
+
+static void clear_pixmap(Display *d, Pixmap pm, GC gc)
+{
+    XSetForeground(d, gc, 0x102030);
+    XFillRectangle(d, pm, gc, 0, 0, 64, 24);
+}
+
+/* Text drawn again is not rasterized or uploaded again, and lands the same. A
+ * new color, font or renderer-side change makes a new run; a clip only cuts it.
+ */
+static int test_run_cache(Display *d)
+{
+    Window root = DefaultRootWindow(d);
+    Pixmap pm =
+        XCreatePixmap(d, root, 64, 24, DefaultDepth(d, DefaultScreen(d)));
+    GC gc = XCreateGC(d, pm, 0, NULL);
+    XftDraw *draw = XftDrawCreate(d, pm, DefaultVisual(d, DefaultScreen(d)),
+                                  DefaultColormap(d, DefaultScreen(d)));
+    CHECK(pm && gc && draw);
+    FcPattern *p = FcPatternCreate();
+    CHECK(p && FcPatternAddString(p, FC_FAMILY, (const FcChar8 *) "sans") &&
+          FcPatternAddDouble(p, FC_PIXEL_SIZE, 12));
+    XftFont *font = XftFontOpenPattern(d, p);
+    CHECK(font);
+    XftColor white = make_color(d, 0xffff, 0xffff, 0xffff, 0xffff);
+    XftColor faint = make_color(d, 0xffff, 0xffff, 0xffff, 0x8000);
+    const FcChar8 *label = (const FcChar8 *) "Run cache";
+
+    renderStatsSetEnabled(True);
+    clear_pixmap(d, pm, gc);
+    uint64_t raster = stat_now(RENDER_STAT_XFT_RASTERIZATIONS);
+    uint64_t upload = stat_now(RENDER_STAT_XFT_TEXTURES);
+    XftDrawStringUtf8(draw, &white, font, 2, 16, label, 9);
+    CHECK(stat_now(RENDER_STAT_XFT_RASTERIZATIONS) == raster + 1);
+    CHECK(stat_now(RENDER_STAT_XFT_TEXTURES) == upload + 1);
+    unsigned long *first = pixels_of(d, pm);
+    CHECK(first != NULL);
+
+    clear_pixmap(d, pm, gc);
+    XftDrawStringUtf8(draw, &white, font, 2, 16, label, 9);
+    CHECK(stat_now(RENDER_STAT_XFT_RASTERIZATIONS) == raster + 1);
+    CHECK(stat_now(RENDER_STAT_XFT_TEXTURES) == upload + 1);
+    unsigned long *again = pixels_of(d, pm);
+    CHECK(again && memcmp(first, again, 64 * 24 * sizeof(*first)) == 0);
+    int inked = 0;
+    for (int i = 0; i < 64 * 24; i++)
+        inked += first[i] != 0x102030;
+    CHECK(inked > 0);
+
+    /* Another color is another run, and translucent text stays translucent. */
+    clear_pixmap(d, pm, gc);
+    XftDrawStringUtf8(draw, &faint, font, 2, 16, label, 9);
+    CHECK(stat_now(RENDER_STAT_XFT_RASTERIZATIONS) == raster + 2);
+    unsigned long *dim = pixels_of(d, pm);
+    CHECK(dim && memcmp(first, dim, 64 * 24 * sizeof(*first)) != 0);
+    clear_pixmap(d, pm, gc);
+    XftDrawStringUtf8(draw, &faint, font, 2, 16, label, 9);
+    CHECK(stat_now(RENDER_STAT_XFT_RASTERIZATIONS) == raster + 2);
+    unsigned long *dimAgain = pixels_of(d, pm);
+    CHECK(dimAgain && memcmp(dim, dimAgain, 64 * 24 * sizeof(*dim)) == 0);
+
+    /* A clip cuts the cached run and is not part of its key. */
+    XRectangle clip = {0, 0, 20, 24};
+    XftDrawSetClipRectangles(draw, 0, 0, &clip, 1);
+    clear_pixmap(d, pm, gc);
+    XftDrawStringUtf8(draw, &white, font, 2, 16, label, 9);
+    CHECK(stat_now(RENDER_STAT_XFT_RASTERIZATIONS) == raster + 2);
+    unsigned long *cut = pixels_of(d, pm);
+    CHECK(cut != NULL);
+    for (int y = 0; y < 24; y++)
+        for (int x = 0; x < 64; x++) {
+            unsigned long want = x < 20 ? first[y * 64 + x] : 0x102030;
+            CHECK(cut[y * 64 + x] == want);
+        }
+    XftDrawSetClip(draw, NULL);
+
+    /* Enough other runs push the first one out; it is rasterized once more. */
+    for (int i = 0; i < 300; i++) {
+        char other[16];
+        int n = snprintf(other, sizeof other, "run %d", i);
+        XftDrawStringUtf8(draw, &white, font, 2, 16, (const FcChar8 *) other,
+                          n);
+    }
+    uint64_t before = stat_now(RENDER_STAT_XFT_RASTERIZATIONS);
+    XftDrawStringUtf8(draw, &white, font, 2, 16, label, 9);
+    CHECK(stat_now(RENDER_STAT_XFT_RASTERIZATIONS) == before + 1);
+
+    /* Closing the font drops its runs: a new font draws its own. */
+    XftFontClose(d, font);
+    p = FcPatternCreate(); /* the font took ownership of the first */
+    CHECK(p && FcPatternAddString(p, FC_FAMILY, (const FcChar8 *) "sans") &&
+          FcPatternAddDouble(p, FC_PIXEL_SIZE, 12));
+    font = XftFontOpenPattern(d, p);
+    CHECK(font);
+    before = stat_now(RENDER_STAT_XFT_RASTERIZATIONS);
+    XftDrawStringUtf8(draw, &white, font, 2, 16, label, 9);
+    CHECK(stat_now(RENDER_STAT_XFT_RASTERIZATIONS) == before + 1);
+    renderStatsSetEnabled(False);
+
+    free(first);
+    free(again);
+    free(dim);
+    free(dimAgain);
+    free(cut);
+    XftFontClose(d, font);
+    XftDrawDestroy(draw);
+    XFreeGC(d, gc);
+    XFreePixmap(d, pm);
+    return 0;
+}
+
+/* The last display takes the shared renderer and its textures with it, and
+ * quits SDL_ttf unless something else still holds a reference. A font closed
+ * after that must not touch a cached run.
+ */
+static int test_run_cache_teardown(void)
+{
+    CHECK(TTF_Init() ==
+          0); /* a reference of our own, so the font stays valid */
+    Display *d = XOpenDisplay(NULL);
+    CHECK(d != NULL);
+    Pixmap pm = XCreatePixmap(d, DefaultRootWindow(d), 64, 24,
+                              DefaultDepth(d, DefaultScreen(d)));
+    XftDraw *draw = XftDrawCreate(d, pm, DefaultVisual(d, DefaultScreen(d)),
+                                  DefaultColormap(d, DefaultScreen(d)));
+    FcPattern *p = FcPatternCreate();
+    CHECK(pm && draw && p &&
+          FcPatternAddString(p, FC_FAMILY, (const FcChar8 *) "sans") &&
+          FcPatternAddDouble(p, FC_PIXEL_SIZE, 12));
+    XftFont *font = XftFontOpenPattern(d, p);
+    CHECK(font);
+    XftColor white = make_color(d, 0xffff, 0xffff, 0xffff, 0xffff);
+    XftDrawStringUtf8(draw, &white, font, 2, 16, (const FcChar8 *) "bye", 3);
+    XftDrawDestroy(draw);
+    XFreePixmap(d, pm);
+    XCloseDisplay(d);
+    XftFontClose(NULL, font);
+    TTF_Quit();
+    return 0;
+}
+
 int main(void)
 {
     /* This test chooses the FreeType and fallback paths explicitly. */
@@ -334,9 +561,11 @@ int main(void)
         fprintf(stderr, "XOpenDisplay failed\n");
         return 1;
     }
-    int rc = test_clamp() || test_fallback_size(d) || test_font(d, "Sans-12") ||
+    int rc = test_clamp() || test_fallback_size(d) || test_extents_cache(d) ||
+             test_run_cache(d) || test_font(d, "Sans-12") ||
              test_font(d, "Monospace-12");
     XCloseDisplay(d);
+    rc = rc || test_run_cache_teardown();
     if (!rc)
         puts("test-xft-bounds: OK");
     return rc;

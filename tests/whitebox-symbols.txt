@@ -7,3 +7,5 @@
 # linker fails those tests loudly if an entry goes missing.
 compatSelfScalingToolkitLoaded
 compatFontClampMetric
+renderStatsSetEnabled
+renderStatsSnapshot

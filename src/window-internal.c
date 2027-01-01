@@ -1,5 +1,6 @@
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 
 #include "window-internal.h"
@@ -266,6 +267,39 @@ void initWindowStruct(WindowStruct *windowStruct,
 #endif /* DEBUG_WINDOWS */
 }
 
+/* Who else keeps textures on a window's renderer, and must let go of them
+ * before it is destroyed. Only Xft asks so far; it lives in a library of its
+ * own and cannot be named from here.
+ */
+enum { RENDERER_HOOK_SLOTS = 4 };
+static void (*rendererHooks[RENDERER_HOOK_SLOTS])(SDL_Renderer *);
+static pthread_mutex_t rendererHookLock = PTHREAD_MUTEX_INITIALIZER;
+
+Bool registerRendererDestroyHook(void (*hook)(SDL_Renderer *))
+{
+    Bool added = False;
+    pthread_mutex_lock(&rendererHookLock);
+    for (int i = 0; i < RENDERER_HOOK_SLOTS && !added; i++) {
+        if (rendererHooks[i] == hook) {
+            added = True;
+        } else if (!rendererHooks[i]) {
+            rendererHooks[i] = hook;
+            added = True;
+        }
+    }
+    pthread_mutex_unlock(&rendererHookLock);
+    return added;
+}
+
+void unregisterRendererDestroyHook(void (*hook)(SDL_Renderer *))
+{
+    pthread_mutex_lock(&rendererHookLock);
+    for (int i = 0; i < RENDERER_HOOK_SLOTS; i++)
+        if (rendererHooks[i] == hook)
+            rendererHooks[i] = NULL;
+    pthread_mutex_unlock(&rendererHookLock);
+}
+
 void destroyWindowRenderer(SDL_Renderer *renderer)
 {
     if (!renderer)
@@ -273,6 +307,13 @@ void destroyWindowRenderer(SDL_Renderer *renderer)
     invalidatePutImageStagingTexture(renderer);
     invalidateTextCacheForRenderer(renderer);
     invalidateStippleStampsForRenderer(renderer);
+    for (int i = 0; i < RENDERER_HOOK_SLOTS; i++) {
+        pthread_mutex_lock(&rendererHookLock);
+        void (*hook)(SDL_Renderer *) = rendererHooks[i];
+        pthread_mutex_unlock(&rendererHookLock);
+        if (hook)
+            hook(renderer);
+    }
     SDL_DestroyRenderer(renderer);
 }
 

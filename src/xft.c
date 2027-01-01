@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <X11/Xft/Xft.h>
 #include <X11/Xregion.h>
 #include <X11/Xutil.h>
@@ -16,6 +17,7 @@
 #include "font.h"
 #include "gc.h"
 #include "util.h"
+#include "window-internal.h"
 #include "render-stats.h"
 
 typedef struct {
@@ -96,11 +98,282 @@ struct _XftDraw {
     Bool gcClipStale; /* the clip changed since gc got it */
 };
 
+/* A string measured by TTF_SizeUTF8 and what it said. */
+typedef struct {
+    char *text;
+    int width, height;
+    uint64_t lastUse;
+} ExtentsEntry;
+
+enum { EXTENTS_CACHE_SIZE = 64 };
+
+/* A longer string is a document, not a label: keeping 64 of them would hold
+ * megabytes for the life of the font, and it is never asked for twice.
+ */
+enum { EXTENTS_MAX_TEXT = 512 };
+
+/* A face opened from a file, shared by every font that asked for the same file,
+ * collection index and pixel size. Nothing changes a face once it is open, so
+ * handles can read through one. Guarded by faceLock.
+ */
+typedef struct SharedFace {
+    struct SharedFace *next;
+    char *path;
+    int index, size;
+    TTF_Font *ttf;
+    int refs;
+    int maxAdvance; /* measured on first use, -1 until then */
+
+    /* SDL_ttf does not allow two threads in one TTF_Font, so every use of the
+     * font takes this, whichever handle it came through.
+     */
+    pthread_mutex_t use;
+} SharedFace;
+
+static char *xftStrdup(const char *s);
+static void runCacheDropFont(const void *font);
+
+static SharedFace *sharedFaces;
+static pthread_mutex_t faceLock = PTHREAD_MUTEX_INITIALIZER;
+
+/* The face for file/index/size with one more reference, opened if no live font
+ * has it. NULL when it cannot be opened.
+ */
+static SharedFace *findSharedFaceLocked(const char *file, int size, int index)
+{
+    for (SharedFace *face = sharedFaces; face; face = face->next) {
+        if (face->size == size && face->index == index &&
+            strcmp(face->path, file) == 0) {
+            face->refs++;
+            return face;
+        }
+    }
+    return NULL;
+}
+
+static SharedFace *acquireSharedFace(const char *file, int size, int index)
+{
+    pthread_mutex_lock(&faceLock);
+    SharedFace *face = findSharedFaceLocked(file, size, index);
+    pthread_mutex_unlock(&faceLock);
+    if (face)
+        return face;
+
+    /* Opened outside the lock: a slow file must not hold up other fonts. */
+    renderStatsAdd(RENDER_STAT_XFT_FACE_OPENS, 1);
+    TTF_Font *ttf = xc_TTF_OpenFontIndex(file, size, index);
+    if (!ttf)
+        return NULL;
+    SharedFace *fresh = calloc(1, sizeof(*fresh));
+    char *path = xftStrdup(file);
+    if (!fresh || !path) {
+        free(fresh);
+        free(path);
+        TTF_CloseFont(ttf);
+        return NULL;
+    }
+    fresh->path = path;
+    fresh->size = size;
+    fresh->index = index;
+    fresh->ttf = ttf;
+    fresh->refs = 1;
+    fresh->maxAdvance = -1;
+    pthread_mutex_init(&fresh->use, NULL);
+
+    /* Another thread may have opened the same face meanwhile; keep theirs. */
+    pthread_mutex_lock(&faceLock);
+    face = findSharedFaceLocked(file, size, index);
+    if (!face) {
+        fresh->next = sharedFaces;
+        sharedFaces = fresh;
+    }
+    pthread_mutex_unlock(&faceLock);
+    if (!face)
+        return fresh;
+    TTF_CloseFont(ttf);
+    pthread_mutex_destroy(&fresh->use);
+    free(path);
+    free(fresh);
+    return face;
+}
+
+static void releaseSharedFace(SharedFace *face)
+{
+    pthread_mutex_lock(&faceLock);
+    if (--face->refs > 0) {
+        pthread_mutex_unlock(&faceLock);
+        return;
+    }
+    for (SharedFace **link = &sharedFaces; *link; link = &(*link)->next) {
+        if (*link == face) {
+            *link = face->next;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&faceLock);
+    TTF_CloseFont(face->ttf);
+    pthread_mutex_destroy(&face->use);
+    free(face->path);
+    free(face);
+}
+
+/* Take and drop the use lock of a face; a font that is not shared has none. */
+static void faceUseLock(SharedFace *face)
+{
+    if (face)
+        pthread_mutex_lock(&face->use);
+}
+
+static void faceUseUnlock(SharedFace *face)
+{
+    if (face)
+        pthread_mutex_unlock(&face->use);
+}
+
+/* The shared face a font from acquireSharedFace belongs to, or NULL. No
+ * reference is taken: the caller already holds the one the open gave it.
+ */
+static SharedFace *sharedFaceOf(const TTF_Font *ttf)
+{
+    pthread_mutex_lock(&faceLock);
+    SharedFace *face = sharedFaces;
+    while (face && face->ttf != ttf)
+        face = face->next;
+    pthread_mutex_unlock(&faceLock);
+    return face;
+}
+
+/* The opener for a fallback search: candidates come from, and go back to, the
+ * shared table, so two requests that settle on one face open it once.
+ */
+static TTF_Font *openSharedCandidate(const char *path,
+                                     int size,
+                                     int index,
+                                     void *context)
+{
+    (void) context;
+    SharedFace *face = acquireSharedFace(path, size, index);
+    return face ? face->ttf : NULL;
+}
+
+static void closeSharedCandidate(TTF_Font *font, void *context)
+{
+    (void) context;
+    SharedFace *face = sharedFaceOf(font);
+    if (face)
+        releaseSharedFace(face);
+}
+
+static void lockSharedCandidate(TTF_Font *font, void *context)
+{
+    (void) context;
+    faceUseLock(sharedFaceOf(font));
+}
+
+static void unlockSharedCandidate(TTF_Font *font, void *context)
+{
+    (void) context;
+    faceUseUnlock(sharedFaceOf(font));
+}
+
+static const CompatFaceOpener sharedOpener = {
+    openSharedCandidate, closeSharedCandidate, lockSharedCandidate,
+    unlockSharedCandidate, NULL};
+
 typedef struct {
     XftFont public;
     TTF_Font *ttf;
+    SharedFace *face; /* what ttf belongs to, when it is shared */
     FcBool patternReferenced;
+
+    /* The strings measured lately, so a toolkit that asks for the same label on
+     * each redraw pays once. Guarded by extentsLock of the font: it may be
+     * shared by threads, and a lookup writes the use counter.
+     */
+    ExtentsEntry extents[EXTENTS_CACHE_SIZE];
+    uint64_t extentsClock;
+    pthread_mutex_t extentsLock;
 } CompatXftFont;
+
+
+/* The size of text in font, measured at most once while it stays cached. Only a
+ * success is kept; the caller clamps what comes back.
+ */
+static Bool extentsLookup(CompatXftFont *font,
+                          const char *text,
+                          int *width,
+                          int *height)
+{
+    Bool found = False;
+    pthread_mutex_lock(&font->extentsLock);
+    for (int i = 0; i < EXTENTS_CACHE_SIZE && !found; i++) {
+        ExtentsEntry *entry = &font->extents[i];
+        if (entry->text && strcmp(entry->text, text) == 0) {
+            entry->lastUse = ++font->extentsClock;
+            *width = entry->width;
+            *height = entry->height;
+            found = True;
+        }
+    }
+    pthread_mutex_unlock(&font->extentsLock);
+    return found;
+}
+
+/* Keep a measurement in the entry of the string, else an empty one, else the
+ * least recently used.
+ */
+static void extentsStore(CompatXftFont *font,
+                         const char *text,
+                         int width,
+                         int height)
+{
+    char *copy = strdup(text);
+    if (!copy)
+        return;
+    pthread_mutex_lock(&font->extentsLock);
+    ExtentsEntry *victim = &font->extents[0];
+    for (int i = 0; i < EXTENTS_CACHE_SIZE; i++) {
+        ExtentsEntry *entry = &font->extents[i];
+        if (entry->text && strcmp(entry->text, text) == 0) {
+            victim = entry;
+            break;
+        }
+        if (!entry->text || entry->lastUse < victim->lastUse)
+            victim = entry;
+    }
+    char *old = victim->text;
+    victim->text = copy;
+    victim->width = width;
+    victim->height = height;
+    victim->lastUse = ++font->extentsClock;
+    pthread_mutex_unlock(&font->extentsLock);
+    free(old);
+}
+
+static Bool measureUtf8Cached(CompatXftFont *font,
+                              const char *text,
+                              int *width,
+                              int *height)
+{
+    Bool cacheable = memchr(text, '\0', EXTENTS_MAX_TEXT + 1) != NULL;
+    if (cacheable && extentsLookup(font, text, width, height))
+        return True;
+
+    /* Measured outside the lock: it can be slow, and the lock (this font's,
+     * held only to read or write an entry) must not wait on it. Two threads may
+     * measure the same new string; both get the same answer and the second only
+     * refreshes the entry.
+     */
+    renderStatsAdd(RENDER_STAT_XFT_MEASURES, 1);
+    faceUseLock(font->face);
+    int measured = TTF_SizeUTF8(font->ttf, text, width, height);
+    faceUseUnlock(font->face);
+    if (measured != 0)
+        return False;
+    if (cacheable)
+        extentsStore(font, text, *width, *height);
+    return True;
+}
 
 static char *xftStrdup(const char *s)
 {
@@ -1975,11 +2248,20 @@ static const FcCharSet *patternCharSet(FcPattern *pattern)
                : NULL;
 }
 
-static FcBool ttfProvidesCodepoint(TTF_Font *font, FcChar32 codepoint)
+/* face is sharedFaceOf(font), found once by a loop over many codepoints: the
+ * lookup takes faceLock and walks the list. It is NULL for a font the table
+ * does not hold, which faceUseLock accepts.
+ */
+static FcBool ttfProvidesCodepoint(TTF_Font *font,
+                                   SharedFace *face,
+                                   FcChar32 codepoint)
 {
     if (!font)
         return FcFalse;
-    return xc_TTF_GlyphIsProvidedUcs4(font, codepoint) ? FcTrue : FcFalse;
+    faceUseLock(face);
+    FcBool provided = xc_TTF_GlyphIsProvidedUcs4(font, codepoint);
+    faceUseUnlock(face);
+    return provided ? FcTrue : FcFalse;
 }
 
 static FcBool ttfProvidesCharSet(TTF_Font *font, const FcCharSet *charset)
@@ -1988,8 +2270,9 @@ static FcBool ttfProvidesCharSet(TTF_Font *font, const FcCharSet *charset)
         return FcTrue;
     CharSetIterator iter = {0};
     FcChar32 cp;
+    SharedFace *face = sharedFaceOf(font);
     while (charSetNext(charset, &iter, &cp)) {
-        if (!ttfProvidesCodepoint(font, cp))
+        if (!ttfProvidesCodepoint(font, face, cp))
             return FcFalse;
     }
     return FcTrue;
@@ -2003,16 +2286,17 @@ static TTF_Font *openFallbackForCharSet(const char *family,
 {
     *path = NULL;
     if (!charset || charset->universal || charset->length <= 0)
-        return compatFontOpenFallbackFace(family, size, NULL, path, index);
+        return compatFontOpenFallbackFace(family, size, NULL, path, index,
+                                          &sharedOpener);
     CharSetIterator iter = {0};
     FcChar32 cp;
     while (charSetNext(charset, &iter, &cp)) {
-        TTF_Font *font =
-            compatFontOpenFallbackFace(family, size, &cp, path, index);
+        TTF_Font *font = compatFontOpenFallbackFace(family, size, &cp, path,
+                                                    index, &sharedOpener);
         if (ttfProvidesCharSet(font, charset))
             return font;
         if (font)
-            TTF_CloseFont(font);
+            closeSharedCandidate(font, NULL);
         free(*path);
         *path = NULL;
     }
@@ -2023,7 +2307,8 @@ static TTF_Font *openFallbackForCharSet(const char *family,
      * draw time. Mirror that and hand back the best-effort family fallback
      * instead of NULL so XftFontOpenPattern stays non-NULL.
      */
-    return compatFontOpenFallbackFace(family, size, NULL, path, index);
+    return compatFontOpenFallbackFace(family, size, NULL, path, index,
+                                      &sharedOpener);
 }
 
 /* *path receives the malloc'd file the returned face was opened from (NULL if
@@ -2033,8 +2318,10 @@ static TTF_Font *openFontFromPattern(FcPattern *pattern,
                                      char **path,
                                      int *indexOut,
                                      int *sizeOut,
-                                     FcCharSet **indexedCharset)
+                                     FcCharSet **indexedCharset,
+                                     SharedFace **shared)
 {
+    *shared = NULL;
     int size = patternSize(pattern);
     const FcCharSet *requested = patternCharSet(pattern);
     *path = NULL;
@@ -2062,13 +2349,22 @@ static TTF_Font *openFontFromPattern(FcPattern *pattern,
     if (file) {
         int index = 0;
         FcPatternGetInteger(selected, FC_INDEX, 0, &index);
-        TTF_Font *font =
-            index >= 0 ? xc_TTF_OpenFontIndex(file, size, index) : NULL;
+        SharedFace *face =
+            index >= 0 ? acquireSharedFace(file, size, index) : NULL;
+        TTF_Font *font = face ? face->ttf : NULL;
         /* Only a face asked for ASCII has to render it. */
+        Bool rendersText = False;
         if (font &&
-            (selected->faceCoverage || ttfProvidesCharSet(font, requested)) &&
-            ((requested && !FcCharSetHasChar(requested, 'A')) ||
-             compatFontCanRenderText(font))) {
+            (selected->faceCoverage || ttfProvidesCharSet(font, requested))) {
+            if (requested && !FcCharSetHasChar(requested, 'A')) {
+                rendersText = True;
+            } else {
+                faceUseLock(face);
+                rendersText = compatFontCanRenderText(font);
+                faceUseUnlock(face);
+            }
+        }
+        if (rendersText) {
             *path = xftStrdup(file);
             if (selected->faceCoverage)
                 *indexedCharset = copyCharSet(patternCharSet(selected));
@@ -2076,20 +2372,23 @@ static TTF_Font *openFontFromPattern(FcPattern *pattern,
             if (!*path) {
                 FcCharSetDestroy(*indexedCharset);
                 *indexedCharset = NULL;
-                TTF_CloseFont(font);
+                releaseSharedFace(face);
                 return NULL;
             }
             *indexOut = index;
             *sizeOut = size;
+            *shared = face;
             return font;
         }
-        if (font)
-            TTF_CloseFont(font);
+        if (face)
+            releaseSharedFace(face);
     }
     FcPatternDestroy(match);
     *sizeOut = compatFontFallbackSize(size);
-    return openFallbackForCharSet(patternString(pattern, FC_FAMILY), *sizeOut,
-                                  requested, path, indexOut);
+    TTF_Font *fallback = openFallbackForCharSet(
+        patternString(pattern, FC_FAMILY), *sizeOut, requested, path, indexOut);
+    *shared = fallback ? sharedFaceOf(fallback) : NULL;
+    return fallback;
 }
 
 static FcCharSet *charSetForTtf(TTF_Font *ttf, const FcCharSet *requested)
@@ -2097,11 +2396,12 @@ static FcCharSet *charSetForTtf(TTF_Font *ttf, const FcCharSet *requested)
     FcCharSet *charset = FcCharSetCreate();
     if (!charset)
         return NULL;
+    SharedFace *face = sharedFaceOf(ttf);
     if (requested && !requested->universal) {
         CharSetIterator iter = {0};
         FcChar32 cp;
         while (charSetNext(requested, &iter, &cp)) {
-            if (!ttfProvidesCodepoint(ttf, cp))
+            if (!ttfProvidesCodepoint(ttf, face, cp))
                 continue;
             if (!FcCharSetAddChar(charset, cp)) {
                 FcCharSetDestroy(charset);
@@ -2112,7 +2412,7 @@ static FcCharSet *charSetForTtf(TTF_Font *ttf, const FcCharSet *requested)
     }
 
     for (FcChar32 c = 0x20; c <= 0x2ff; c++) {
-        if (!ttfProvidesCodepoint(ttf, c))
+        if (!ttfProvidesCodepoint(ttf, face, c))
             continue;
         if (!FcCharSetAddChar(charset, c)) {
             FcCharSetDestroy(charset);
@@ -2120,7 +2420,7 @@ static FcCharSet *charSetForTtf(TTF_Font *ttf, const FcCharSet *requested)
         }
     }
     for (FcChar32 c = 0x370; c <= 0x3ff; c++) {
-        if (!ttfProvidesCodepoint(ttf, c))
+        if (!ttfProvidesCodepoint(ttf, face, c))
             continue;
         if (!FcCharSetAddChar(charset, c)) {
             FcCharSetDestroy(charset);
@@ -2190,6 +2490,39 @@ FcPattern *XftFontMatch(Display *dpy,
     return match;
 }
 
+/* Let go of a face: a shared one drops a reference, any other is closed. */
+static void closeFace(TTF_Font *ttf, SharedFace *shared)
+{
+    if (shared)
+        releaseSharedFace(shared);
+    else
+        TTF_CloseFont(ttf);
+}
+
+/* The widest advance of a face, measured once for all who share it. */
+static int sharedMaxAdvance(SharedFace *shared,
+                            TTF_Font *ttf,
+                            const char *path,
+                            int index,
+                            int size)
+{
+    if (!shared)
+        return compatFontMaxAdvanceForIndex(ttf, path, index, size);
+    pthread_mutex_lock(&faceLock);
+    int known = shared->maxAdvance;
+    pthread_mutex_unlock(&faceLock);
+    if (known >= 0)
+        return known;
+    faceUseLock(shared);
+    int measured = compatFontMaxAdvanceForIndex(ttf, path, index, size);
+    faceUseUnlock(shared);
+    pthread_mutex_lock(&faceLock);
+    if (measured >= 0)
+        shared->maxAdvance = measured;
+    pthread_mutex_unlock(&faceLock);
+    return measured;
+}
+
 XftFont *XftFontOpenPattern(Display *dpy, FcPattern *pattern)
 {
     (void) dpy;
@@ -2199,35 +2532,41 @@ XftFont *XftFontOpenPattern(Display *dpy, FcPattern *pattern)
     int faceSize = 0;
     int faceIndex = 0;
     FcCharSet *indexedCharset = NULL;
+    SharedFace *shared = NULL;
     TTF_Font *ttf = openFontFromPattern(pattern, &facePath, &faceIndex,
-                                        &faceSize, &indexedCharset);
+                                        &faceSize, &indexedCharset, &shared);
     if (!ttf) {
         free(facePath);
         return NULL;
     }
     CompatXftFont *font = calloc(1, sizeof(*font));
     if (!font) {
-        TTF_CloseFont(ttf);
+        closeFace(ttf, shared);
         free(facePath);
         FcCharSetDestroy(indexedCharset);
         return NULL;
     }
+    pthread_mutex_init(&font->extentsLock, NULL);
     font->ttf = ttf;
+    font->face = shared;
+    faceUseLock(shared);
     font->public.ascent = TTF_FontAscent(ttf);
     font->public.descent = -TTF_FontDescent(ttf);
+    faceUseUnlock(shared);
     font->public.height = font->public.ascent + font->public.descent;
 
     /* Measure the selected face at its opened size. The fallback uses the
      * scalable face's nominal maximum or the widest glyph SDL_ttf can probe.
      */
     font->public.max_advance_width =
-        compatFontMaxAdvanceForIndex(ttf, facePath, faceIndex, faceSize);
+        sharedMaxAdvance(shared, ttf, facePath, faceIndex, faceSize);
     free(facePath);
     font->public.charset = indexedCharset
                                ? indexedCharset
                                : charSetForTtf(ttf, patternCharSet(pattern));
     if (!font->public.charset) {
-        TTF_CloseFont(ttf);
+        closeFace(ttf, shared);
+        pthread_mutex_destroy(&font->extentsLock);
         free(font);
         return NULL;
     }
@@ -2370,7 +2709,11 @@ void XftFontClose(Display *dpy, XftFont *font)
     if (!font)
         return;
     CompatXftFont *compat = (CompatXftFont *) font;
-    TTF_CloseFont(compat->ttf);
+    runCacheDropFont(compat);
+    closeFace(compat->ttf, compat->face);
+    for (int i = 0; i < EXTENTS_CACHE_SIZE; i++)
+        free(compat->extents[i].text);
+    pthread_mutex_destroy(&compat->extentsLock);
     if (compat->patternReferenced && font->pattern &&
         font->pattern->refcount > 1)
         FcPatternDestroy(font->pattern);
@@ -2770,6 +3113,7 @@ static GC xftDrawGC(XftDraw *draw, const XftColor *color)
 static void drawXftInk(XftDraw *draw,
                        const XftColor *color,
                        TTF_Font *font,
+                       SharedFace *face,
                        int x,
                        int64_t y,
                        const char *text)
@@ -2779,8 +3123,10 @@ static void drawXftInk(XftDraw *draw,
         return;
     renderStatsAdd(RENDER_STAT_RASTERIZATIONS, 1);
     renderStatsAdd(RENDER_STAT_XFT_RASTERIZATIONS, 1);
+    faceUseLock(face);
     SDL_Surface *glyphs =
         TTF_RenderUTF8_Blended(font, text, (SDL_Color) {0, 0, 0, 0xff});
+    faceUseUnlock(face);
     if (!glyphs)
         return;
     SDL_Rect visible;
@@ -2802,6 +3148,226 @@ static void drawXftInk(XftDraw *draw,
     SDL_FreeSurface(glyphs);
 }
 
+/* The textures of recently drawn runs, so text drawn again is not rasterized
+ * and uploaded again. Keyed by renderer, font handle, bytes and color; where
+ * the run lands and how it is clipped are not part of the key.
+ *
+ * A draw uses an entry after unlocking, so each carries a count of users; an
+ * entry dropped while in use is unlinked at once and destroyed by its last
+ * user. The budget counts 4 bytes a pixel of every cached texture.
+ */
+enum { RUN_CACHE_SLOTS = 256, RUN_CACHE_MAX_TEXT = 512 };
+#define RUN_CACHE_BUDGET ((size_t) 4 << 20)
+
+typedef struct {
+    SDL_Renderer *renderer;
+    const void *font;
+    char *text;
+    SDL_Color color;
+    SDL_Texture *texture;
+    int width, height;
+    size_t bytes;
+    uint64_t lastUse;
+    int users;
+    Bool doomed; /* dropped from the table while a draw still holds it */
+} RunEntry;
+
+static RunEntry *runCache[RUN_CACHE_SLOTS];
+static size_t runCacheBytes;
+static uint64_t runCacheClock;
+static pthread_mutex_t runLock = PTHREAD_MUTEX_INITIALIZER;
+
+/* A run a draw uses: the texture, and the entry to release afterwards, or NULL
+ * when the texture is the draw's own to destroy.
+ */
+typedef struct {
+    SDL_Texture *texture;
+    int width, height;
+    RunEntry *entry;
+} RunTexture;
+
+static void runEntryFree(RunEntry *entry)
+{
+    if (entry->texture)
+        SDL_DestroyTexture(entry->texture);
+    free(entry->text);
+    free(entry);
+}
+
+/* Take slot out of the table; runLock held. */
+static void runCacheUnlink(int slot)
+{
+    RunEntry *entry = runCache[slot];
+    runCache[slot] = NULL;
+    runCacheBytes -= entry->bytes;
+    if (entry->users > 0)
+        entry->doomed = True;
+    else
+        runEntryFree(entry);
+}
+
+static void runCacheRelease(RunTexture *run)
+{
+    if (!run->entry) {
+        SDL_DestroyTexture(run->texture);
+        return;
+    }
+    pthread_mutex_lock(&runLock);
+    RunEntry *entry = run->entry;
+    Bool last = --entry->users == 0 && entry->doomed;
+    pthread_mutex_unlock(&runLock);
+    if (last)
+        runEntryFree(entry);
+}
+
+static void runCacheDropRenderer(SDL_Renderer *renderer)
+{
+    pthread_mutex_lock(&runLock);
+    for (int i = 0; i < RUN_CACHE_SLOTS; i++) {
+        if (runCache[i] && runCache[i]->renderer == renderer) {
+            /* SDL_DestroyRenderer frees the textures itself; a draw still
+             * holding the entry must not destroy this one afterwards.
+             */
+            if (runCache[i]->users > 0)
+                runCache[i]->texture = NULL;
+            runCacheUnlink(i);
+        }
+    }
+    pthread_mutex_unlock(&runLock);
+}
+
+static void runCacheDropFont(const void *font)
+{
+    pthread_mutex_lock(&runLock);
+    for (int i = 0; i < RUN_CACHE_SLOTS; i++) {
+        if (runCache[i] && runCache[i]->font == font)
+            runCacheUnlink(i);
+    }
+    pthread_mutex_unlock(&runLock);
+}
+
+static Bool sameColor(SDL_Color a, SDL_Color b)
+{
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
+
+/* The cached texture of a run, with a user counted, or False. */
+static Bool runCacheFind(SDL_Renderer *renderer,
+                         const void *font,
+                         const char *text,
+                         SDL_Color color,
+                         RunTexture *run)
+{
+    Bool found = False;
+    pthread_mutex_lock(&runLock);
+    for (int i = 0; i < RUN_CACHE_SLOTS && !found; i++) {
+        RunEntry *entry = runCache[i];
+        if (entry && entry->renderer == renderer && entry->font == font &&
+            sameColor(entry->color, color) && strcmp(entry->text, text) == 0) {
+            entry->lastUse = ++runCacheClock;
+            entry->users++;
+            *run = (RunTexture) {entry->texture, entry->width, entry->height,
+                                 entry};
+            found = True;
+        }
+    }
+    pthread_mutex_unlock(&runLock);
+    return found;
+}
+
+static pthread_once_t runHookOnce = PTHREAD_ONCE_INIT;
+
+/* Without the hook a cached texture could outlive its renderer, so the cache
+ * stays off when no slot was free to ask.
+ */
+static Bool runHookRegistered;
+
+static void registerRunHook(void)
+{
+    runHookRegistered = registerRendererDestroyHook(runCacheDropRenderer);
+}
+
+/* The hook is code of this library: take it out before the library is unloaded,
+ * or the next renderer to be destroyed would call into nothing.
+ */
+__attribute__((destructor)) static void unregisterRunHook(void)
+{
+    if (runHookRegistered)
+        unregisterRendererDestroyHook(runCacheDropRenderer);
+}
+
+/* runCacheFind, having first asked to hear when a renderer goes. */
+static Bool runCacheFindOrRegister(SDL_Renderer *renderer,
+                                   const void *font,
+                                   const char *text,
+                                   SDL_Color color,
+                                   RunTexture *run)
+{
+    pthread_once(&runHookOnce, registerRunHook);
+    return runHookRegistered && runCacheFind(renderer, font, text, color, run);
+}
+
+/* Keep run's texture under the key, making room by dropping the least recently
+ * used. The entry is counted as used by the caller, which then releases it.
+ * Without room or memory the run stays the caller's own.
+ */
+static void runCacheAdd(SDL_Renderer *renderer,
+                        const void *font,
+                        const char *text,
+                        SDL_Color color,
+                        RunTexture *run)
+{
+    if (!runHookRegistered || run->width <= 0 || run->height <= 0 ||
+        strlen(text) > RUN_CACHE_MAX_TEXT)
+        return;
+    size_t bytes = (size_t) run->width;
+    if (bytes > SIZE_MAX / 4 / (size_t) run->height)
+        return;
+    bytes *= (size_t) run->height * 4;
+    if (bytes > RUN_CACHE_BUDGET)
+        return;
+    RunEntry *entry = calloc(1, sizeof(*entry));
+    char *copy = xftStrdup(text);
+    if (!entry || !copy) {
+        free(entry);
+        free(copy);
+        return;
+    }
+    *entry =
+        (RunEntry) {renderer,    font,  copy, color, run->texture, run->width,
+                    run->height, bytes, 0,    1,     False};
+    pthread_mutex_lock(&runLock);
+    for (;;) {
+        int empty = -1, oldest = -1;
+        for (int i = 0; i < RUN_CACHE_SLOTS; i++) {
+            if (!runCache[i]) {
+                if (empty < 0)
+                    empty = i;
+            } else if (oldest < 0 ||
+                       runCache[i]->lastUse < runCache[oldest]->lastUse) {
+                oldest = i;
+            }
+        }
+        if (empty >= 0 && runCacheBytes + bytes <= RUN_CACHE_BUDGET) {
+            entry->lastUse = ++runCacheClock;
+            runCache[empty] = entry;
+            runCacheBytes += bytes;
+            break;
+        }
+        if (oldest < 0) /* nothing left to drop */
+            break;
+        runCacheUnlink(oldest);
+    }
+    Bool kept = entry->lastUse != 0;
+    pthread_mutex_unlock(&runLock);
+    if (!kept) {
+        entry->texture = NULL; /* still the draw's */
+        runEntryFree(entry);
+        return;
+    }
+    run->entry = entry;
+}
+
 static void drawUtf8String(XftDraw *draw,
                            const XftColor *color,
                            XftFont *font,
@@ -2821,21 +3387,10 @@ static void drawUtf8String(XftDraw *draw,
     if (!xftVisibleRect(draw, x, top, INT_MAX, INT_MAX, &destRect))
         return;
     if (!drawableCanBlend(draw->drawable)) {
-        drawXftInk(draw, color, compat->ttf, x, top, text);
+        drawXftInk(draw, color, compat->ttf, compat->face, x, top, text);
         return;
     }
     SDL_Color sdlColor = sdlColorFromXft(color);
-    renderStatsAdd(RENDER_STAT_RASTERIZATIONS, 1);
-    renderStatsAdd(RENDER_STAT_XFT_RASTERIZATIONS, 1);
-    SDL_Surface *glyphs = TTF_RenderUTF8_Blended(compat->ttf, text, sdlColor);
-    if (!glyphs)
-        return;
-    if (!xftVisibleRect(draw, x, top, glyphs->w, glyphs->h, &destRect)) {
-        SDL_FreeSurface(glyphs);
-        return;
-    }
-    int srcX = destRect.x - x;
-    int srcY = (int) (destRect.y - top);
 
     /* Composite the glyph on the GPU instead of reading the destination back
      * for a CPU blend. The previous XGetImage/blendPixel/XPutImage path forced
@@ -2846,31 +3401,54 @@ static void drawUtf8String(XftDraw *draw,
      */
     SDL_Renderer *renderer = NULL;
     GET_RENDERER(draw->drawable, renderer);
-    if (!renderer) {
+    if (!renderer)
+        return;
+    RunTexture run;
+    if (!runCacheFindOrRegister(renderer, compat, text, sdlColor, &run)) {
+        renderStatsAdd(RENDER_STAT_RASTERIZATIONS, 1);
+        renderStatsAdd(RENDER_STAT_XFT_RASTERIZATIONS, 1);
+        faceUseLock(compat->face);
+        SDL_Surface *glyphs =
+            TTF_RenderUTF8_Blended(compat->ttf, text, sdlColor);
+        faceUseUnlock(compat->face);
+        if (!glyphs)
+            return;
+        if (!xftVisibleRect(draw, x, top, glyphs->w, glyphs->h, &destRect)) {
+            SDL_FreeSurface(glyphs);
+            return;
+        }
+        SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, glyphs);
+        if (texture) {
+            renderStatsAdd(RENDER_STAT_TEXTURES, 1);
+            renderStatsAdd(RENDER_STAT_XFT_TEXTURES, 1);
+        }
+        run = (RunTexture) {texture, glyphs->w, glyphs->h, NULL};
         SDL_FreeSurface(glyphs);
-        return;
-    }
-    SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, glyphs);
-    if (texture) {
-        renderStatsAdd(RENDER_STAT_TEXTURES, 1);
-        renderStatsAdd(RENDER_STAT_XFT_TEXTURES, 1);
-    }
-    SDL_FreeSurface(glyphs);
-    if (!texture)
-        return;
-    SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
+        if (!texture)
+            return;
+        SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_BLEND);
 
-    /* TTF_RenderUTF8_Blended already bakes the colour's alpha into the surface
-     * pixels (per-glyph coverage * colour alpha) on the SDL_ttf versions this
-     * links against, so the texture alpha comes solely from those pixels; an
-     * extra SDL_SetTextureAlphaMod(sdlColor.a) would multiply the colour alpha
-     * a second time and render translucent text too faintly. The core-font path
-     * (font.c) copies the blended texture the same way without an alpha mod.
-     */
+        /* TTF_RenderUTF8_Blended already bakes the colour's alpha into the
+         * surface pixels (per-glyph coverage * colour alpha) on the SDL_ttf
+         * versions this links against, so the texture alpha comes solely from
+         * those pixels; an extra SDL_SetTextureAlphaMod(sdlColor.a) would
+         * multiply the colour alpha a second time and render translucent text
+         * too faintly. The core-font path (font.c) copies the blended texture
+         * the same way without an alpha mod.
+         */
 #if defined(LIBX11_COMPAT_SDL3) || SDL_VERSION_ATLEAST(2, 0, 12)
-    if (compatSdlAtLeast(2, 0, 12))
-        SDL_SetTextureScaleMode(texture, XC_SCALEMODE_LINEAR);
+        if (compatSdlAtLeast(2, 0, 12))
+            SDL_SetTextureScaleMode(texture, XC_SCALEMODE_LINEAR);
 #endif
+        runCacheAdd(renderer, compat, text, sdlColor, &run);
+    } else if (!xftVisibleRect(draw, x, top, run.width, run.height,
+                               &destRect)) {
+        runCacheRelease(&run);
+        return;
+    }
+    SDL_Texture *texture = run.texture;
+    int srcX = destRect.x - x;
+    int srcY = (int) (destRect.y - top);
     ShapeGuard sg;
     shapeGuardBegin(&sg, draw->drawable, renderer, &destRect);
 
@@ -2884,7 +3462,7 @@ static void drawUtf8String(XftDraw *draw,
      * fresh baseline rather than flashing stale output (mirrors image.c).
      */
     Bool shapeOk = shapeGuardEnd(&sg);
-    SDL_DestroyTexture(texture);
+    runCacheRelease(&run);
     if (shapeOk)
         presentDrawableRectIfVisible(draw->drawable, &destRect);
 }
@@ -2967,7 +3545,7 @@ static void textExtentsUtf8(XftFont *font,
     CompatXftFont *compat = (CompatXftFont *) font;
     int w = 0;
     int h = 0;
-    if (TTF_SizeUTF8(compat->ttf, text, &w, &h) != 0)
+    if (!measureUtf8Cached(compat, text, &w, &h))
         return;
 
     /* XGlyphInfo packs width/height as unsigned short and x/y/xOff/yOff as
@@ -3096,7 +3674,10 @@ FcBool XftCharExists(Display *dpy, XftFont *font, FcChar32 ucs4)
     CompatXftFont *compat = (CompatXftFont *) font;
     if (!compat->ttf)
         return FcFalse;
-    return xc_TTF_GlyphIsProvidedUcs4(compat->ttf, ucs4) ? FcTrue : FcFalse;
+    faceUseLock(compat->face);
+    FcBool provided = xc_TTF_GlyphIsProvidedUcs4(compat->ttf, ucs4);
+    faceUseUnlock(compat->face);
+    return provided ? FcTrue : FcFalse;
 }
 
 void XftGlyphExtents(Display *dpy,

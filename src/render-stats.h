@@ -27,6 +27,8 @@ typedef enum {
     RENDER_STAT_XFT_TEXTURES,   /* the part of the above made for Xft */
     RENDER_STAT_XFT_RASTERIZATIONS,
     RENDER_STAT_TILE_SNAPSHOTS, /* tile pixmaps converted to ARGB for a fill */
+    RENDER_STAT_XFT_MEASURES,   /* TTF_SizeUTF8 calls made for Xft extents */
+    RENDER_STAT_XFT_FACE_OPENS, /* faces Xft opened from a file by itself */
     RENDER_STAT_COUNT
 } RenderStat;
 

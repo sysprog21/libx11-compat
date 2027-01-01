@@ -1577,24 +1577,49 @@ static FontCacheEntry *findAliasedFontForName(const char *name)
     return findAliasFace(compatFontClassifyFallback(name));
 }
 
+static TTF_Font *openCandidate(const CompatFaceOpener *opener,
+                               const char *path,
+                               int size,
+                               int index)
+{
+    return opener ? opener->open(path, size, index, opener->context)
+                  : xc_TTF_OpenFontIndex(path, size, index);
+}
+
+static void closeCandidate(const CompatFaceOpener *opener, TTF_Font *font)
+{
+    if (opener)
+        opener->close(font, opener->context);
+    else
+        TTF_CloseFont(font);
+}
+
 static TTF_Font *recordOpenedPath(TTF_Font *font,
                                   const char *path,
-                                  char **openedPath)
+                                  char **openedPath,
+                                  const CompatFaceOpener *opener)
 {
     if (!openedPath)
         return font;
     *openedPath = strdup(path);
     if (*openedPath)
         return font;
-    TTF_CloseFont(font);
+    closeCandidate(opener, font);
     return NULL;
 }
 
-static Bool fallbackFontProvides(TTF_Font *font, Uint32 codepoint)
+static Bool fallbackFontProvides(TTF_Font *font,
+                                 Uint32 codepoint,
+                                 const CompatFaceOpener *opener)
 {
-    return codepoint == UINT32_MAX
-               ? compatFontCanRenderText(font)
-               : xc_TTF_GlyphIsProvidedUcs4(font, codepoint);
+    if (opener && opener->lock)
+        opener->lock(font, opener->context);
+    Bool provides = codepoint == UINT32_MAX
+                        ? compatFontCanRenderText(font)
+                        : xc_TTF_GlyphIsProvidedUcs4(font, codepoint);
+    if (opener && opener->unlock)
+        opener->unlock(font, opener->context);
+    return provides;
 }
 
 static TTF_Font *openIndexedFallback(int size,
@@ -1603,7 +1628,8 @@ static TTF_Font *openIndexedFallback(int size,
                                      char **openedPath,
                                      int *openedIndex,
                                      Bool preferredOnly,
-                                     CompatFallbackFamily family)
+                                     CompatFallbackFamily family,
+                                     const CompatFaceOpener *opener)
 {
     if (!ensureFontIndex())
         return NULL;
@@ -1623,15 +1649,15 @@ static TTF_Font *openIndexedFallback(int size,
              !compatFontFaceHasChar(face, codepoint)))
             continue;
         TTF_Font *font =
-            xc_TTF_OpenFontIndex(face->filePath, size, face->index);
+            openCandidate(opener, face->filePath, size, face->index);
         if (!font)
             continue;
-        if (fallbackFontProvides(font, codepoint)) {
+        if (fallbackFontProvides(font, codepoint, opener)) {
             if (openedIndex)
                 *openedIndex = face->index;
-            return recordOpenedPath(font, face->filePath, openedPath);
+            return recordOpenedPath(font, face->filePath, openedPath, opener);
         }
-        TTF_CloseFont(font);
+        closeCandidate(opener, font);
     }
     return NULL;
 }
@@ -1641,13 +1667,14 @@ static TTF_Font *openRenderableFallbackFont(const char *name,
                                             const char *skipPath,
                                             Uint32 codepoint,
                                             char **openedPath,
-                                            int *openedIndex)
+                                            int *openedIndex,
+                                            const CompatFaceOpener *opener)
 {
     CompatFallbackFamily chain[FALLBACK_CHAIN_MAX];
     size_t stages = fallbackChain(name, chain);
     pthread_mutex_lock(&fontIndexLock);
     TTF_Font *font = openIndexedFallback(size, skipPath, codepoint, openedPath,
-                                         openedIndex, True, chain[0]);
+                                         openedIndex, True, chain[0], opener);
     pthread_mutex_unlock(&fontIndexLock);
     if (font)
         return font;
@@ -1657,20 +1684,20 @@ static TTF_Font *openRenderableFallbackFont(const char *name,
         for (size_t i = 0; i < count; i++) {
             if (skipPath && !strcmp(paths[i], skipPath))
                 continue;
-            font = TTF_OpenFont(paths[i], size);
+            font = openCandidate(opener, paths[i], size, 0);
             if (!font)
                 continue;
-            if (fallbackFontProvides(font, codepoint)) {
+            if (fallbackFontProvides(font, codepoint, opener)) {
                 if (openedIndex)
                     *openedIndex = 0;
-                return recordOpenedPath(font, paths[i], openedPath);
+                return recordOpenedPath(font, paths[i], openedPath, opener);
             }
-            TTF_CloseFont(font);
+            closeCandidate(opener, font);
         }
     }
     pthread_mutex_lock(&fontIndexLock);
     font = openIndexedFallback(size, skipPath, codepoint, openedPath,
-                               openedIndex, False, chain[0]);
+                               openedIndex, False, chain[0], opener);
     pthread_mutex_unlock(&fontIndexLock);
     return font;
 }
@@ -1679,7 +1706,8 @@ TTF_Font *compatFontOpenFallbackFace(const char *familyHint,
                                      int size,
                                      const Uint32 *codepoint,
                                      char **path,
-                                     int *index)
+                                     int *index,
+                                     const CompatFaceOpener *opener)
 {
     if (path)
         *path = NULL;
@@ -1687,7 +1715,7 @@ TTF_Font *compatFontOpenFallbackFace(const char *familyHint,
         *index = 0;
     return openRenderableFallbackFont(
         familyHint ? familyHint : "sans", clampFontSize(size), NULL,
-        codepoint ? *codepoint : UINT32_MAX, path, index);
+        codepoint ? *codepoint : UINT32_MAX, path, index, opener);
 }
 
 /* XLFD names keep only coarse weight and width classes, so several faces can
@@ -1848,7 +1876,7 @@ static Bool compatFontOpenFace(CompatFont *resource, const char *name)
         int fallbackIndex;
         TTF_Font *fallback =
             openRenderableFallbackFont(name, fontSize, openPath, UINT32_MAX,
-                                       &fallbackPath, &fallbackIndex);
+                                       &fallbackPath, &fallbackIndex, NULL);
         if (fallback) {
             if (ttf)
                 TTF_CloseFont(ttf);

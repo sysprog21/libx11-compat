@@ -47,3 +47,5 @@ compatFontRecallProbe
 compatFontRememberProbe
 compatSdlAtLeast
 renderStatsAdd
+registerRendererDestroyHook
+unregisterRendererDestroyHook

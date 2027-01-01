@@ -229,6 +229,16 @@ void invalidateVisibleRegionForTopLevel(Window window);
  */
 void destroyWindowRenderer(SDL_Renderer *renderer);
 
+/* Call hook with a renderer just before it is destroyed, so a cache of textures
+ * on it can drop them. False when all the slots are taken.
+ */
+Bool registerRendererDestroyHook(void (*hook)(SDL_Renderer *));
+
+/* Forget a hook. A library that registered one and can be unloaded must do it
+ * before it goes, or the next renderer to be destroyed calls freed code.
+ */
+void unregisterRendererDestroyHook(void (*hook)(SDL_Renderer *));
+
 /* Tear down what a top-level's present path binds to its own SDL window: the
  * GLX Metal view, the accelerated present texture and renderer, and the CPU
  * readback scratch. Must run before SDL_DestroyWindow; realizeTopLevelWindow

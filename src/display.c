@@ -793,7 +793,11 @@ Display *XOpenDisplay(_Xconst char *display_name)
         }
         sdlOwned = True;
     }
-    if (!TTF_WasInit()) {
+
+    /* The first display always takes its own reference, which the last one
+     * releases. TTF_Init counts, so a client that holds one keeps SDL_ttf up.
+     */
+    if (numDisplaysOpen == 0 || !TTF_WasInit()) {
         if (TTF_Init() == -1) {
             fprintf(stderr, "libX11-compat: TTF_Init failed: %s\n",
                     TTF_GetError());
