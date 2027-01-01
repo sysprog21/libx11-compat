@@ -55,8 +55,9 @@
 #define INJECTED_KEY_EVENT_CODE 8
 #define INJECTED_KEY_PRESSED 0x10000u
 
-/* Fill event with the injected key described above. Returns False when the
- * library's event type could not be registered.
+/* Fill event with the injected key described above.
+ *
+ * Returns False when the library's event type could not be registered.
  */
 Bool makeInjectedKeyEvent(SDL_Event *event,
                           Uint32 windowId,
@@ -171,17 +172,17 @@ int libx11CompatSnapAxisToIncrement(int current, int inc, int base, int min);
 
 /* Which Option keys act as Meta (Alt, Mod1Mask) instead of composing text.
  *
- * By default an Option key composes, as XQuartz's Mode_switch does: the
- * client gets the composed character with no Mod1Mask, so layouts that type
- * "@", "[", "{" or "|" on the Option layer stay usable. A client that wants
- * Alt accelerators (an editor with Alt-F for its File menu) asks for the
- * sides it needs; the other side keeps composing. The sides are a mask of
+ * By default an Option key composes, as XQuartz's Mode_switch does: the client
+ * gets the composed character with no Mod1Mask, so layouts that type "@", "[",
+ * "{" or "|" on the Option layer stay usable. A client that wants Alt
+ * accelerators (an editor with Alt-F for its File menu) asks for the sides it
+ * needs; the other side keeps composing. The sides are a mask of
  * LIBX11_COMPAT_OPTION_META_LEFT and LIBX11_COMPAT_OPTION_META_RIGHT, 0 for
  * none. The call overrides the environment variable
  * LIBX11_COMPAT_OPTION_AS_META (none, left, right or both), which gives the
  * same choice to a client that does not call. Like the live-resize hook, the
- * function is meant to be called through a weak reference, so a build against
- * a real libX11 leaves it absent.
+ * function is meant to be called through a weak reference, so a build against a
+ * real libX11 leaves it absent.
  *
  * Limit: on a Meta side the shim only drops the commit, the Cocoa input method
  * still consumes the key. A dead key still composes there: Meta-e is followed

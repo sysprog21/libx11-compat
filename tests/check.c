@@ -2637,7 +2637,7 @@ static int test_pixmaps(Display *display)
     return 1;
 }
 
-/* ---- FillTiled (TODO R3) ------------------------------------------------ */
+/* FillTiled (TODO R3) */
 
 #define TILE_W 4
 #define TILE_H 3
@@ -2707,7 +2707,8 @@ static void clear_drawable(Display *display,
 }
 
 /* Exercise both the unwrapped geometry and the shim's signed span-coordinate
- * conversion. The wrapped case is deliberately a shim-only assertion. */
+ * conversion. The wrapped case is deliberately a shim-only assertion.
+ */
 static int test_eccentric_arc_coverage(Display *display)
 {
     enum { SIDE = 12, CENTER = 8, LONG_AXIS = 65000, SHORT_AXIS = 32 };
@@ -2752,18 +2753,21 @@ static int test_eccentric_arc_coverage(Display *display)
                     int axis = tall ? x : y;
                     Bool clipped = x < clip.x || x >= clip.x + clip.width ||
                                    y < clip.y || y >= clip.y + clip.height;
+
                     /* The tall crops sample rows close to the horizontal axis
                      * (y + 65536 in the wrapped case). Their left and right
-                     * columns are near 180 and 0 degrees respectively.
-                     * The wide arc samples the 90 and 270 degree sides.
-                     * The chord contains the entire crop in both cases.
-                     * Skip the pie boundary where pixel quantization matters.
+                     * columns are near 180 and 0 degrees respectively. The wide
+                     * arc samples the 90 and 270 degree sides. The chord
+                     * contains the entire crop in both cases. Skip the pie
+                     * boundary where pixel quantization matters.
                      */
                     if (!clipped && !chord && axis >= CENTER - 1 &&
                         axis <= CENTER + 1)
                         continue;
-                    /* Red varies with x and green with y in make_tile.
-                     * The nonzero background distinguishes XOR from copy. */
+
+                    /* Red varies with x and green with y in make_tile. The
+                     * nonzero background distinguishes XOR from copy.
+                     */
                     unsigned long expected = background;
                     if (!clipped && (chord || axis < CENTER))
                         expected ^= tile_expect(tilePx, x, y, 1, 2) & planeMask;
@@ -3183,8 +3187,8 @@ static int test_fill_tiled(Display *display)
         }
     XDestroyImage(img);
 
-    /* 3. Polygons: axis-aligned square (all pixels), triangle (same coverage
-     * as a solid fill), concave star under even-odd.
+    /* 3. Polygons: axis-aligned square (all pixels), triangle (same coverage as
+     * a solid fill), concave star under even-odd.
      */
     XSetTSOrigin(display, gc, -5, 4);
     clear_drawable(display, dest, gc, black, TILE_DEST, TILE_DEST);
@@ -3206,8 +3210,9 @@ static int test_fill_tiled(Display *display)
         }
     XDestroyImage(img);
 
-    /* Xvfb reference coverage for a sloped polygon. Pixel-center sampling
-     * moves both edges; X uses integer scanlines for this primitive. */
+    /* Xvfb reference coverage for a sloped polygon. Pixel-center sampling moves
+     * both edges; X uses integer scanlines for this primitive.
+     */
     static const int polygonXvfbSpans[20][2] = {
         {0, -1},  {0, -1},  {0, -1},  {12, 16}, {12, 21}, {12, 21}, {12, 21},
         {12, 21}, {12, 21}, {12, 20}, {12, 20}, {12, 20}, {12, 20}, {12, 19},
@@ -3473,7 +3478,8 @@ static int test_fill_tiled(Display *display)
     XDestroyImage(img);
 
     /* Public pixmap deletion preserves the tiles held by GCs. The copy must
-     * take its own reference, even though the original XID is already gone. */
+     * take its own reference, even though the original XID is already gone.
+     */
     XGCValues tiledValues = {.tile = tile, .fill_style = FillTiled};
     CHECK(XChangeGC(display, bare, GCTile | GCFillStyle, &tiledValues),
           "could not change GC tile");
@@ -3500,9 +3506,9 @@ static int test_fill_tiled(Display *display)
 }
 
 
-/* Tiled-fill edge cases from review: phase across stamp boundaries, a tile
- * that is also the destination, extreme arc angles, tiles larger than 4096,
- * and wide lines.
+/* Tiled-fill edge cases from review: phase across stamp boundaries, a tile that
+ * is also the destination, extreme arc angles, tiles larger than 4096, and wide
+ * lines.
  */
 #define BIG_DEST 200
 
@@ -3609,8 +3615,9 @@ static int test_fill_tiled_limits(Display *display)
                       "self-tiled fill stale or not snapshot-based");
         XDestroyImage(img);
     }
-    /* The software raster-op route (GXxor) and a no-op must also leave the
-     * tile readable and correct.
+
+    /* The software raster-op route (GXxor) and a no-op must also leave the tile
+     * readable and correct.
      */
     XSetFunction(display, selfGc, GXnoop);
     XFillRectangle(display, tile, selfGc, 0, 0, TILE_W, TILE_H);
@@ -3759,7 +3766,7 @@ static int test_fill_tiled_limits(Display *display)
 }
 
 
-/* ---- Tiled strokes: thin lines, arcs, non-GXcopy wide lines ------------- */
+/* Tiled strokes: thin lines, arcs, non-GXcopy wide lines */
 
 #define STROKE_DEST 100
 
@@ -3862,13 +3869,13 @@ static void draw_wide_rectangle(Display *display, Drawable d, GC gc)
 }
 
 /* Draw one shape tiled three ways and compare:
- *  - GXcopy: every stroked pixel carries the phased tile color. When
+ * - GXcopy: every stroked pixel carries the phased tile color. When
  *    exactSolid, the stroked set also equals the solid stroke of the same
  *    geometry (wide strokes share one rasterizer with the solid path).
- *  - GXxor over a known base: polyline pixels read base ^ tile and every
+ * - GXxor over a known base: polyline pixels read base ^ tile and every
  *    other pixel is untouched. XDrawSegments and XDrawArcs are tested
  *    separately because intersections are drawn once per primitive.
- *  - the same again through a GC clip rectangle.
+ * - the same again through a GC clip rectangle.
  * Returns the stroked pixel count, or -1 on failure.
  */
 static int stroke_case(Display *display,
@@ -4107,9 +4114,10 @@ static int test_fill_tiled_strokes(Display *display)
           "dash phase did not resume after join");
     XDestroyImage(cross);
 
-    /* An off-screen prefix must not change visible rasterization or dash
-     * phase. These collinear segments differ by a multiple of the dash period
-     * before reaching the drawable, but the first exceeds 16 million steps. */
+    /* An off-screen prefix must not change visible rasterization or dash phase.
+     * These collinear segments differ by a multiple of the dash period before
+     * reaching the drawable, but the first exceeds 16 million steps.
+     */
     clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
     clear_drawable(display, ref, refGc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
     XSetTile(display, refGc, tile);
@@ -4136,7 +4144,8 @@ static int test_fill_tiled_strokes(Display *display)
     XDestroyImage(shortLine);
 
     /* A tiled double dash uses the same tile for both halves. In X11 it is
-     * therefore a continuous wide stroke, including the joins and caps. */
+     * therefore a continuous wide stroke, including the joins and caps.
+     */
     clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
     clear_drawable(display, ref, refGc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
     XSetFillStyle(display, gc, FillTiled);
@@ -4183,8 +4192,9 @@ static int test_fill_tiled_strokes(Display *display)
     XSetFunction(display, gc, GXcopy);
     XSetPlaneMask(display, gc, AllPlanes);
 
-    /* Wide segments are independent, while a polyline's overlapping coverage
-     * is combined before applying XOR. */
+    /* Wide segments are independent, while a polyline's overlapping coverage is
+     * combined before applying XOR.
+     */
     clear_drawable(display, dest, gc, 0xFF203040ul, STROKE_DEST, STROKE_DEST);
     XSetFillStyle(display, gc, FillSolid);
     XSetForeground(display, gc, 0xABCDEFul);
@@ -4379,8 +4389,8 @@ static int test_fill_tiled_strokes(Display *display)
     for (int x = 10; x <= 90; x++)
         CHECK(perColumn[x] == 1, "shallow tiled line is not 1 pixel/column");
 
-    /* A tiled XDrawLine under a depth-mismatched tile raises BadMatch and
-     * draws nothing, as the fills do.
+    /* A tiled XDrawLine under a depth-mismatched tile raises BadMatch and draws
+     * nothing, as the fills do.
      */
     Pixmap bitmap = XCreatePixmap(display, root, 2, 2, 1);
     CHECK(bitmap != None, "depth-1 stroke tile");
@@ -8901,8 +8911,10 @@ static int test_ewmh_wm_state_initial_property(Display *display)
 #ifdef LIBX11_COMPAT_SDL3
     const char *driver = SDL_GetCurrentVideoDriver();
     const char *noWm = getenv("LIBX11_COMPAT_TEST_X11_NO_WM");
+
     /* The dedicated Xvfb target starts no EWMH window manager. SDL3's X11
-     * fullscreen request in that session cannot be acknowledged. */
+     * fullscreen request in that session cannot be acknowledged.
+     */
     if (driver && strcmp(driver, "x11") == 0 && noWm &&
         strcmp(noWm, "1") == 0) {
         checkNativeFullscreen = False;
@@ -9972,8 +9984,8 @@ static int test_snap_axis_to_increment(Display *display)
           "snap: result below min should clamp to min");
 
     /* Base size (i == 0) is reachable: a size in [base, base+inc) rounds down
-     * to base, not up to base+inc. base 80 inc 8, current 84 -> 80 + (4/8)*8 =
-     * 80.
+     * to base, not up to base+inc. base 80 inc 8, current 84 -> 80 + (4/8)*8
+     * = 80.
      */
     CHECK(libx11CompatSnapAxisToIncrement(84, 8, 80, 0) == 80,
           "snap: a size within one increment of base rounds down to base");
@@ -12386,8 +12398,9 @@ static int test_selection(Display *display)
     CHECK(ev.xselection.property == None,
           "no-owner SelectionNotify should carry property=None");
 
-    /* Destroying an owner releases all its selections, including when the
-     * owner is a descendant destroyed as part of a window tree. */
+    /* Destroying an owner releases all its selections, including when the owner
+     * is a descendant destroyed as part of a window tree.
+     */
     Atom primary = XInternAtom(display, "PRIMARY", False);
     Atom secondary = XInternAtom(display, "SECONDARY", False);
     Atom survivingSelection =
@@ -12428,7 +12441,8 @@ static int test_selection(Display *display)
     XSetSelectionOwner(display, survivingSelection, None, CurrentTime);
 
     /* A destroyed owner keeps the last-change time, so an older claim still
-     * loses to it. */
+     * loses to it.
+     */
     Atom stamped = XInternAtom(display, "TEST_STAMPED_SELECTION", False);
     Window stampedOwner =
         XCreateSimpleWindow(display, root, 0, 0, 4, 4, 0, 0, 0);
@@ -14409,8 +14423,8 @@ static void test_destroy_ic_in_preedit_done(XIM context,
  */
 static Window open_host_focus_window(Display *display)
 {
-    /* SDL's clock starts at 0 with the display, and an event of time 0 reads
-     * as one without a timestamp.
+    /* SDL's clock starts at 0 with the display, and an event of time 0 reads as
+     * one without a timestamp.
      */
     while (XC_EVENT_TIME_MS(XC_NOW_EVENT_TS()) == 0)
         SDL_Delay(1);
@@ -14838,9 +14852,9 @@ static Bool queue_syswm_event(void)
 }
 
 /* A window that selects key events while no context is focused must turn the
- * host's text input off, or each key arrives twice, as a KeyPress and as a
- * text event. The stop is the plain one: the keeping stop is skipped when SDL
- * cannot save the queue, and nothing is waiting for text then.
+ * host's text input off, or each key arrives twice, as a KeyPress and as a text
+ * event. The stop is the plain one: the keeping stop is skipped when SDL cannot
+ * save the queue, and nothing is waiting for text then.
  */
 static int test_im_key_selection_stops_text_input(Display *display)
 {
@@ -14912,8 +14926,8 @@ static int convert_keydown_with_mod_behind(Display *display,
                               behindCount);
 }
 
-/* Feed one printable keydown for @window through the converter, with the
- * events already drained behind it (none when behindCount is 0).
+/* Feed one printable keydown for @window through the converter, with the events
+ * already drained behind it (none when behindCount is 0).
  */
 static int convert_plain_keydown_behind(Display *display,
                                         Window window,
@@ -14935,8 +14949,8 @@ static int convert_plain_keydown(Display *display,
     return convert_plain_keydown_behind(display, window, keycode, NULL, 0, out);
 }
 
-/* Whether the host would send a commit for a printable key now: SDL2 runs
- * text input for the whole application, SDL3 only on the focused window.
+/* Whether the host would send a commit for a printable key now: SDL2 runs text
+ * input for the whole application, SDL3 only on the focused window.
  */
 static Bool host_text_input_running(void)
 {
@@ -14964,8 +14978,8 @@ static void convert_focus_event(Display *display,
 
 /* What a client reads for a run of SDL events: every key event the converter
  * delivers, in order, with the text its lookup gives. The rows below assert
- * this and never the converter's return value for a single event, so a row
- * does not encode the mechanism that produced the key.
+ * this and never the converter's return value for a single event, so a row does
+ * not encode the mechanism that produced the key.
  */
 enum { CLIENT_KEY_SLOTS = 96 };
 
@@ -15027,9 +15041,10 @@ static void client_feed(Display *display,
     memset(&out, 0, sizeof(out));
     if (convertEvent(display, event, &out, True) == 0)
         client_note_key(client, ic, &out);
-    /* Only what the converter queued. Reading the display's queue converts
-     * what waits in SDL's, so while a row keeps keydowns waiting there, what
-     * the converter queued is read by the first feed after they are gone.
+
+    /* Only what the converter queued. Reading the display's queue converts what
+     * waits in SDL's, so while a row keeps keydowns waiting there, what the
+     * converter queued is read by the first feed after they are gone.
      */
     if (inputMethodKeydownAwaitsConversion())
         return;
@@ -15145,8 +15160,8 @@ static void type_key_with_text(Display *display,
 /* A client that makes its input context at start-up, before its window is
  * shown, has the context focused while no window holds the host's keyboard
  * focus, so the host cannot start text input yet and sends no commit for the
- * keys typed then. Those keys must not wait for a commit that never comes:
- * once the window is shown and the client focuses the context again (on its
+ * keys typed then. Those keys must not wait for a commit that never comes: once
+ * the window is shown and the client focuses the context again (on its
  * FocusIn), the next key's commit was paired with the stale wait and typed a
  * second time, so the first letter after switching to the window came out
  * doubled.
@@ -15166,9 +15181,9 @@ static int test_im_keys_before_host_text_input(Display *display)
                        XNClientWindow, win, XNFocusWindow, win, NULL);
     CHECK(ic, "im-before-host: XCreateIC failed");
 
-    /* SDL2's text input is application-wide and already runs, so the host
-     * makes this key's text; SDL3 with no focused window makes none, and the
-     * key is delivered as typed. Either way the client gets "a" once.
+    /* SDL2's text input is application-wide and already runs, so the host makes
+     * this key's text; SDL3 with no focused window makes none, and the key is
+     * delivered as typed. Either way the client gets "a" once.
      */
     ClientKeys client = {0};
     CHECK(XMapWindow(display, win), "im-before-host: map failed");
@@ -15197,11 +15212,11 @@ static int test_im_keys_before_host_text_input(Display *display)
     return 1;
 }
 
-/* A client that focuses its input context at start-up, before any window
- * holds the host's keyboard focus, must get text input started when a window
- * gains focus. The start at XSetICFocus had no window to run on (SDL3), and
- * nothing retried it, so a layout or input method that only composes through
- * commits typed nothing until the client focused the context a second time.
+/* A client that focuses its input context at start-up, before any window holds
+ * the host's keyboard focus, must get text input started when a window gains
+ * focus. The start at XSetICFocus had no window to run on (SDL3), and nothing
+ * retried it, so a layout or input method that only composes through commits
+ * typed nothing until the client focused the context a second time.
  */
 static int test_im_starts_text_input_on_focus_gain(Display *display)
 {
@@ -15218,6 +15233,7 @@ static int test_im_starts_text_input_on_focus_gain(Display *display)
                        XNClientWindow, win, XNFocusWindow, win, NULL);
     CHECK(ic, "im-focus-gain: XCreateIC failed");
     XSetICFocus(ic);
+
     /* SDL3 has no window to run text input on yet; SDL2's runs for the whole
      * application from the start of the context's focus.
      */
@@ -15253,8 +15269,8 @@ static int test_im_starts_text_input_on_focus_gain(Display *display)
     return 1;
 }
 
-/* SDL sends no focus event for a window that is born with keyboard focus, so
- * a context focused before that window existed never sees a focus gain and its
+/* SDL sends no focus event for a window that is born with keyboard focus, so a
+ * context focused before that window existed never sees a focus gain and its
  * text input was never started. A key from the window shows that it holds the
  * focus: the context starts text input then, and the commits that follow are
  * delivered.
@@ -15280,10 +15296,10 @@ static int test_im_starts_text_input_on_born_focused_window(Display *display)
     CHECK(SDL_GetKeyboardFocus() != NULL,
           "im-born-focused: the window did not take the host keyboard focus");
 
-    /* No focus event is converted: the window was born focused. */
-    /* SDL3's text input starts per window, so the first key was made without
-     * text and is delivered as typed; SDL2's runs for the whole application,
-     * so its text comes with it.
+    /* No focus event is converted: the window was born focused. SDL3's text
+     * input starts per window, so the first key was made without text and is
+     * delivered as typed; SDL2's runs for the whole application, so its text
+     * comes with it.
      */
     XEvent out;
     ClientKeys first = {0};
@@ -15337,8 +15353,8 @@ static void *convert_key_on_worker(void *arg)
 /* A client thread that reads events can convert the first key of a window born
  * focused. SDL allows its text input calls on the main thread only, so that
  * thread starts nothing itself: the main thread does, before it next asks the
- * host for keys. SDL2 runs text input for the whole application from the
- * start of the context's focus, so there it has nothing to start.
+ * host for keys. SDL2 runs text input for the whole application from the start
+ * of the context's focus, so there it has nothing to start.
  */
 static int test_im_worker_key_leaves_the_start_to_main(void)
 {
@@ -15560,10 +15576,10 @@ static int test_im_text_input_stops_on_every_window(Display *display)
     return 1;
 }
 
-/* A window born focused sends no focus event, so its first key is the only
- * sign that text input must move to it. With the context focused while window
- * A runs text input, a key from B must start it on B, or a layout or input
- * method that composes through commits goes silent there.
+/* A window born focused sends no focus event, so its first key is the only sign
+ * that text input must move to it. With the context focused while window A runs
+ * text input, a key from B must start it on B, or a layout or input method that
+ * composes through commits goes silent there.
  */
 static int test_im_key_moves_text_input_to_its_window(Display *display)
 {
@@ -15773,10 +15789,10 @@ static int test_im_text_after_unset_focus_arrives(Display *display)
     return 1;
 }
 
-/* A window that selects key events while no context is focused asks for a
- * plain stop. With the keys of the context that just lost focus still queued,
- * that stop waits as well: it must not make them raw while their text is still
- * owned by the context, which would type them twice.
+/* A window that selects key events while no context is focused asks for a plain
+ * stop. With the keys of the context that just lost focus still queued, that
+ * stop waits as well: it must not make them raw while their text is still owned
+ * by the context, which would type them twice.
  */
 static int test_im_plain_stop_waits_for_queued_keys(Display *display)
 {
@@ -16059,8 +16075,8 @@ static int test_im_key_before_text_input_leaves_nothing(Display *display)
     return 1;
 }
 
-/* A commit with no key of its own is typed: an input method candidate, an
- * emoji from a palette, and text of another window.
+/* A commit with no key of its own is typed: an input method candidate, an emoji
+ * from a palette, and text of another window.
  */
 static int test_im_text_without_a_key(Display *display)
 {
@@ -16074,8 +16090,8 @@ static int test_im_text_without_a_key(Display *display)
               client_press_count(&row.client) == 3,
           "im-no-key: text with no key was not typed");
 
-    /* Keys far ahead of their text: which key a text belongs to is never
-     * asked, so no table of waiting keys has a bound to pass.
+    /* Keys far ahead of their text: which key a text belongs to is never asked,
+     * so no table of waiting keys has a bound to pass.
      */
     memset(&row.client, 0, sizeof(row.client));
     enum { AHEAD = 40 };
@@ -16147,8 +16163,8 @@ static int test_im_keys_without_text_stay_raw(Display *display)
 }
 
 /* One ASCII character is the key that types it: keycode and ShiftMask of the
- * keymap, read back by the lookup as the character, its keysym and
- * XLookupBoth. Other text keeps keycode 0 and the commit.
+ * keymap, read back by the lookup as the character, its keysym and XLookupBoth.
+ * Other text keeps keycode 0 and the commit.
  */
 static int test_im_ascii_text_is_a_key_event(Display *display)
 {
@@ -16176,8 +16192,9 @@ static int test_im_ascii_text_is_a_key_event(Display *display)
     const ClientKey *accent = client_press(&row.client, 5);
     CHECK(accent->keycode == 0 && !strcmp(accent->text, "\xc3\xa9"),
           "im-ascii: non-ASCII text lost its commit form");
-    /* Each ASCII commit is a press and its release; the last text is one
-     * press with no release, as an input method commit is.
+
+    /* Each ASCII commit is a press and its release; the last text is one press
+     * with no release, as an input method commit is.
      */
     ClientKeys asciiKeys = row.client;
     asciiKeys.count = row.client.count - 1;
@@ -16238,8 +16255,8 @@ static Bool typed_key_lands_like_raw_key(Display *display, TypingRow *row)
 }
 
 /* Under an active keyboard grab the key that types a commit goes where a raw
- * key goes: to the grab window, or with owner_events to the focus window
- * first, as Motif menus expect.
+ * key goes: to the grab window, or with owner_events to the focus window first,
+ * as Motif menus expect.
  */
 static int test_im_ascii_text_follows_an_active_grab(Display *display)
 {
@@ -16400,8 +16417,8 @@ static void refusable_pushes_remove(void)
     SDL_SetEventFilter(libraryFilter, libraryFilterUserdata);
 }
 
-/* Inject the key of the row's window through XTest while the filter refuses
- * it: nothing is queued and the call says so.
+/* Inject the key of the row's window through XTest while the filter refuses it:
+ * nothing is queued and the call says so.
  */
 static Bool inject_refused_key(Display *display)
 {
@@ -16426,8 +16443,8 @@ static Window open_xtest_target(Display *display)
 }
 
 /* The three ways a client reads keys. read_next is XPending and XNextEvent,
- * read_typed asks for every KeyPress and then every KeyRelease, read_if for
- * any key event in order.
+ * read_typed asks for every KeyPress and then every KeyRelease, read_if for any
+ * key event in order.
  */
 typedef enum { READ_NEXT, READ_TYPED, READ_IF, READER_COUNT } OrderingReader;
 
@@ -16505,10 +16522,10 @@ typedef struct {
     Bool left;
 } OrderingHeld;
 
-/* The symbols of a sequence: K a host keydown of a (a repeat when it is
- * already down) and k its keyup, T a commit of "a", U a commit of a Cyrillic
- * letter, I an injected press of a and i its release, X an injection a filter
- * refuses, L a host press of Left and l its release.
+/* The symbols of a sequence: K a host keydown of a (a repeat when it is already
+ * down) and k its keyup, T a commit of "a", U a commit of a Cyrillic letter, I
+ * an injected press of a and i its release, X an injection a filter refuses, L
+ * a host press of Left and l its release.
  */
 static const char orderingAlphabet[] = "KkTUIiXLl";
 
@@ -16618,8 +16635,8 @@ static void ordering_expected(const char *sequence,
     ordering_append_kind(all, 'R', out, size);
 }
 
-/* Where the generator runs: the window with the focused context and the
- * target of XTest keys.
+/* Where the generator runs: the window with the focused context and the target
+ * of XTest keys.
  */
 typedef struct {
     ImRow im;
@@ -16660,9 +16677,9 @@ typedef struct {
     int mismatches;
 } OrderingStats;
 
-/* Queue the whole sequence, read it back with one reader and compare. The
- * state a row leaves behind is checked too, so a leak fails at the sequence
- * that made it.
+/* Queue the whole sequence, read it back with one reader and compare. The state
+ * a row leaves behind is checked too, so a leak fails at the sequence that made
+ * it.
  */
 static void ordering_run(Display *display,
                          OrderingRow *row,
@@ -16760,8 +16777,8 @@ static int test_im_key_orderings(Display *display)
     CHECK(inputMethodHasActiveTextInput() && host_text_input_running(),
           "orderings: text input did not start");
 
-    /* XTest keys go to the window of the context, so that an injected key and
-     * a host key come from the same window.
+    /* XTest keys go to the window of the context, so that an injected key and a
+     * host key come from the same window.
      */
     CHECK(replayTargetSelectLatest() &&
               replayTargetWindowId() ==
@@ -16859,10 +16876,10 @@ static int test_im_held_key_keeps_its_raw_release(Display *display)
     return 1;
 }
 
-/* A key XTest injects never passes the rules of a host key. With a
- * composition under way, an injected Return is the client's and the
- * composition goes on: the host never saw the key. With Option as Meta, an
- * injected Alt chord does not make the next host commit the chord's duplicate.
+/* A key XTest injects never passes the rules of a host key. With a composition
+ * under way, an injected Return is the client's and the composition goes on:
+ * the host never saw the key. With Option as Meta, an injected Alt chord does
+ * not make the next host commit the chord's duplicate.
  */
 static int test_im_injected_key_skips_the_host_filter(Display *display)
 {
@@ -16940,8 +16957,8 @@ static void commit_callback_moves_focus(XIM context,
 
 /* A commit of one ASCII character is typed in the window it was made for. Its
  * keys are routed before the commit's preedit callback runs: a callback that
- * moves focus on does not take the keys along, and one that destroys the
- * window sends them to the window that has focus then.
+ * moves focus on does not take the keys along, and one that destroys the window
+ * sends them to the window that has focus then.
  */
 static int commit_row(Display *display, Bool destroyWindow, ClientKeys *client)
 {
@@ -17099,8 +17116,8 @@ static int test_im_commit_release_follows_in_discard_paths(Display *display)
     return 1;
 }
 
-/* A commit for a window of another display, converted while this display
- * reads: the other display gets the press and then the release.
+/* A commit for a window of another display, converted while this display reads:
+ * the other display gets the press and then the release.
  */
 static int test_im_commit_for_other_display_keeps_order(Display *display)
 {
@@ -17128,8 +17145,8 @@ static int test_im_commit_for_other_display_keeps_order(Display *display)
     CHECK(XSendEvent(display, mine, False, NoEventMask, &message),
           "im-other: XSendEvent failed");
 
-    /* The first display's event comes after the commit, so reading it
-     * converts the commit and hands its keys to the other display.
+    /* The first display's event comes after the commit, so reading it converts
+     * the commit and hands its keys to the other display.
      */
     XEvent event;
     XNextEvent(display, &event);
@@ -17156,11 +17173,11 @@ static void *hostSendsCommitsThread(void *result)
 }
 
 /* A thread that drains SDL's queue converts keys and asks whether the host
- * sends commits for them. SDL3 allows its keyboard-focus and text-input
- * queries on the main thread only, so the answer is the library's own flag,
- * kept by the main thread, and does not depend on which window SDL has focused
- * at that moment. With the window hidden SDL has no focused window, yet the
- * context still owns running text input: that thread must keep seeing that.
+ * sends commits for them. SDL3 allows its keyboard-focus and text-input queries
+ * on the main thread only, so the answer is the library's own flag, kept by the
+ * main thread, and does not depend on which window SDL has focused at that
+ * moment. With the window hidden SDL has no focused window, yet the context
+ * still owns running text input: that thread must keep seeing that.
  */
 static int test_im_commit_flag_is_readable_off_main_thread(Display *display)
 {
@@ -17427,8 +17444,8 @@ static int test_input_methods(Display *display)
         CHECK(client_press_count(&committed) == 1,
               "preedit Return commit did not produce IM KeyPress");
 
-        /* One ASCII character is the key that types it; its lookup still
-         * reads the text, the keysym and XLookupBoth.
+        /* One ASCII character is the key that types it; its lookup still reads
+         * the text, the keysym and XLookupBoth.
          */
         CHECK(committed.keys[0].keycode == XKeysymToKeycode(display, XK_z) &&
                   committed.keys[0].keycode != 0,
@@ -17522,8 +17539,8 @@ static int test_input_methods(Display *display)
                   typed.keys[0].status == XLookupBoth,
               "ASCII SDL_TEXTINPUT after a key was not typed once");
 
-        /* A commit with no key of its own (an input method candidate) is
-         * typed too.
+        /* A commit with no key of its own (an input method candidate) is typed
+         * too.
          */
         set_text_input_event(&text, "b");
         text.text.windowID = keyEvent.key.windowID;
@@ -17713,8 +17730,8 @@ static int test_input_methods(Display *display)
                   (ignored.xkey.state & Mod1Mask),
               "Option-l with no commit queued was not delivered");
 
-        /* Option as Meta on the left only: the left key is Meta-l and drops
-         * the commit, the right key keeps composing.
+        /* Option as Meta on the left only: the left key is Meta-l and drops the
+         * commit, the right key keeps composing.
          */
         libx11CompatSetOptionAsMeta(LIBX11_COMPAT_OPTION_META_LEFT);
         set_text_input_event(&chordText, "@");
@@ -17779,8 +17796,8 @@ static int test_input_methods(Display *display)
 
         /* The text behind a later key belongs to that key, not to the Option
          * keydown ahead of it: the chord has no commit of its own and stays a
-         * chord, and the later key is delivered once (its text is the
-         * duplicate of its own raw keydown).
+         * chord, and the later key is delivered once (its text is the duplicate
+         * of its own raw keydown).
          */
         while (XCheckTypedEvent(display, KeyPress, &batched))
             ;
@@ -19874,8 +19891,8 @@ static int test_shape_mask(Display *display)
     CHECK(pixel_at(display, window, 1, 1) == after,
           "shape: XShapeCombineMask poisoned SDL draw state cache");
 
-    /* Seed the draw cache with the red GC. The rectangle must avoid the hole:
-     * a fill that restores masked pixels invalidates the cache, and the check
+    /* Seed the draw cache with the red GC. The rectangle must avoid the hole: a
+     * fill that restores masked pixels invalidates the cache, and the check
      * below would then pass without the fix.
      */
     CHECK(XFillRectangle(display, window, gc, 0, 0, HOLE_X, HOLE_Y),
@@ -20797,8 +20814,9 @@ static int test_overlap_pointer_routing(Display *display)
 
 #ifdef LIBX11_COMPAT_SDL3
     /* The explicit-grab case above uses an unrelated toplevel. Under SDL3
-     * marking it override-redirect before mapping can turn it into an
-     * anchored popup, which has its own routing behavior during capture. */
+     * marking it override-redirect before mapping can turn it into an anchored
+     * popup, which has its own routing behavior during capture.
+     */
     CHECK(XChangeWindowAttributes(display, upper, CWOverrideRedirect,
                                   &upperAttrs),
           "overlap upper-window override_redirect setup failed");
@@ -21803,8 +21821,8 @@ static int test_im_key_after_unset_focus_arrives(Display *display)
 
 /* A caller that converts commits without reading what they queue leaves no slot
  * for the release of the third. The letter still reaches the client, as the
- * text of a commit, and stderr says what happened. The debug build asserts
- * that nothing is left queued instead.
+ * text of a commit, and stderr says what happened. The debug build asserts that
+ * nothing is left queued instead.
  */
 static int test_im_third_following_event_is_not_lost(Display *display)
 {
@@ -22239,8 +22257,9 @@ static int test_im_next_method_starts_after_a_waiting_letter(Display *display)
                                    &two) == 0,
                     "im-next: pthread_create failed");
         pthread_join(caller, NULL);
-        /* The host stops for the closed method, or a composition it was
-         * making for that one would go on into the next.
+
+        /* The host stops for the closed method, or a composition it was making
+         * for that one would go on into the next.
          */
         inputMethodSettleTextInput();
         Bool stoppedBetween = !host_text_input_running();
@@ -22451,6 +22470,7 @@ static int test_im_option_chord_gives_no_release(Display *display)
 {
     TypingRow row;
     CHECK(typing_row_open(display, &row), "im-option: setup failed");
+
     /* A whole press and release first: an earlier row can have left the key
      * down, still the method's.
      */

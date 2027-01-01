@@ -1,10 +1,12 @@
-/* libXt smoke test
+/*
+ * libXt smoke test
  *
  * Copyright 2026 libx11-compat contributors
  * SPDX-License-Identifier: MIT
  */
 
-/* Exercise the path that proves libXt sits cleanly on libx11-compat:
+/*
+ * Exercise the path that proves libXt sits cleanly on libx11-compat:
  *
  *   1. XtToolkitInitialize     - one-shot Xt init, exits dirty if XtMalloc /
  *                                quark table machinery is broken.

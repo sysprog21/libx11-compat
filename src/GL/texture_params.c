@@ -367,7 +367,8 @@ void APIENTRY_GL4ES gl4es_glTexParameterfv(GLenum target,
             }
             if (!hardext.aniso)
                 return; /* Clients may set any valid value even when the
-                         * extension is not advertised; nothing to apply. */
+                         * extension is not advertised; nothing to apply.
+                         */
             if (param > hardext.aniso)
                 param = hardext.aniso;
             texture->aniso = param;

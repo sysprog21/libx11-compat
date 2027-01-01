@@ -158,6 +158,7 @@ int main(void)
     }
     CHECK(!formats.rem && xcb_format_end(formats).data == formats.data,
           "pixmap format iterator termination failed");
+
     /* The setup advertises the depths a client may ask for, so every one of
      * them has to be creatable and anything else has to be refused. Without
      * this the advertised set and the set src/pixmap.c accepts could drift.

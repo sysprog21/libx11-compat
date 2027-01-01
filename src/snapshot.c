@@ -204,6 +204,7 @@ static SDL_Surface *composeOverlayPopups(SDL_Surface *target, Window targetWin)
     if (SCREEN_WINDOW == None || targetWin == None)
         return NULL;
     WindowStruct *targetStruct = GET_WINDOW_STRUCT(targetWin);
+
     /* Source the popup list from the realized-window registry, not
      * SCREEN_WINDOW's children array: a freshly posted Motif menu shell is
      * realized and mapped (with a valid SDL window) before it is threaded into
@@ -227,6 +228,7 @@ static SDL_Surface *composeOverlayPopups(SDL_Surface *target, Window targetWin)
         WindowStruct *childStruct = GET_WINDOW_STRUCT(child);
         if (!childStruct)
             continue;
+
         /* Read the popup pixels back through its renderer, not
          * SDL_GetWindowSurface: libx11-compat draws every window through an
          * SDL_Renderer with a per-window backing texture, so the window surface
@@ -263,6 +265,7 @@ static SDL_Surface *composeOverlayPopups(SDL_Surface *target, Window targetWin)
             }
             SDL_BlitSurface(target, NULL, composed, NULL);
         }
+
         /* Relative popup origin in the composed target's space, in int64_t so
          * two extreme opposite-sign coordinates cannot overflow the subtraction
          * (UB) before the range checks below; the SDL_Rect fields are int, so
@@ -276,6 +279,7 @@ static SDL_Surface *composeOverlayPopups(SDL_Surface *target, Window targetWin)
         int64_t relY = (int64_t) childStruct->y - targetStruct->y;
         int64_t right = relX + childSurface->w;
         int64_t bottom = relY + childSurface->h;
+
         /* Reject popups that share no pixels with the composed target instead
          * of letting a fully-left/top popup silently blit-clip to nothing while
          * a fully-right/bottom one drives an expansion. A popup is visible only
@@ -292,6 +296,7 @@ static SDL_Surface *composeOverlayPopups(SDL_Surface *target, Window targetWin)
             .w = childSurface->w,
             .h = childSurface->h,
         };
+
         /* Expand the canvas to cover right/bottom overflow, but cap the growth
          * at the display extent so a popup mapped far off-screen cannot request
          * an oversized SDL_CreateRGBSurfaceWithFormat allocation. Left/top
@@ -533,6 +538,7 @@ int snapshotHandleFocusAtEvent(Display *display, const SDL_Event *event)
     }
 
     Window target = getContainingWindow(SCREEN_WINDOW, rootX, rootY);
+
     /* Reject SCREEN_WINDOW because getContainingWindow falls back to the
      * starting window when no child contains the point, which would shift X
      * focus to the synthetic root. Reject None for the obvious reason.

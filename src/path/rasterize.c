@@ -1,4 +1,5 @@
-/* Active-edge span rasterization
+/*
+ * Active-edge span rasterization
  *
  * Copyright 2026 libx11-compat contributors
  * SPDX-License-Identifier: MIT
@@ -48,7 +49,8 @@ static Bool appendSpan(PathSpanList *list, int y, int xStart, int xEnd)
 }
 
 /* Convert a crossing to a pixel column clamped to [lo, hi + 1], so hostile
- * coordinates cannot overflow int and spans stay inside the clip. */
+ * coordinates cannot overflow int and spans stay inside the clip.
+ */
 static int crossingColumn(double x, int lo, int hi)
 {
     double c = ceil(x);

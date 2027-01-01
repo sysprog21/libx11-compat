@@ -23,6 +23,7 @@
 
 #ifndef _XLIBCONF_H_
 #define _XLIBCONF_H_
+
 /* This header file exports defines necessary to correctly use Xlibint.h both
  * inside Xlib and by external libraries such as extensions.
  */

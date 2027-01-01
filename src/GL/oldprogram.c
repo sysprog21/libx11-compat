@@ -282,6 +282,7 @@ void APIENTRY_GL4ES gl4es_glDeleteProgramsARB(GLsizei n, const GLuint *programs)
         k = kh_get(oldprograms, oldprograms, id);
         if (k != kh_end(oldprograms)) {
             oldprogram_t *old = kh_value(oldprograms, k);
+
             // drop the binding if this program is currently in use, else the
             // stale pointer/ids would reference freed memory later
             if (glstate->glsl->vtx_prog == old) {
@@ -784,6 +785,7 @@ void APIENTRY_GL4ES gl4es_glGetProgramivARB(GLenum target,
     case GL_MAX_PROGRAM_NATIVE_TEX_INDIRECTIONS_ARB:
         *params = 8;
         break;
+
     /* // bounded program stats... case GL_PROGRAM_NATIVE_INSTRUCTIONS_ARB: case
      * GL_PROGRAM_INSTRUCTIONS_ARB: case GL_PROGRAM_NATIVE_TEMPORARIES_ARB: case
      * GL_PROGRAM_TEMPORARIES_ARB: case GL_PROGRAM_NATIVE_PARAMETERS_ARB: case

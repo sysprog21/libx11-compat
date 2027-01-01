@@ -853,7 +853,8 @@ char *preproc(const char *code,
                                      // so just write through the line
                 } /* else {
                      status = 399; // No fallback...
-                 }*/
+                 }
+                 */
                 break;
             case 720:
                 if (tok.type == TK_SPACE || tok.type == TK_TEXT) {

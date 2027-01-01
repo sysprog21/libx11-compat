@@ -747,6 +747,7 @@ void draw_renderlist(renderlist_t *list)
         glstate->texgenedsz[A] = len;                             \
     }                                                             \
     use_texgen[A] = 1
+
         // cannot use list->maxtex because some TMU can be using TexGen or point
         // sprites...
         if (hardext.esversion == 1) {

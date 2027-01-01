@@ -103,6 +103,7 @@ GLfloat *gen_stipple_tex_coords(GLfloat *vert,
     else
         stride /= sizeof(GLfloat);
     int texstride = noalloctex ? stride : 4;
+
     // projected coordinates here, and transform to screen pixel using viewport
     // because projected coordinates are from -1. to +1., w and h are to be
     // divided by 2...

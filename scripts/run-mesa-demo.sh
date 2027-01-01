@@ -37,9 +37,9 @@ demo="$out/mesa-demos/$name"
     exit 1
 }
 
-# The demo statically links the in-tree gl4es loader (src/GL), so desktop GL runs
-# through gl4es -> ANGLE -> Metal with no Mesa. The provider is ANGLE's libEGL,
-# with libGLESv2 on the loader path.
+# The demo statically links the in-tree gl4es loader (src/GL), so desktop GL
+# runs through gl4es -> ANGLE -> Metal with no Mesa. The provider is ANGLE's
+# libEGL, with libGLESv2 on the loader path.
 angle="$out/angle"
 export LIBX11_COMPAT_EGL="${LIBX11_COMPAT_EGL:-$angle/libEGL.dylib}"
 export GLX_EXTRA_LIBS="$angle"

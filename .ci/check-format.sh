@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 
-# Verify clang-format-20 conformance for tracked C/H files under
-# include/, src/, and tests/. Examples are excluded because
-# examples/x11perf/ ships verbatim from xorg and intentionally keeps
-# upstream style. include/X11/Xpoll.h is excluded for the same reason:
-# it is a resolved copy of xorgproto's Xpoll.h and keeps upstream style.
+# Verify clang-format-20 conformance for tracked C/H files under include/, src/,
+# and tests/. Examples are excluded because examples/x11perf/ ships verbatim
+# from xorg and intentionally keeps upstream style. include/X11/Xpoll.h is
+# excluded for the same reason: it is a resolved copy of xorgproto's Xpoll.h and
+# keeps upstream style.
 #
-# clang-format-20 is required: older releases produce different output
-# for the .clang-format style used in this tree.
+# clang-format-20 is required: older releases produce different output for the
+# .clang-format style used in this tree.
 
 set -e -u -o pipefail
 

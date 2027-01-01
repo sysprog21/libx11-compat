@@ -91,6 +91,7 @@ void rebind_real_buff_arrays(int old_buffer, int new_buffer)
     for (int j = 0; j < hardext.maxvattrib; j++) {
         if (glstate->vao->vertexattrib[j].real_buffer == old_buffer) {
             glstate->vao->vertexattrib[j].real_buffer = new_buffer;
+
             /* if(!new_buffer) glstate->vao->vertexattrib[j].real_pointer = 0;
              */
         }
@@ -242,6 +243,7 @@ void APIENTRY_GL4ES gl4es_glBufferData(GLenum target,
         vertexattrib_t *v = &glstate->vao->vertexattrib[i];
         if (v->buffer == buff) {
             v->real_buffer = v->buffer->real_buffer;
+
             // do not update real_pointer, as it's the relative start in the
             // buffer
         }
@@ -308,6 +310,7 @@ void APIENTRY_GL4ES gl4es_glNamedBufferData(GLuint buffer,
         vertexattrib_t *v = &glstate->vao->vertexattrib[i];
         if (v->buffer == buff) {
             v->real_buffer = v->buffer->real_buffer;
+
             // do not update real_pointer, as it's the relative start in the
             // buffer
         }
@@ -815,6 +818,7 @@ void APIENTRY_GL4ES gl4es_glCopyBufferSubData(GLenum readTarget,
     DBG(printf("glCopyBufferSubData(%s, %s, %p, %p, %zd)\n",
                PrintEnum(readTarget), PrintEnum(writeTarget),
                (void *) readOffset, (void *) writeOffset, size);)
+
     // TODO: Add GL_COPY_READ_BUFFER and GL_COPY_WRITE_BUFFER (and
     // GL_QUERY_BUFFER?)
     glbuffer_t *readbuff = getbuffer_buffer(readTarget);

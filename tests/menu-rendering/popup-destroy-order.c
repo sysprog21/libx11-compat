@@ -1,4 +1,5 @@
-/* Lifecycle guard: destroying the parent of a live SDL3 xdg_popup must unmap
+/*
+ * Lifecycle guard: destroying the parent of a live SDL3 xdg_popup must unmap
  * the popup through the normal path before tearing down native surfaces. Map a
  * main window, map an override-redirect popup anchored inside it, then
  * XDestroyWindow the parent FIRST while the popup is still realized. SDL owns

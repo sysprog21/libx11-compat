@@ -1332,6 +1332,7 @@ void realize_glenv(int ispoint,
         for (int i = 0; i < glstate->fpe_bound_changed; i++) {
             glstate->fpe_state->texture[i].texformat = 0;
             glstate->fpe_state->texture[i].texadjust = 0;
+
             // disable texture unit, in that case (binded texture iconsts not
             // valid)
             glstate->fpe_state->texture[i].textype = 0;
@@ -1511,6 +1512,7 @@ void realize_glenv(int ispoint,
                                    GL_TRUE, invmat);
             }
         }
+
         // Normal matrix (mat3 version of
         // transpose(inverse(gl_ModelViewMatrix)))
         if (glprogram->builtin_matrix[MAT_N] != -1 ||
@@ -2039,6 +2041,7 @@ void realize_blitenv(int alpha)
             ((alpha) ? glstate->blit->program_alpha : glstate->blit->program);
         gles_glUseProgram(glstate->gleshard->program);
     }
+
     /* GLES 2 implementations may reject client-side vertex arrays. Keep the
      * internal blit geometry in a real buffer and track it in the hardware
      * cache so the next application draw restores its own attribute bindings.

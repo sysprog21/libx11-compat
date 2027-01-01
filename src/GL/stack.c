@@ -116,6 +116,7 @@ void APIENTRY_GL4ES gl4es_glPushAttrib(GLbitfield mask)
         cur->point_smooth = gl4es_glIsEnabled(GL_POINT_SMOOTH);
         // TODO: GL_POLYGON_OFFSET_LINE
         cur->polygon_offset_fill = gl4es_glIsEnabled(GL_POLYGON_OFFSET_FILL);
+
         // TODO: GL_POLYGON_OFFSET_POINT TODO: GL_POLYGON_SMOOTH TODO:
         // GL_POLYGON_STIPPLE
         cur->sample_alpha_to_coverage =
@@ -230,6 +231,7 @@ void APIENTRY_GL4ES gl4es_glPushAttrib(GLbitfield mask)
         int i;
         for (i = 0; i < 8; i++)
             gl4es_glGetFloatv(pixel_name[i], &cur->pixel_scale_bias[i]);
+
         // TODO: GL_DEPTH_BIAS & GL_DEPTH_SCALE (probably difficult) TODO:
         // GL_INDEX_OFFEST & GL_INDEX_SHIFT TODO: GL_MAP_COLOR & GL_MAP_STENCIL
         // (probably difficult too)
@@ -454,6 +456,7 @@ void APIENTRY_GL4ES gl4es_glPopAttrib(void)
         enable_disable(GL_POINT_SMOOTH, cur->point_smooth);
         // TODO: GL_POLYGON_OFFSET_LINE
         enable_disable(GL_POLYGON_OFFSET_FILL, cur->polygon_offset_fill);
+
         // TODO: GL_POLYGON_OFFSET_POINT TODO: GL_POLYGON_SMOOTH TODO:
         // GL_POLYGON_STIPPLE
         enable_disable(GL_SAMPLE_ALPHA_TO_COVERAGE,
@@ -512,6 +515,7 @@ void APIENTRY_GL4ES gl4es_glPopAttrib(void)
         int i;
         int j = 0;
         int old_matrixmode = glstate->matrix_mode;
+
         // Light position / direction is transformed. So load identity in
         // modelview to restore correct stuff
         int identity = is_identity(getMVMat());
@@ -651,6 +655,7 @@ void APIENTRY_GL4ES gl4es_glPopAttrib(void)
         int i;
         for (i = 0; i < 8; i++)
             gl4es_glPixelTransferf(pixel_name[i], cur->pixel_scale_bias[i]);
+
         // TODO: GL_DEPTH_BIAS & GL_DEPTH_SCALE (probably difficult) TODO:
         // GL_INDEX_OFFEST & GL_INDEX_SHIFT TODO: GL_MAP_COLOR & GL_MAP_STENCIL
         // (probably difficult too)

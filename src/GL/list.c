@@ -174,6 +174,7 @@ bool islistscompatible_renderlist(renderlist_t *a, renderlist_t *b)
     // same for post_normal
     if (a->post_normal && b->normal == NULL)
         return false;
+
     // check instanceCount (maybe it would be better to just check if both are
     // == 1)
     if (a->instanceCount != b->instanceCount)

@@ -28,8 +28,8 @@ static void *waitForEvent(void *opaque)
     return NULL;
 }
 
-/* Wait until the connection reports the expected number of blocked waiters.
- * The started flag alone only proves a thread entered waitForEvent, not that it
+/* Wait until the connection reports the expected number of blocked waiters. The
+ * started flag alone only proves a thread entered waitForEvent, not that it
  * reached the blocking call, so a sleep here would be a timing guess.
  */
 static void waitForWaiters(xcb_connection_t *connection, unsigned int expected)

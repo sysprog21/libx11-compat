@@ -9,8 +9,8 @@
 # GitLab turns CI away at times (429, 503), so gl.h has mirrors; its digest is
 # what makes any of them safe, and has to change along with mesa-pin.txt.
 #
-# glx.h is deliberately NOT fetched: that one is our own hand-trimmed API contract
-# (include/GL/glx.h), coupled to src/glx.c and tests/api-symbols.txt.
+# glx.h is deliberately NOT fetched: that one is our own hand-trimmed API
+# contract (include/GL/glx.h), coupled to src/glx.c and tests/api-symbols.txt.
 #
 # Usage: fetch-gl-headers.sh <destdir> <gl.h|glext.h|glxext.h>
 # Writes <destdir>/GL/<name>.
@@ -53,6 +53,7 @@ esac
 
 out="$dest/GL/$name"
 mkdir -p "$dest/GL"
+
 # Fetch to a same-directory temp then rename: an atomic replace, and a failed or
 # partial fetch never leaves a half-written header a later build treats as good.
 tmp=$(mktemp "$dest/GL/.gl.XXXXXX")

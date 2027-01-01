@@ -42,12 +42,14 @@ void runOnMainThread(void (*fn)(void *), void *arg);
  */
 Bool mainDispatchOwnsEventType(Uint32 eventType);
 void mainDispatchHandleEvent(SDL_Event *event);
+
 /* Complete a queued MAIN_DISPATCH command without running its thunk, dropping
  * the op. convertEvent calls this when a non-main drainer cannot re-queue the
  * event, so the blocked worker unblocks (with a failure rc) instead of hanging
  * forever.
  */
 void mainDispatchDropCmd(SDL_Event *event);
+
 /* Run any commands parked while a display-lock handoff was pending, now that it
  * may have cleared. Called from the main-thread SDL drain so a handoff clearing
  * with no new MAIN_DISPATCH event still flushes them. No-op off the main

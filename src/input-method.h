@@ -100,8 +100,10 @@ static const XIMStyles supportedStyles = {
 /* Queue the text of event, for the method it belongs to, for the lookup that
  * names its id. A transient commit is one the converter means to consume
  * itself, once the preedit callback has run: it takes no room from the commits
- * that wait for the client. Returns 0 when no method takes the text, or when
- * the commit did not survive its callback. Takes ownership of text.
+ * that wait for the client.
+ *
+ * Returns 0 when no method takes the text, or when the commit did not survive
+ * its callback. Takes ownership of text.
  */
 unsigned long inputMethodCommitText(char *text,
                                     const SDL_Event *event,

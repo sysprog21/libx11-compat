@@ -1580,8 +1580,8 @@ static Bool discardedSince(Display *display, unsigned int count)
     return discarded;
 }
 
-/* The X events the SDL event being converted makes after the one it returns,
- * in the order the client must read them. Filled by a converter after its last
+/* The X events the SDL event being converted makes after the one it returns, in
+ * the order the client must read them. Filled by a converter after its last
  * callback, emptied by the retrieval path before it converts the next SDL
  * event. The press of a typed commit is returned and its release follows here,
  * so every retrieval path reads one conversion in order. Per reading thread:
@@ -1604,8 +1604,8 @@ static Bool followingSlotIsFree(void)
     return False;
 }
 
-/** Queue an event the converter makes after the one it returns. It is
- * addressed here, to the display that owns its window, as a converted event is.
+/** Queue an event the converter makes after the one it returns. It is addressed
+ * here, to the display that owns its window, as a converted event is.
  */
 static void queueFollowingEvent(Display *display, const XEvent *event)
 {
@@ -3262,14 +3262,14 @@ static long motionMaskForButtonState(unsigned int buttonState)
 
 /* An Alt chord on a text key (Option-f on macOS) reaches the shim as a keydown
  * with KMOD_ALT, and the platform also commits the composed character as
- * SDL_TEXTINPUT for the same press. Which of the two the client gets depends
- * on the side of the Option key:
+ * SDL_TEXTINPUT for the same press. Which of the two the client gets depends on
+ * the side of the Option key:
  *
- *  - An Option key that composes (the default, as XQuartz's Mode_switch): the
+ * - An Option key that composes (the default, as XQuartz's Mode_switch): the
  *    commit wins. Many layouts type ordinary characters on the Option layer
  *    (German Option-L is "@", Option-5 and Option-6 are "[" and "]"), so the
  *    keydown is dropped and the client gets the composed text with no Mod1Mask.
- *  - An Option key set as Meta (libx11CompatSetOptionAsMeta or the variable
+ * - An Option key set as Meta (libx11CompatSetOptionAsMeta or the variable
  *    LIBX11_COMPAT_OPTION_AS_META): the chord wins. The keydown carries
  *    Mod1Mask and the commit for the same press is dropped, which this flag
  *    does. It is set when the chord is delivered, consumed by the next
@@ -3326,7 +3326,8 @@ static Bool optionKeyActsAsMeta(SDL_Keymod modifiers)
 /* What a search of an event list for the commit of a keydown found. */
 typedef enum {
     COMMIT_FOUND, /* the platform owns the press: a text commit or a non-empty
-                     composition came before any key transition */
+                     composition came before any key transition
+                     */
     KEY_FIRST,    /* a key transition came first and owns any text behind it */
     UNDECIDED     /* neither: the list holds no key or text event */
 } CommitSearch;
@@ -3452,8 +3453,8 @@ static void clearTransientCommitState(void)
  * repeat leaves it as it is, and the keyup of a marked key is dropped and
  * clears it.
  *
- * Any client thread that reads events converts keys, so the slots are atomic:
- * a release is taken once. That does not order two threads that split one key
+ * Any client thread that reads events converts keys, so the slots are atomic: a
+ * release is taken once. That does not order two threads that split one key
  * between them. When the release is converted before its press, it is delivered
  * and the slot stays set until the next event of the key. A client that reads
  * keys on several threads has no order between them on X11 either.
@@ -3490,8 +3491,7 @@ static char singleAsciiChar(const char *text)
 }
 
 /* The keycode and state of the key that types @c on this layer's keymap:
- * ShiftMask when the character is on the shifted level. False when no key
- * does.
+ * ShiftMask when the character is on the shifted level. False when no key does.
  */
 static Bool keyThatTypesAscii(Display *display,
                               char c,
@@ -3736,10 +3736,10 @@ void libx11CompatInjectMouse(int kind, int x, int y, int button)
 #endif
 
 /* True for a text key that host text input made text for: the focused input
- * method owns it, the client gets its text from the commit and never the key.
- * A key with Ctrl, Alt or Cmd held is a shortcut and goes to the client as
- * typed. The text input state the key was generated under is the state now,
- * because it changes only while no keydown waits.
+ * method owns it, the client gets its text from the commit and never the key. A
+ * key with Ctrl, Alt or Cmd held is a shortcut and goes to the client as typed.
+ * The text input state the key was generated under is the state now, because it
+ * changes only while no keydown waits.
  *
  * This relies on the host: while text input runs on a window, SDL sends an
  * SDL_TEXTINPUT for every plain text key typed in it. A host that reports text
@@ -3832,6 +3832,7 @@ static Bool shouldSuppressIMTextKeydown(const SDL_Event *event,
         textKey = True;
         break;
     }
+
     /* Alt without Ctrl or Cmd on a text key that the platform also commits as
      * text. An Option key set as Meta keeps the chord: the KeyPress carries
      * Mod1Mask and the commit for the same press is the duplicate. Any other
@@ -4343,10 +4344,10 @@ static Bool routeKeyEvent(Display *display,
 
     int pointerX = 0, pointerY = 0;
 
-    /* Injected/replay coordinates are already X11 physical pixels; only
-     * real SDL_GetMouseState points need scaling. Mirrors the
-     * button/motion/wheel synthetic handling; scaling twice would double
-     * the reported x/y on a promoted Retina window.
+    /* Injected/replay coordinates are already X11 physical pixels; only real
+     * SDL_GetMouseState points need scaling. Mirrors the button/motion/wheel
+     * synthetic handling; scaling twice would double the reported x/y on a
+     * promoted Retina window.
      */
     if (!replayTargetReadPointer(&pointerX, &pointerY)) {
         SDL_GetMouseState(&pointerX, &pointerY);
@@ -4394,8 +4395,8 @@ static Bool routeKeyEvent(Display *display,
     return True;
 }
 
-/* The key press and release that type a one-character ASCII commit, and
- * whether each found a window to go to.
+/* The key press and release that type a one-character ASCII commit, and whether
+ * each found a window to go to.
  */
 typedef struct {
     XEvent press;
@@ -4405,8 +4406,8 @@ typedef struct {
 } AsciiCommitKeys;
 
 /** Route the press and the release of a commit's keys like raw keys: by grab,
- * focus and the child under the pointer. The press by KeyPressMask, the
- * release as a raw release is, by KeyReleaseMask.
+ * focus and the child under the pointer. The press by KeyPressMask, the release
+ * as a raw release is, by KeyReleaseMask.
  */
 static void routeAsciiCommitKeys(Display *display,
                                  const SDL_Event *textEvent,
@@ -4421,11 +4422,13 @@ static void routeAsciiCommitKeys(Display *display,
                                         windowId, timeMs, &window);
 }
 
-/** Build the key press and release that type c on this layer's keymap, and
- * route them now, before the commit's preedit callback runs: that callback may
- * move focus on, and the client must get the keys in the window the text was
- * typed in. Returns False when no key types c: the commit then goes out in the
- * commit form.
+/* Build the key press and release that type c on this layer's keymap, and route
+ * them now, before the commit's preedit callback runs: that callback may move
+ * focus on, and the client must get the keys in the window the text was typed
+ * in.
+ *
+ * Returns False when no key types c: the commit then goes out in the commit
+ * form.
  */
 static Bool prepareAsciiCommitKeys(Display *display,
                                    const SDL_Event *textEvent,
@@ -4472,9 +4475,10 @@ static Bool asciiCommitWindowGone(const AsciiCommitKeys *keys)
  * hands back a key it does not take. The text is read from the keymap, so the
  * commit id is consumed. The press is the event the converter returns and the
  * release follows it, so every retrieval path reads them in the order typed.
- * Keys routed to a window the callback destroyed are routed again. Returns
- * False when no window takes the press: the commit is then still there to go
- * out in the commit form, which always finds a window.
+ * Keys routed to a window the callback destroyed are routed again.
+ *
+ * Returns False when no window takes the press: the commit is then still there
+ * to go out in the commit form, which always finds a window.
  */
 static Bool finishAsciiCommitKeys(Display *display,
                                   const SDL_Event *textEvent,
@@ -5226,9 +5230,9 @@ Bool makeInjectedKeyEvent(SDL_Event *event,
     return True;
 }
 
-/** True for the event makeInjectedKeyEvent made. The type is checked as well
- * as the code: a client that also uses SDL and posts a user event of its own
- * with this code must not become a key.
+/** True for the event makeInjectedKeyEvent made. The type is checked as well as
+ * the code: a client that also uses SDL and posts a user event of its own with
+ * this code must not become a key.
  */
 static Bool isInjectedKeyEvent(const SDL_Event *event)
 {
@@ -5239,7 +5243,9 @@ static Bool isInjectedKeyEvent(const SDL_Event *event)
 /** Make the key press or release an XTest client injected, routed like a host
  * key. The event never passes the host key rules (input method ownership,
  * release marks, Return under a preedit): no host input method saw it, so the
- * client gets it as typed. Returns False when no window takes it.
+ * client gets it as typed.
+ *
+ * Returns False when no window takes it.
  */
 static Bool convertInjectedKeyEvent(Display *display,
                                     const SDL_Event *sdlEvent,
@@ -5403,10 +5409,11 @@ static int convertSdlEvent(Display *display,
 #endif
         if (inputMethodTakesKeydown(sdlEvent, behind, behindCount))
             return -1;
-        /* The key proves its window holds the host keyboard focus even when
-         * SDL sent no focus event for it, so a context still waiting for text
-         * input starts it now. This key was decided before the start and is
-         * delivered as typed.
+
+        /* The key proves its window holds the host keyboard focus even when SDL
+         * sent no focus event for it, so a context still waiting for text input
+         * starts it now. This key was decided before the start and is delivered
+         * as typed.
          */
         inputMethodStartTextInputOnKey(sdlEvent->key.windowID);
         type = KeyPress;

@@ -34,8 +34,8 @@ static int width32(Display *d, XftFont *f, FcChar32 cp)
 
 /* Pure advance of one glyph. XftTextExtents32 reports SDL_ttf's string width,
  * which also counts ink overhang before the first glyph and after the last, so
- * sandwich the glyph between spaces (which have none) and subtract the width
- * of two bare spaces.
+ * sandwich the glyph between spaces (which have none) and subtract the width of
+ * two bare spaces.
  */
 static int advance32(Display *d, XftFont *f, FcChar32 cp)
 {
@@ -47,9 +47,10 @@ static int advance32(Display *d, XftFont *f, FcChar32 cp)
 }
 
 #ifdef HAVE_FT
-/* Independent reference: face->size->metrics.max_advance for file at size,
- * via a separately dlopen'd libfreetype. Returns -1 when FreeType is absent at
- * run time.
+/* Independent reference: face->size->metrics.max_advance for file at size, via
+ * a separately dlopen'd libfreetype.
+ *
+ * Returns -1 when FreeType is absent at run time.
  */
 static int reference_max_advance(const char *path, int size)
 {
@@ -124,8 +125,9 @@ static int check_width(Display *d,
     return 1;
 }
 
-/* The two standalone TrueType signatures have the same table directory.
- * Make a temporary legacy Apple face from the proportional system font. */
+/* The two standalone TrueType signatures have the same table directory. Make a
+ * temporary legacy Apple face from the proportional system font.
+ */
 static int test_apple_signature(Display *d, const char *path)
 {
     FILE *input = fopen(path, "rb");
@@ -173,9 +175,9 @@ static int test_exactness(Display *d, const char *name)
     CHECK(compatFontMaxAdvance(NULL, "/nonexistent", 12) == 0);
     int require_freetype = getenv("LIBX11_COMPAT_REQUIRE_FREETYPE") != NULL;
 #ifdef HAVE_FT
-    /* The in-tree fontconfig does not resolve files, so probe well-known
-     * host paths and open the first one explicitly: the selected path is then
-     * known and can be checked against an independent FreeType measurement.
+    /* The in-tree fontconfig does not resolve files, so probe well-known host
+     * paths and open the first one explicitly: the selected path is then known
+     * and can be checked against an independent FreeType measurement.
      */
     static const char *const candidates[] = {
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -239,9 +241,10 @@ static int test_font(Display *d, const char *name)
     CHECK(width32(d, f, 'W') <= f->max_advance_width);
 
     /* A text extent is not a single-glyph advance: shaping can insert glyphs
-     * (for example, a dotted circle before a standalone combining mark).
-     * The face-wide assertion is therefore the independent FreeType metrics
-     * comparison in test_exactness, not a bound on every shaped string. */
+     * (for example, a dotted circle before a standalone combining mark). The
+     * face-wide assertion is therefore the independent FreeType metrics
+     * comparison in test_exactness, not a bound on every shaped string.
+     */
 
     /* Invalid UCS-4 must not wrap or produce malformed UTF-8: each behaves as
      * the U+FFFD replacement, and never crashes.
@@ -253,7 +256,8 @@ static int test_font(Display *d, const char *name)
     CHECK(width32(d, f, 0xffffffffu) == repl);
 
     /* Glyph 0 / U+0000 is .notdef: it must draw the missing-glyph form, not
-     * truncate the string to nothing. */
+     * truncate the string to nothing.
+     */
     CHECK(repl > 0);
     CHECK(width32(d, f, 0) == repl);
     FT_UInt g0 = 0;
@@ -297,8 +301,9 @@ static int test_clamp(void)
     return 0;
 }
 
-/* Family fallback clamps to 6..72 pixels; its face metric must be measured
- * at the same size as the TTF_Font, even when the requested size differs. */
+/* Family fallback clamps to 6..72 pixels; its face metric must be measured at
+ * the same size as the TTF_Font, even when the requested size differs.
+ */
 static int test_fallback_size(Display *d)
 {
     const int requested[] = {1, 6, 72, 100};

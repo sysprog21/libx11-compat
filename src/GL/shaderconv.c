@@ -833,6 +833,7 @@ char *ConvertShader(const char *pEntry, int isVertex, shaderconv_need_t *need)
         if (strstr(Tmp, "ftransform(")) {
             Tmp = gl4es_inplace_insert(gl4es_getline(Tmp, headline),
                                        gl4es_ftransformSource, Tmp, &tmpsize);
+
             // don't increment headline count, as all variying and attributes
             // should be created before
         }
@@ -1011,6 +1012,7 @@ char *ConvertShader(const char *pEntry, int isVertex, shaderconv_need_t *need)
                                        gl4es_transpose, Tmp, &tmpsize);
             Tmp = gl4es_inplace_replace(Tmp, &tmpsize, "transpose",
                                         "gl4es_transpose");
+
             // don't increment headline count, as all variying and attributes
             // should be created before
         }
@@ -1018,6 +1020,7 @@ char *ConvertShader(const char *pEntry, int isVertex, shaderconv_need_t *need)
         {
             // first check number of texture matrices used
             int ntex = -1;
+
             // Try to determine max Texture matrice used, for each transposed
             // inverse or regular...
             for (int i = 0; i < 4; ++i) {
@@ -1108,6 +1111,7 @@ char *ConvertShader(const char *pEntry, int isVertex, shaderconv_need_t *need)
             }
         }
     }
+
     // Handling of gl_LightSource[x].halfVector =>
     // normalize(gl_LightSource[x].position - gl_Vertex), but what if in the
     // FragShader ? cleaning up the "centroid" keyword...

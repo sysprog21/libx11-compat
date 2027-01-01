@@ -1,4 +1,5 @@
-/* Compare clipped, protocol-sized arcs against system Xlib.  Large ellipses
+/*
+ * Compare clipped, protocol-sized arcs against system Xlib. Large ellipses
  * cross a small drawable so arithmetic and clipping are exercised without a
  * large backing pixmap. Each line hashes every output pixel for one case.
  */
@@ -68,8 +69,10 @@ int main(void)
                                         XSetFunction(d, gc, GXxor);
                                         XSetPlaneMask(d, gc, 0x00ff00);
                                     }
-                                    /* Exercise Xlib's signed and unsigned
-                                     * wire conversions on each backend. */
+
+                                    /* Exercise Xlib's signed and unsigned wire
+                                     * conversions on each backend.
+                                     */
                                     int extra = rop ? 65536 : 0;
                                     XFillArc(
                                         d, p, gc,

@@ -1,4 +1,5 @@
-/* A real Motif drop-down menu must appear anchored under its menu-bar item, not
+/*
+ * A real Motif drop-down menu must appear anchored under its menu-bar item, not
  * as a free-standing window. This builds an actual XmMenuBar with an
  * XmPulldownMenu (the "File" menu), posts it programmatically, and lets the
  * XmMenuShell map. Run under WAYLAND_DEBUG: the posted menu shell must be an

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Generate the .set alias assembly that mints the public desktop gl* symbols from
-# gl4es's gl4es_gl* internals.
+# Generate the .set alias assembly that mints the public desktop gl* symbols
+# from gl4es's gl4es_gl* internals.
 #
 # gl4es names every entry point gl4es_glFoo internally; the public glFoo is an
 # alias onto it. clang/Mach-O has no __attribute__((alias)), so we emit a tiny
@@ -11,12 +11,12 @@
 #
 # glX* are excluded: those stay with libx11-compat, not gl4es.
 #
-# Works for both toolchains: Mach-O nm prefixes symbols with a leading underscore
-# (_gl4es_glFoo, the Darwin/ANGLE path), GNU/ELF nm does not (gl4es_glFoo, the
-# Linux/Mesa path). The match tolerates an optional underscore and carries
-# whichever spelling nm used straight into the .set, so the alias name matches the
-# object's symbol on either. Finding no gl4es_gl* at all is still a hard error,
-# not an empty, silently-useless alias file.
+# Works for both toolchains: Mach-O nm prefixes symbols with a leading
+# underscore (_gl4es_glFoo, the Darwin/ANGLE path), GNU/ELF nm does not
+# (gl4es_glFoo, the Linux/Mesa path). The match tolerates an optional underscore
+# and carries whichever spelling nm used straight into the .set, so the alias
+# name matches the object's symbol on either. Finding no gl4es_gl* at all is
+# still a hard error, not an empty, silently-useless alias file.
 #
 # Reads the gl4es object files given as arguments and writes the assembly to
 # stdout (the makefile redirects it to the target).
@@ -34,11 +34,11 @@ set -eu
 syms=$(nm "$@")
 
 # nm lists defined text symbols as " T name" (name is _gl4es_glFoo on Mach-O,
-# gl4es_glFoo on ELF). Keep the gl4es_gl* ones, derive the public name by dropping
-# only the gl4es_ (so the leading underscore, if any, is preserved), skip glX*,
-# and emit the alias. LC_ALL=C so the sort order (hence the baked-in bytes) is
-# stable across locales; sort -u because a symbol can appear in more than one
-# object.
+# gl4es_glFoo on ELF). Keep the gl4es_gl* ones, derive the public name by
+# dropping only the gl4es_ (so the leading underscore, if any, is preserved),
+# skip glX*, and emit the alias. LC_ALL=C so the sort order (hence the baked-in
+# bytes) is stable across locales; sort -u because a symbol can appear in more
+# than one object.
 aliases=$(printf '%s\n' "$syms" | awk '
     / T _?gl4es_gl[A-Za-z0-9]+$/ {
         pub = $3

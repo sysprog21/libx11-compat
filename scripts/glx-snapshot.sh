@@ -1,6 +1,6 @@
 #!/bin/sh
-# Headless one-shot render of a GLX client through libx11-compat: drive the replay
-# engine to wait, snapshot the composited window, and close.
+# Headless one-shot render of a GLX client through libx11-compat: drive the
+# replay engine to wait, snapshot the composited window, and close.
 #
 # Provider-agnostic: the caller selects the GL/EGL provider by exporting
 # LIBX11_COMPAT_EGL (and EGL_PLATFORM if the provider needs it, e.g. surfaceless
@@ -8,8 +8,8 @@
 # adds build/ to the loader path, the headless SDL driver, the replay, and a
 # watchdog. On Linux it runs under Xvfb when there is no DISPLAY.
 #
-# Usage: glx-snapshot.sh <binary> <out.png>
-# Env:   GLX_EXTRA_LIBS extra colon-separated loader dirs (e.g. ANGLE, Motif libs)
+# Usage: glx-snapshot.sh <binary> <out.png> Env: GLX_EXTRA_LIBS extra
+# colon-separated loader dirs (e.g. ANGLE, Motif libs)
 #        GLX_SNAPSHOT_SECONDS watchdog ceiling in seconds (default 14)
 #        GLX_SNAPSHOT_EXIT_KEYCODE key the demo handles as a clean exit
 #        GLX_SNAPSHOT_RENDERER_PATTERN extended regex required in the demo log
@@ -57,9 +57,10 @@ esac
 
 # Wait this long (replay-engine milliseconds) before snapshotting, to let the
 # first frame render and composite. Configurable because a heavier client on a
-# slow/loaded host (Motif GLw + gl4es first-frame shader compile under llvmpipe on
-# a shared CI runner) can take longer than a bare demo to paint its first frame;
-# an under-delay reads back a blank window. Default suits the light mesa demos.
+# slow/loaded host (Motif GLw + gl4es first-frame shader compile under llvmpipe
+# on a shared CI runner) can take longer than a bare demo to paint its first
+# frame; an under-delay reads back a blank window. Default suits the light mesa
+# demos.
 delay_ms=${GLX_SNAPSHOT_DELAY_MS:-1800}
 
 # Both are fed to shell arithmetic below, so a non-integer (a typo, or stray
@@ -90,10 +91,11 @@ esac
 
 # The watchdog below (seconds) kills the demo after this many seconds. It must
 # outlast the snapshot delay plus the trailing "delay 200" and some processing
-# margin, or the process dies before the replay ever reaches the snapshot command
-# and the run fails with an empty output for no obvious reason. Raise the watchdog
-# floor from the delay so widening GLX_SNAPSHOT_DELAY_MS alone cannot foot-gun a
-# premature kill; an explicit GLX_SNAPSHOT_SECONDS still wins when it is larger.
+# margin, or the process dies before the replay ever reaches the snapshot
+# command and the run fails with an empty output for no obvious reason. Raise
+# the watchdog floor from the delay so widening GLX_SNAPSHOT_DELAY_MS alone
+# cannot foot-gun a premature kill; an explicit GLX_SNAPSHOT_SECONDS still wins
+# when it is larger.
 min_seconds=$(((delay_ms + 200) / 1000 + 5))
 [ "$seconds" -ge "$min_seconds" ] || seconds=$min_seconds
 

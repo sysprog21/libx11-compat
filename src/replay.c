@@ -378,6 +378,7 @@ static void runScript(const char *path)
                     cursor++;
                 if (*cursor == '\0')
                     break;
+
                 /* Allow `failure-marker=` to appear at any position, including
                  * before any numeric field. Without this, forms like
                  *   wait-converge failure-marker=foo
@@ -411,6 +412,7 @@ static void runScript(const char *path)
                 fields[idx] = parsed;
                 cursor = endp;
             }
+
             /* The promise in the leading comment is "reject trailing garbage";
              * without this post-loop check `wait-converge 200 2 50 200
              * 15000xyz` silently parses as 15000 and ignores the suffix. Skip
@@ -467,6 +469,7 @@ static void runScript(const char *path)
                 if (failurePath)
                     writeWaitConvergeFailure(failurePath, lineno, "timeout");
             }
+
             /* Do not break the script on timeout/divergence (rc <= 0). The
              * runner's expanded replay puts a state-snapshot line immediately
              * after every wait-converge and blocks waiting for the JSON marker.
@@ -538,6 +541,7 @@ static void *replayThread(void *unused)
 {
     (void) unused;
     LOG("replay: thread started, path=%s\n", replayPath);
+
     /* Brief settle delay so XMapWindow's host realization and the first
      * SDL_PumpEvents have finished before the script starts injecting.
      */

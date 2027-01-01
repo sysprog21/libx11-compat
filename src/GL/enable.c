@@ -205,6 +205,7 @@ static void proxy_glEnable(GLenum cap,
 
         // Secondary color
         GOFPE(GL_COLOR_SUM, color_sum, glstate->fpe_state->colorsum = enable);
+
         // cannot use clientGO_proxyFPE here, has the ClientArray are really
         // enabled / disabled elsewhere in fact (inside glDraw or list_draw)
         clientGO(GL_SECONDARY_COLOR_ARRAY, vertexattrib[ATT_SECONDARY].enabled);

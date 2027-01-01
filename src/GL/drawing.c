@@ -465,6 +465,7 @@ static void glDrawElementsCommon(GLenum mode,
         }
         count = ilen;
     }
+
     // of course, GL_SELECT with shader will just not work if not using standard
     // transformation method... Instance count is ignored also
     if (glstate->render_mode == GL_SELECT) {
@@ -486,6 +487,7 @@ static void glDrawElementsCommon(GLenum mode,
 
             vertexattrib_t *p;
 #define GetP(A) (&glstate->vao->vertexattrib[A])
+
             // secondary color and color sizef != 4 are "intercepted" and draw
             // using a list, unless using ES>1.1
             client_state(ATT_COLOR, GL_COLOR_ARRAY, );
@@ -737,6 +739,7 @@ void APIENTRY_GL4ES gl4es_glDrawElements(GLenum mode,
                (glstate->vao->vertex) ? glstate->vao->vertex->data : NULL,
                (glstate->vao->elements) ? glstate->vao->elements->data : NULL,
                glstate->list.pending);)
+
     // TODO: split for count > 65535? special check for QUADS and TRIANGLES that
     // need multiple of 4 or 3 vertex...
     count = adjust_vertices(mode, count);
@@ -864,6 +867,7 @@ void APIENTRY_GL4ES gl4es_glDrawArrays(GLenum mode, GLint first, GLsizei count)
     DBG(printf("glDrawArrays(%s, %d, %d), list=%p pending=%d\n",
                PrintEnum(mode), first, count, glstate->list.active,
                glstate->list.pending);)
+
     // special check for QUADS and TRIANGLES that need multiple of 4 or 3
     // vertex...
     count = adjust_vertices(mode, count);

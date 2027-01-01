@@ -5,7 +5,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* UCSConvertCase and XConvertCase below are derived verbatim from libX11's
+/*
+ * UCSConvertCase and XConvertCase below are derived verbatim from libX11's
  * src/KeyBind.c (Unicode Data version 4.0.0, updated through UD 14.0 for the
  * Greek mapping tables). The original upstream code is:
  *

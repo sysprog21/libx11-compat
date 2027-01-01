@@ -112,6 +112,7 @@ static int exercise_match_refcount(Display *display, int screen)
         fprintf(stderr, "XftFontOpenPattern(match) failed\n");
         goto cleanup;
     }
+
     /* Both the caller-side match reference and the caller-side pattern
      * reference are destroyed before the font is closed. If refcounting
      * regressed, XftFontClose would free already-freed memory.
@@ -226,6 +227,7 @@ static int host_provides_cjk(Display *display)
         !FcPatternAddCharSet(pattern, FC_CHARSET, charset))
         goto cleanup;
     font = XftFontOpenPattern(display, pattern);
+
     /* XftFontOpenPattern only takes ownership of the pattern on success; on
      * failure the caller still owns it, so clear the local handle only once the
      * font opened to avoid leaking the pattern down the cleanup path.
@@ -275,6 +277,7 @@ static int exercise_mixed_charset(Display *display)
         fprintf(stderr, "mixed charset font missed ASCII glyph\n");
         goto cleanup;
     }
+
     /* When the host actually has a CJK font, the charset-aware fallback must
      * have selected one that covers the requested Han glyph. Where no CJK font
      * exists, XftFontOpenPattern still returns a usable base font and the glyph

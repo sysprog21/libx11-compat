@@ -336,6 +336,7 @@ void gl4es_blitTexture_gles2(GLuint texture,
                             &success);
         if (!success) {
             SHUT_LOGE("Failed to link blit program.\n");
+
             /* program is bound (glUseProgram above); restore before deleting.
              */
             gles_glUseProgram(oldprog);

@@ -13,8 +13,8 @@ set -eu
 dest=${1:?usage: fetch-stb-dxt.sh <dest-path>}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 
-# tr strips a trailing newline and any stray CR (CRLF checkout) so the pin cannot
-# leak whitespace into the URL.
+# tr strips a trailing newline and any stray CR (CRLF checkout) so the pin
+# cannot leak whitespace into the URL.
 pin=$(tr -d '\r\n' <"$root/scripts/stb-pin.txt" 2>/dev/null || true)
 [ -n "$pin" ] || {
     echo "fetch-stb-dxt.sh: scripts/stb-pin.txt is missing or empty" >&2
@@ -22,6 +22,7 @@ pin=$(tr -d '\r\n' <"$root/scripts/stb-pin.txt" 2>/dev/null || true)
 }
 
 mkdir -p "$(dirname "$dest")"
+
 # Fetch to a same-directory temp then rename: an atomic replace, and a failed or
 # partial fetch never leaves a half-written header a later build treats as good.
 tmp=$(mktemp "$(dirname "$dest")/.stb.XXXXXX")

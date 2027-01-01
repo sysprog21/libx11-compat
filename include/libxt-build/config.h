@@ -5,7 +5,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* libXt expects an autoconf-generated config.h to define a handful of platform
+/*
+ * libXt expects an autoconf-generated config.h to define a handful of platform
  * knobs. libx11-compat does not run autoconf, so the knobs are pinned to values
  * that match the modern macOS / Linux environments libx11-compat targets:
  * poll(2) is always available, threads are enabled, and the session-management

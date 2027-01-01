@@ -98,6 +98,7 @@ int main(void)
     queryError = glGetError();
     CHECK(matrixOk && queryError == GL_NO_ERROR,
           "boolean modelview matrix did not return all components");
+
     /* Untracked desktop raster state fails explicitly instead of being
      * forwarded to GLES.
      */
@@ -141,6 +142,7 @@ int main(void)
         dlsym(RTLD_DEFAULT, "glGenRenderbuffers");
     void (*bindRenderbuffer)(GLenum, GLuint) =
         dlsym(RTLD_DEFAULT, "glBindRenderbuffer");
+
     /* gl4es declares the names non-const, so match it for UBSan's type check.
      */
     void (*deleteRenderbuffers)(GLsizei, GLuint *) =
@@ -270,9 +272,11 @@ int main(void)
             GL_PACK_SKIP_ROWS,     GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH,
             GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS,
         };
-        /* Five texels make 15 byte RGB and 20 byte RGBA rows: pack
-         * alignment 8 pads them while unpack alignment 1 keeps them
-         * tight, so a leaked alignment skews the second row. */
+
+        /* Five texels make 15 byte RGB and 20 byte RGBA rows: pack alignment 8
+         * pads them while unpack alignment 1 keeps them tight, so a leaked
+         * alignment skews the second row.
+         */
         const GLint settings[] = {8, 11, 2, 1, 1, 9, 1, 2};
         for (int full = 0; full < 2; ++full) {
             if (full) {
@@ -305,8 +309,9 @@ int main(void)
                   "texture copy used client row layout");
         }
 
-        /* Only the LIBGL_TEXCOPY shadow keeps texels for glGetTexImage: the
-         * FBO readback fallback reads zeros on the surfaceless Mesa runner. */
+        /* Only the LIBGL_TEXCOPY shadow keeps texels for glGetTexImage: the FBO
+         * readback fallback reads zeros on the surfaceless Mesa runner.
+         */
         const char *texcopy = getenv("LIBGL_TEXCOPY");
         if (texcopy && !strcmp(texcopy, "1")) {
             const GLuint rows[12] = {4, 4, 3, 4, 4, 6, 7, 7, 9, 7, 7, 12};

@@ -460,6 +460,7 @@ int main(void)
     XSync(dpy, False);
     CHECK(replayTargetWindowId() != target_id,
           "XDestroyWindow retired cached XTest target");
+
     /* Pump events so the destroyed-window cleanup propagates through the queue
      * before mapping replacement windows.
      */
@@ -543,6 +544,7 @@ int main(void)
         XCreateSimpleWindow(dpy, root, 0, 0, 200, 200, 0,
                             BlackPixel(dpy, screen), WhitePixel(dpy, screen));
     CHECK(form != None, "nested-routing parent create");
+
     /* The parent selects no input on purpose: a click that misses every child
      * must drop, mirroring an xfig click on the inert "Drawing" label band that
      * selects no tool on system X11.

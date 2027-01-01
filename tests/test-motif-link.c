@@ -264,6 +264,7 @@ static int click_widget_until(XtAppContext app, Widget target, int *counter)
         }
         return *counter > 0;
     }
+
     /* No counter to wait on: drain just enough cycles to deliver the button-up
      * and let the caller assert the real post-condition (e.g. XtIsRealized on
      * the popped menu).

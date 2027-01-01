@@ -21,6 +21,7 @@ static int comments = 1;
 //                           2D   Rectangle    3D   CubeMap  Stream
 const char *texvecsize[] = {"vec4", "vec2", "vec2", "vec3", "vec2"};
 const char *texxyzsize[] = {"stpq", "st", "st", "stp", "st"};
+
 //                          2D              Rectangle      3D          CubeMap
 //                          Stream
 const char *texname[] = {

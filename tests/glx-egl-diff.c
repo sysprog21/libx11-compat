@@ -151,11 +151,12 @@ static int renderScene(unsigned char *out, int seed)
     return out ? readScene(out) : 0;
 }
 
-/* ---- GLX backend -------------------------------------------------------- */
+/* GLX backend */
 
-/* Create an ES2 context and a WxH pbuffer for the chosen FBConfig. Returns 0
- * and fills ctxOut and pbOut on success. Kept separate from make-current so the
- * "switch" case can hold two live pairs at once.
+/* Create an ES2 context and a WxH pbuffer for the chosen FBConfig.
+ *
+ * Returns 0 and fills ctxOut and pbOut on success. Kept separate from
+ * make-current so the "switch" case can hold two live pairs at once.
  */
 static int glxMakePair(Display *dpy,
                        GLXFBConfig fb,
@@ -191,6 +192,7 @@ static int runGlx(unsigned char *out)
     if (!dpy)
         return 1;
     int screen = DefaultScreen(dpy);
+
     /* Aligned with the direct-EGL config below: RGBA8, pbuffer-capable, RGBA
      * render type. The scenes use no depth or double buffering, so requesting
      * neither keeps both paths asking the driver for the same pixel format.
@@ -265,7 +267,7 @@ out:
     return rc;
 }
 
-/* ---- direct-EGL reference backend --------------------------------------- */
+/* direct-EGL reference backend */
 
 static int eglMakePair(EGLDisplay d,
                        EGLConfig cfg,

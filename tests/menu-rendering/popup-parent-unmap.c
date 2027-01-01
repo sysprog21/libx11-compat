@@ -1,4 +1,5 @@
-/* P1 lifecycle guard: unmapping a popup's parent must tear the anchored popup
+/*
+ * P1 lifecycle guard: unmapping a popup's parent must tear the anchored popup
  * down through the normal unmap path, not leave it logically mapped with a dead
  * SDL surface. Map a main window and an override-redirect popup anchored inside
  * it, then XUnmapWindow the parent while the popup is still mapped, and remap
