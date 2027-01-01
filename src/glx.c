@@ -128,8 +128,10 @@ struct __GLXcontextRec {
      * defers the real config choice + eglCreateContext (and, through them, the
      * provider's expensive eglInitialize) to the first glXMakeCurrent -- by
      * which point the client's window is already mapped. realized flips true
-     * once the EGL context above is live. FBConfig/ARB contexts are created
-     * eagerly and start realized.
+     * once the EGL context above is live (note:
+     * glXQueryContext(GLX_FBCONFIG_ID) may cache config earlier while realized
+     * is still False, so realized is the sole realization predicate).
+     * FBConfig/ARB contexts start realized.
      */
     Bool realized;
     int glxAttribs[GLX_LAZY_ATTRIBS]; /* copied glXChooseVisual list */
@@ -723,6 +725,35 @@ static Bool chooseConfigForGlxAttribs(const int *glxAttribs, EGLConfig *out)
     return written >= 0 && chooseEglConfigs(eglAttribs, written, out, 1) >= 1;
 }
 
+/* Return ctx's EGLConfig, lazily choosing and caching it for an unrealized
+ * glXCreateContext. Both glXQueryContext(GLX_FBCONFIG_ID) and
+ * realizeLazyContext() share this helper so the chosen config stays invariant
+ * across realization and first-writer-wins under glxLock prevents concurrent
+ * callers from diverging. The provider must already be ready (eglEnsureReady).
+ */
+static Bool resolveContextConfig(GLXContext ctx, EGLConfig *out)
+{
+    pthread_mutex_lock(&glxLock);
+    EGLConfig config = ctx->config;
+    pthread_mutex_unlock(&glxLock);
+    if (config) {
+        *out = config;
+        return True;
+    }
+
+    if (!chooseConfigForGlxAttribs(ctx->glxAttribs, &config))
+        return False;
+
+    pthread_mutex_lock(&glxLock);
+    if (!ctx->config)
+        ctx->config = config;
+    else
+        config = ctx->config;
+    pthread_mutex_unlock(&glxLock);
+    *out = config;
+    return True;
+}
+
 /* Realize a context deferred by glXCreateContext: initialize the provider (the
  * expensive step this whole lazy path exists to postpone), choose a config for
  * the recorded glXChooseVisual attributes, and create the EGL context. Called
@@ -737,8 +768,11 @@ static Bool realizeLazyContext(GLXContext ctx)
     if (ctx->share && !realizeLazyContext(ctx->share))
         return False;
 
-    EGLConfig config;
-    if (!chooseConfigForGlxAttribs(ctx->glxAttribs, &config))
+    /* Reuse any EGLConfig already cached by glXQueryContext(GLX_FBCONFIG_ID) so
+     * the reported config ID stays invariant across realization.
+     */
+    EGLConfig config = NULL;
+    if (!resolveContextConfig(ctx, &config))
         return False;
 
     EGLenum apiType;
@@ -747,7 +781,6 @@ static Bool realizeLazyContext(GLXContext ctx)
     if (eglCtx == EGL_NO_CONTEXT)
         return False;
     ctx->egl = eglCtx;
-    ctx->config = config;
     ctx->apiType = apiType;
     ctx->realized = True;
     return True;
@@ -2854,6 +2887,7 @@ static const struct {
     {"glXUseXFont", (__GLXextFuncPtr) glXUseXFont},
     {"glXCreatePbuffer", (__GLXextFuncPtr) glXCreatePbuffer},
     {"glXDestroyPbuffer", (__GLXextFuncPtr) glXDestroyPbuffer},
+    {"glXQueryContext", (__GLXextFuncPtr) glXQueryContext},
     {"glXQueryDrawable", (__GLXextFuncPtr) glXQueryDrawable},
 };
 
@@ -2975,6 +3009,16 @@ GLXFBConfig *glXGetFBConfigs(Display *dpy, int screen, int *nelements)
     return glXChooseFBConfig(dpy, screen, any, nelements);
 }
 
+static int queryEglConfigId(EGLConfig config, int *value)
+{
+    EGLint id = 0;
+    if (!eglApi()->getConfigAttrib(eglDefaultDisplay(), config, EGL_CONFIG_ID,
+                                   &id))
+        return GLX_BAD_ATTRIBUTE;
+    *value = id;
+    return 0;
+}
+
 int glXGetFBConfigAttrib(Display *dpy,
                          GLXFBConfig config,
                          int attribute,
@@ -2987,6 +3031,9 @@ int glXGetFBConfigAttrib(Display *dpy,
         return GLX_NO_EXTENSION;
 
     switch (attribute) {
+    case GLX_SCREEN:
+        *value = config->screen;
+        return 0;
     case GLX_RENDER_TYPE:
         *value = GLX_RGBA_BIT;
         return 0;
@@ -3008,15 +3055,9 @@ int glXGetFBConfigAttrib(Display *dpy,
     case GLX_X_VISUAL_TYPE:
         *value = GLX_TRUE_COLOR;
         return 0;
-    case GLX_FBCONFIG_ID: {
+    case GLX_FBCONFIG_ID:
         /* A stable per-config id apps use to cache/compare configs. */
-        EGLint id = 0;
-        if (!eglApi()->getConfigAttrib(eglDefaultDisplay(), config->egl,
-                                       EGL_CONFIG_ID, &id))
-            return GLX_BAD_ATTRIBUTE;
-        *value = id;
-        return 0;
-    }
+        return queryEglConfigId(config->egl, value);
     default:
         break;
     }
@@ -3283,6 +3324,36 @@ void glXDestroyGLXPixmap(Display *dpy, GLXPixmap pix)
     if (pix == currentDrawable)
         syncGlxPixmap(pix);
     glXDestroyPbuffer(dpy, pix);
+}
+
+int glXQueryContext(Display *dpy, GLXContext ctx, int attribute, int *value)
+{
+    (void) dpy;
+    if (!ctx)
+        return GLX_BAD_CONTEXT;
+    if (!value)
+        return GLX_BAD_VALUE;
+    if (!eglIsAvailable())
+        return GLX_NO_EXTENSION;
+
+    switch (attribute) {
+    case GLX_SCREEN:
+        *value = ctx->screen;
+        return 0;
+    case GLX_RENDER_TYPE:
+        *value = GLX_RGBA_TYPE;
+        return 0;
+    case GLX_FBCONFIG_ID: {
+        if (!eglEnsureReady())
+            return GLX_NO_EXTENSION;
+        EGLConfig config = NULL;
+        if (!resolveContextConfig(ctx, &config))
+            return GLX_BAD_ATTRIBUTE;
+        return queryEglConfigId(config, value);
+    }
+    default:
+        return GLX_BAD_ATTRIBUTE;
+    }
 }
 
 void glXQueryDrawable(Display *dpy,
