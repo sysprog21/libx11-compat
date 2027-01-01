@@ -1,6 +1,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xlibint.h>
 #include <X11/Xresource.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -79,10 +80,12 @@ static Bool patternQuarkMatches(XrmQuark pattern,
     return *nameMatch || *classMatch || pattern == wildcard;
 }
 
-/* Parse a pattern string into a (binding, quark) sequence. Mirrors
- * XrmStringToBindingQuarkList's semantics: leading "*" flips binding to loose,
- * "." is tight, the binding of component i is determined by the separator that
- * preceded it.
+static void xrmStringToBindingQuarks(const char *name,
+                                     XrmBindingList bindings,
+                                     XrmQuarkList quarks);
+
+/* Parse a pattern string into a (binding, quark) sequence with the semantics of
+ * XrmStringToBindingQuarkList.
  *
  * Returns the component count, or -1 on OOM.
  */
@@ -94,123 +97,31 @@ static int parsePattern(const char *pattern,
     *bindings_out = NULL;
     if (!pattern)
         return 0;
-    size_t cap = 8;
-    XrmQuark *quarks = malloc(sizeof(XrmQuark) * cap);
-    XrmBinding *bindings = malloc(sizeof(XrmBinding) * cap);
-    if (!quarks || !bindings) {
-        free(quarks);
-        free(bindings);
+    size_t count = 0;
+    for (const char *c = pattern; *c; c++)
+        count += *c != '.' && *c != '*' &&
+                 (c[1] == '\0' || c[1] == '.' || c[1] == '*');
+    if (!count)
+        return 0;
+    if (count >= INT_MAX)
         return -1;
-    }
-    int count = 0;
-    XrmBinding binding = XrmBindTightly;
-    const char *segment = pattern;
-    const char *cursor = pattern;
-    while (*cursor != '\0') {
-        if (*cursor == '.' || *cursor == '*') {
-            if (cursor != segment) {
-                if ((size_t) count == cap) {
-                    cap *= 2;
-                    XrmQuark *nq = realloc(quarks, sizeof(XrmQuark) * cap);
-                    XrmBinding *nb =
-                        realloc(bindings, sizeof(XrmBinding) * cap);
-                    if (!nq || !nb) {
-                        free(nq ? nq : quarks);
-                        free(nb ? nb : bindings);
-                        return -1;
-                    }
-                    quarks = nq;
-                    bindings = nb;
-                }
-                size_t len = (size_t) (cursor - segment);
-                char *seg = malloc(len + 1);
-                if (!seg) {
-                    free(quarks);
-                    free(bindings);
-                    return -1;
-                }
-                memcpy(seg, segment, len);
-                seg[len] = '\0';
-                bindings[count] = binding;
-                quarks[count] = XrmStringToQuark(seg);
-                free(seg);
-                count++;
-                binding = XrmBindTightly;
-            }
-            if (*cursor == '*')
-                binding = XrmBindLoosely;
-            segment = cursor + 1;
+    /* One spare slot for the NULLQUARK terminator the parser stores. */
+    XrmQuark *quarks = malloc(sizeof(XrmQuark) * (count + 1));
+    XrmBinding *bindings = malloc(sizeof(XrmBinding) * count);
+    if (quarks && bindings) {
+        xrmStringToBindingQuarks(pattern, bindings, quarks);
+        size_t i = 0;
+        while (i < count && quarks[i] != NULLQUARK)
+            i++;
+        if (i == count) {
+            *quarks_out = quarks;
+            *bindings_out = bindings;
+            return (int) count;
         }
-        cursor++;
     }
-    if (cursor != segment) {
-        if ((size_t) count == cap) {
-            cap++;
-            XrmQuark *nq = realloc(quarks, sizeof(XrmQuark) * cap);
-            XrmBinding *nb = realloc(bindings, sizeof(XrmBinding) * cap);
-            if (!nq || !nb) {
-                free(nq ? nq : quarks);
-                free(nb ? nb : bindings);
-                return -1;
-            }
-            quarks = nq;
-            bindings = nb;
-        }
-        size_t len = (size_t) (cursor - segment);
-        char *seg = malloc(len + 1);
-        if (!seg) {
-            free(quarks);
-            free(bindings);
-            return -1;
-        }
-        memcpy(seg, segment, len);
-        seg[len] = '\0';
-        bindings[count] = binding;
-        quarks[count] = XrmStringToQuark(seg);
-        free(seg);
-        count++;
-    }
-    *quarks_out = quarks;
-    *bindings_out = bindings;
-    return count;
-}
-
-static XrmEntry *xrmAllocEntry(const char *pattern,
-                               const char *type,
-                               const char *value,
-                               unsigned int value_size)
-{
-    XrmQuark *quarks = NULL;
-    XrmBinding *bindings = NULL;
-    int complen = parsePattern(pattern, &quarks, &bindings);
-    if (complen <= 0) {
-        free(quarks);
-        free(bindings);
-        return NULL;
-    }
-    XrmEntry *e = calloc(1, sizeof(*e));
-    if (!e) {
-        free(quarks);
-        free(bindings);
-        return NULL;
-    }
-    e->quarks = quarks;
-    e->bindings = bindings;
-    e->complen = complen;
-    e->leaf = quarks[complen - 1];
-    e->type = strdup(type ? type : "String");
-    e->value = malloc(value_size);
-    if (!e->type || !e->value) {
-        free(e->quarks);
-        free(e->bindings);
-        free(e->type);
-        free(e->value);
-        free(e);
-        return NULL;
-    }
-    memcpy(e->value, value, value_size);
-    e->value_size = value_size;
-    return e;
+    free(quarks);
+    free(bindings);
+    return -1;
 }
 
 static void xrmFreeEntry(XrmEntry *e)
@@ -287,6 +198,48 @@ static void xrmReplaceEntryValue(XrmEntry *e,
     e->value_size = value_size;
 }
 
+/* Store value under the pattern q/b of n components, replacing the value of an
+ * equal pattern. Takes ownership of q and b.
+ */
+static void xrmPutEntry(XrmDatabase db,
+                        XrmQuark *q,
+                        XrmBinding *b,
+                        int n,
+                        const char *type,
+                        const char *value,
+                        unsigned int value_size)
+{
+    XrmEntry *existing = xrmFindEntryByPattern(db, q, b, n);
+    if (existing) {
+        free(q);
+        free(b);
+        xrmReplaceEntryValue(existing, type, value, value_size);
+        return;
+    }
+    XrmEntry *e = calloc(1, sizeof(*e));
+    if (e) {
+        e->type = strdup(type ? type : "String");
+        e->value = malloc(value_size);
+    }
+    if (!e || !e->type || !e->value) {
+        if (e) {
+            free(e->type);
+            free(e->value);
+        }
+        free(e);
+        free(q);
+        free(b);
+        return;
+    }
+    memcpy(e->value, value, value_size);
+    e->value_size = value_size;
+    e->quarks = q;
+    e->bindings = b;
+    e->complen = n;
+    e->leaf = q[n - 1];
+    xrmLinkEntry(db, e);
+}
+
 static void xrmInsertOrReplaceFromPattern(XrmDatabase db,
                                           const char *pattern,
                                           const char *type,
@@ -296,22 +249,8 @@ static void xrmInsertOrReplaceFromPattern(XrmDatabase db,
     XrmQuark *q = NULL;
     XrmBinding *b = NULL;
     int n = parsePattern(pattern, &q, &b);
-    if (n <= 0) {
-        free(q);
-        free(b);
-        return;
-    }
-    XrmEntry *existing = xrmFindEntryByPattern(db, q, b, n);
-    free(q);
-    free(b);
-    if (existing) {
-        xrmReplaceEntryValue(existing, type, value, value_size);
-        return;
-    }
-    XrmEntry *e = xrmAllocEntry(pattern, type, value, value_size);
-    if (!e)
-        return;
-    xrmLinkEntry(db, e);
+    if (n > 0)
+        xrmPutEntry(db, q, b, n, type, value, value_size);
 }
 
 static XrmDatabase xrmNewDatabase(void)
@@ -372,6 +311,13 @@ void XrmStringToQuarkList(register _Xconst char *name,
 void XrmStringToBindingQuarkList(register _Xconst char *name,
                                  register XrmBindingList bindings,
                                  register XrmQuarkList quarks)
+{
+    xrmStringToBindingQuarks(name, bindings, quarks);
+}
+
+static void xrmStringToBindingQuarks(const char *name,
+                                     XrmBindingList bindings,
+                                     XrmQuarkList quarks)
 {
     XrmBinding binding = XrmBindTightly;
     if (name != NULL) {
@@ -557,14 +503,6 @@ void XrmPutResource(XrmDatabase *pdb,
                                   (const char *) value->addr, value->size);
 }
 
-/* Strip trailing CR/LF in place; returns the new length. */
-static size_t rstripNewline(char *line, size_t len)
-{
-    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
-        line[--len] = '\0';
-    return len;
-}
-
 /* Join one logical line out of "data" starting at offset *off. Resource file
  * syntax (app-defaults, .Xresources) allows a backslash at end of line to
  * splice the next physical line; Motif's *XmLabel.fontList and compound-string
@@ -632,6 +570,29 @@ XrmDatabase XrmGetStringDatabase(_Xconst char *data)
     return db;
 }
 
+/* Read the whole file, so a logical line is split only at a newline and never
+ * where a fixed read buffer happens to end. A NUL byte in a resource file ends
+ * its physical line: the rest of that line up to the newline is dropped and
+ * parsing goes on with the next line, the behavior this library had when it
+ * read the file line by line. Without this the string parser would stop at the
+ * first NUL and lose the rest of the file.
+ *
+ * Returns the new length.
+ */
+static size_t dropNulLineTails(char *data, size_t len)
+{
+    size_t out = 0;
+    for (size_t in = 0; in < len; in++) {
+        if (data[in] == '\0') {
+            while (in + 1 < len && data[in + 1] != '\n')
+                in++;
+            continue;
+        }
+        data[out++] = data[in];
+    }
+    return out;
+}
+
 XrmDatabase XrmGetFileDatabase(_Xconst char *filename)
 {
     if (!filename)
@@ -639,51 +600,31 @@ XrmDatabase XrmGetFileDatabase(_Xconst char *filename)
     FILE *f = fopen(filename, "r");
     if (!f)
         return NULL;
-    XrmDatabase db = xrmNewDatabase();
-    if (!db) {
-        fclose(f);
+    size_t cap = 4096, len = 0;
+    char *data = malloc(cap);
+    while (data) {
+        len += fread(data + len, 1, cap - len - 1, f);
+        if (len < cap - 1)
+            break;
+        char *grow = cap <= SIZE_MAX / 2 ? realloc(data, cap * 2) : NULL;
+        if (!grow) {
+            free(data);
+            data = NULL;
+            break;
+        }
+        data = grow;
+        cap *= 2;
+    }
+    Bool failed = ferror(f);
+    fclose(f);
+    if (!data || failed) {
+        free(data);
         return NULL;
     }
-    /* Buffer holds a logical line built from one or more continued physical
-     * lines.
-     */
-    size_t cap = 1024;
-    char *buf = malloc(cap);
-    if (!buf) {
-        fclose(f);
-        return db;
-    }
-    char chunk[1024];
-    while (fgets(chunk, sizeof(chunk), f)) {
-        size_t bufLen = 0;
-        for (;;) {
-            size_t chunkLen = strlen(chunk);
-            chunkLen = rstripNewline(chunk, chunkLen);
-            Bool continued = chunkLen > 0 && chunk[chunkLen - 1] == '\\';
-            size_t copyLen = continued ? chunkLen - 1 : chunkLen;
-            if (bufLen + copyLen + 1 > cap) {
-                while (bufLen + copyLen + 1 > cap)
-                    cap *= 2;
-                char *grow = realloc(buf, cap);
-                if (!grow) {
-                    free(buf);
-                    fclose(f);
-                    return db;
-                }
-                buf = grow;
-            }
-            memcpy(buf + bufLen, chunk, copyLen);
-            bufLen += copyLen;
-            buf[bufLen] = '\0';
-            if (!continued)
-                break;
-            if (!fgets(chunk, sizeof(chunk), f))
-                break;
-        }
-        XrmPutLineResource(&db, buf);
-    }
-    free(buf);
-    fclose(f);
+    len = dropNulLineTails(data, len);
+    data[len] = '\0';
+    XrmDatabase db = XrmGetStringDatabase(data);
+    free(data);
     return db;
 }
 
@@ -694,6 +635,7 @@ static char *entryPatternToString(const XrmEntry *e)
     for (int i = 0; i < e->complen; i++) {
         const char *seg = XrmQuarkToString(e->quarks[i]);
         size_t segLen = seg ? strlen(seg) : 0;
+
         /* Every position can have a binding marker, including i == 0 when
          * bindings[0] is loose.
          */
@@ -906,10 +848,11 @@ static Bool matchEntry(const XrmEntry *e,
 }
 
 /* Split a dotted name into a quark array (no bindings; query paths have
- * implicit tight binding throughout).
+ * implicit tight binding throughout). At most max quarks are stored; what lies
+ * past them is dropped. Empty components from leading or trailing '.' are
+ * skipped.
  *
- * Returns the count, or -1 on OOM. Empty components from leading or trailing
- * '.' are skipped.
+ * Returns the count, or -1 on OOM.
  */
 static int splitNameToQuarks(const char *s, XrmQuark *out, int max)
 {
@@ -917,32 +860,17 @@ static int splitNameToQuarks(const char *s, XrmQuark *out, int max)
     if (!s)
         return 0;
     const char *segment = s;
-    const char *cursor = s;
-    while (*cursor != '\0' && n < max) {
-        if (*cursor == '.' || *cursor == '*') {
-            if (cursor != segment) {
-                size_t len = (size_t) (cursor - segment);
-                char *tmp = malloc(len + 1);
-                if (!tmp)
-                    return -1;
-                memcpy(tmp, segment, len);
-                tmp[len] = '\0';
-                out[n++] = XrmStringToQuark(tmp);
-                free(tmp);
-            }
-            segment = cursor + 1;
+    for (const char *cursor = s; n < max; cursor++) {
+        if (*cursor && *cursor != '.' && *cursor != '*')
+            continue;
+        if (cursor != segment) {
+            out[n] = quarkFromSegment(segment, (size_t) (cursor - segment));
+            if (out[n++] == NULLQUARK)
+                return -1;
         }
-        cursor++;
-    }
-    if (cursor != segment && n < max) {
-        size_t len = (size_t) (cursor - segment);
-        char *tmp = malloc(len + 1);
-        if (!tmp)
-            return -1;
-        memcpy(tmp, segment, len);
-        tmp[len] = '\0';
-        out[n++] = XrmStringToQuark(tmp);
-        free(tmp);
+        if (!*cursor)
+            break;
+        segment = cursor + 1;
     }
     return n;
 }
@@ -1040,6 +968,7 @@ void XrmSetDatabase(Display *display, XrmDatabase database)
 {
     if (!display)
         return;
+
     /* The caller owns the old database per Xlib convention; this function does
      * not free what was there. The standard pattern is XrmDestroyDatabase(old)
      * before XrmSetDatabase.
@@ -1082,6 +1011,7 @@ static void xrmCombineInto(XrmDatabase from, XrmDatabase into, Bool override)
         }
         e = next;
     }
+
     /* All entries are now either reused in "into" or freed; clear "from"'s
      * lists before destroying so XrmDestroyDatabase doesn't double-free.
      */
@@ -1213,6 +1143,7 @@ void XrmParseCommand(XrmDatabase *pdb,
         }
     }
     *argc = kept;
+
     /* Mirror upstream libX11 ParseCmd.c: only NULL-terminate when compression
      * actually freed a slot. libXt's _XtAppInit passes a heap-allocated argv
      * sized exactly to *argc, so writing argv[*argc] unconditionally smashes
@@ -1440,6 +1371,11 @@ void XrmQPutResource(XrmDatabase *pdb,
     if (n == 0)
         return;
 
+    unsigned int size = value->size;
+    if (size == 0 && value->addr)
+        size = (unsigned int) strlen((const char *) value->addr) + 1;
+    if (!value->addr || size == 0)
+        return;
     XrmQuark *qcopy = malloc(sizeof(XrmQuark) * n);
     XrmBinding *bcopy = malloc(sizeof(XrmBinding) * n);
     if (!qcopy || !bcopy) {
@@ -1451,48 +1387,9 @@ void XrmQPutResource(XrmDatabase *pdb,
         qcopy[i] = quarks[i];
         bcopy[i] = bindings ? bindings[i] : XrmBindTightly;
     }
-
-    XrmEntry *existing = xrmFindEntryByPattern(*pdb, qcopy, bcopy, n);
-    unsigned int size = value->size;
-    if (size == 0 && value->addr)
-        size = (unsigned int) strlen((const char *) value->addr) + 1;
     const char *typeName = XrmQuarkToString(type);
-    if (existing) {
-        if (value->addr && size > 0)
-            xrmReplaceEntryValue(existing, typeName ? typeName : "String",
-                                 (const char *) value->addr, size);
-        free(qcopy);
-        free(bcopy);
-        return;
-    }
-    if (!value->addr || size == 0) {
-        free(qcopy);
-        free(bcopy);
-        return;
-    }
-    XrmEntry *e = calloc(1, sizeof(*e));
-    if (!e) {
-        free(qcopy);
-        free(bcopy);
-        return;
-    }
-    e->quarks = qcopy;
-    e->bindings = bcopy;
-    e->complen = n;
-    e->leaf = qcopy[n - 1];
-    e->type = strdup(typeName ? typeName : "String");
-    e->value = malloc(size);
-    if (!e->type || !e->value) {
-        free(e->type);
-        free(e->value);
-        free(e->quarks);
-        free(e->bindings);
-        free(e);
-        return;
-    }
-    memcpy(e->value, value->addr, size);
-    e->value_size = size;
-    xrmLinkEntry(*pdb, e);
+    xrmPutEntry(*pdb, qcopy, bcopy, n, typeName ? typeName : "String",
+                (const char *) value->addr, size);
 }
 
 void XrmQPutStringResource(XrmDatabase *pdb,
@@ -1556,6 +1453,7 @@ static Bool enumPrefixMatches(const XrmEntry *e,
                                   prefixLen, mode, pi + 1, j + 1))
                 return True;
         }
+
         /* Alternative: the loose binding's matched component lands in the
          * completion (j >= prefixLen), absorbing all remaining prefix positions
          * as elisions.
@@ -1607,6 +1505,7 @@ Bool XrmEnumerateDatabase(XrmDatabase db,
             XrmValue v;
             v.addr = (XPointer) e->value;
             v.size = e->value_size;
+
             /* The caller's proc receives terminator-NULLQUARK arrays;
              * stack-allocate the temporary buffers since complen is bounded by
              * XRM_PREFIX_MAX in practice.
