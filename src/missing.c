@@ -628,18 +628,29 @@ int XSetClipRectangles(register Display *dpy,
     GraphicContext *gContext = GET_GC(gc);
     if (!gContext)
         return 0;
-    SDL_Rect *copy = NULL;
+    pixman_region32_t region;
+    pixman_region32_init(&region);
     if (n > 0) {
-        if ((size_t) n > SIZE_MAX / sizeof(*copy))
+        if ((size_t) n > SIZE_MAX / sizeof(pixman_box32_t))
             return 0;
-        copy = malloc((size_t) n * sizeof(*copy));
-        if (!copy)
+        pixman_box32_t *boxes = malloc((size_t) n * sizeof(*boxes));
+        if (!boxes)
             return 0;
-        for (int i = 0; i < n; i++)
-            copy[i] = (SDL_Rect) {rectangles[i].x, rectangles[i].y,
-                                  rectangles[i].width, rectangles[i].height};
+        int used = 0;
+        for (int i = 0; i < n; i++) {
+            if (!rectangles[i].width || !rectangles[i].height)
+                continue;
+            boxes[used++] =
+                (pixman_box32_t) {rectangles[i].x, rectangles[i].y,
+                                  rectangles[i].x + rectangles[i].width,
+                                  rectangles[i].y + rectangles[i].height};
+        }
+        Bool ok = pixman_region32_init_rects(&region, boxes, used);
+        free(boxes);
+        if (!ok)
+            return 0;
     }
-    setGcClip(gContext, None, True, copy, n);
+    setGcClip(gContext, None, True, &region);
     gContext->clipOriginX = clip_x_origin;
     gContext->clipOriginY = clip_y_origin;
     return 1;

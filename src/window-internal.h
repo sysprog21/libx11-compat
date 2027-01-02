@@ -176,6 +176,43 @@ void computeUnobscuredRegion(Window window,
                              pixman_region32_t *out);
 const pixman_region32_t *ensureUnobscuredRegion(Window window);
 
+/* The active pixels of a shape mask as a region in mask coordinates.
+ *
+ * Returns False when out of memory, with out empty and safe to finalize.
+ */
+Bool initShapeMaskRegion(SDL_Surface *mask, pixman_region32_t *out);
+
+/* The colour bits of a pixel of a mask made by the library, or 0 when the
+ * surface has another layout and its pixels must be read one at a time.
+ */
+Uint32 standardMaskBits(SDL_Surface *mask);
+
+/* The only writers of a ShapeMask. Install takes ownership of the mask and the
+ * region and frees what it replaces; a NULL mask clears the shape.
+ */
+void shapeMaskInit(ShapeMask *shape);
+void shapeMaskInstall(ShapeMask *shape,
+                      SDL_Surface *mask,
+                      pixman_region32_t *region,
+                      int offsetX,
+                      int offsetY);
+void shapeMaskMove(ShapeMask *shape, int offsetX, int offsetY);
+void shapeMaskFree(ShapeMask *shape);
+
+/* The part of a region kept in coordinates based at (baseX, baseY) that lies
+ * inside within, given in the coordinates of the result, into the uninitialized
+ * out. Regions are banded, so the rows are found by bisection and the cost
+ * follows the result and not the size of region. The math is 64-bit, so a
+ * far-away base cannot overflow; the result must fit in ints.
+ *
+ * Returns False when out of memory, with out empty and safe to finalize.
+ */
+Bool regionCutMoved(const pixman_region32_t *region,
+                    const pixman_box32_t *within,
+                    int64_t baseX,
+                    int64_t baseY,
+                    pixman_region32_t *out);
+
 /* Cut a region in window coordinates to the window's own bounding and clip
  * shapes, which the cached regions above leave out.
  */
@@ -208,6 +245,16 @@ void invalidateVisibleRegionForTopLevel(Window window);
  * NULL renderer.
  */
 void destroyWindowRenderer(SDL_Renderer *renderer);
+
+/* Call hook with a renderer just before it is destroyed, so a cache of textures
+ * on it can drop them. False when all the slots are taken.
+ */
+Bool registerRendererDestroyHook(void (*hook)(SDL_Renderer *));
+
+/* Forget a hook. A library that registered one and can be unloaded must do it
+ * before it goes, or the next renderer to be destroyed calls freed code.
+ */
+void unregisterRendererDestroyHook(void (*hook)(SDL_Renderer *));
 
 /* Tear down what a top-level's present path binds to its own SDL window: the
  * GLX Metal view, the accelerated present texture and renderer, and the CPU

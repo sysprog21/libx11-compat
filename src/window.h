@@ -47,6 +47,18 @@ typedef enum {
     MapRequested
 } MapState;
 
+/* One kind of shape of a window: the mask, its active pixels as a region in
+ * mask coordinates, and the offset that places both in the window. They are
+ * only changed together, through shapeMaskInstall, shapeMaskMove and
+ * shapeMaskFree, so the region never stays behind its mask.
+ */
+typedef struct {
+    SDL_Surface *mask;
+    pixman_region32_t region;
+    int offsetX;
+    int offsetY;
+} ShapeMask;
+
 typedef struct {
     /* Which display receives this window's events: the last one to select a
      * mask on it, else the one that created it, as eventDisplayId values. A
@@ -64,6 +76,7 @@ typedef struct {
      * unmapped. Might be NULL.
      */
     SDL_Texture *sdlTexture;
+    uint64_t sdlTextureBytes; /* what renderStatsTextureCharge took for it */
 
     /* This is the SDL Window handler to the real window of this window. Only
      * set if this window is a mapped top level window.
@@ -296,12 +309,9 @@ typedef struct {
     long doNotPropagateMask;
     Bool overrideRedirect;
     Bool internal;
-    SDL_Surface *shapeBoundingMask;
-    int shapeBoundingOffsetX;
-    int shapeBoundingOffsetY;
-    SDL_Surface *shapeClipMask;
-    int shapeClipOffsetX;
-    int shapeClipOffsetY;
+
+    ShapeMask shapeBounding;
+    ShapeMask shapeClip;
 
     /* WM_TRANSIENT_FOR target stored before either window is realized;
      * applyTransientForRelationship reads this at realize time to wire

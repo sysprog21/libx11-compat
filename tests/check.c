@@ -29,6 +29,7 @@
 #include "display.h"
 #include "events.h"
 #include "font.h"
+#include "render-stats.h"
 #include "gc.h"
 #include "mac-live-resize.h"
 #include "image.h"
@@ -1325,7 +1326,8 @@ static int test_gc(Display *display)
     XUnionRectWithRegion(&clipRects[0], region, region);
     XUnionRectWithRegion(&clipRects[1], region, region);
     CHECK(XSetRegion(display, gc, region), "XSetRegion failed");
-    CHECK(gContext->clipRectanglesSet && gContext->clipRectCount == 2,
+    CHECK(gContext->clipRectanglesSet &&
+              pixman_region32_n_rects(&gContext->clipRegion) == 2,
           "XSetRegion did not preserve region rect count in GC clip");
     XDestroyRegion(region);
     CHECK(XSetClipMask(display, gc, None), "XSetClipMask(None) failed");
@@ -4121,7 +4123,8 @@ static int test_fill_tiled_strokes(Display *display)
 
     /* An off-screen prefix must not change visible rasterization or dash phase.
      * These collinear segments differ by a multiple of the dash period before
-     * reaching the drawable, but the first exceeds 16 million steps.
+     * reaching the drawable, but the first runs 30 thousand steps off it, the
+     * most 16-bit coordinates allow.
      */
     clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
     clear_drawable(display, ref, refGc, 0xFF000000ul, STROKE_DEST, STROKE_DEST);
@@ -4134,7 +4137,7 @@ static int test_fill_tiled_strokes(Display *display)
     XSetDashes(display, refGc, 1, dashPattern, 2);
     XSetLineAttributes(display, gc, 0, LineOnOffDash, CapButt, JoinMiter);
     XSetLineAttributes(display, refGc, 0, LineOnOffDash, CapButt, JoinMiter);
-    XDrawLine(display, dest, gc, -20000000, -10000001, 20000000, 9999999);
+    XDrawLine(display, dest, gc, -30000, -15001, 30000, 14999);
     XDrawLine(display, ref, refGc, -100, -51, 100, 49);
     cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST, AllPlanes,
                       ZPixmap);
@@ -4175,6 +4178,48 @@ static int test_fill_tiled_strokes(Display *display)
     XDestroyImage(shortLine);
     XSetFunction(display, gc, GXcopy);
     XSetFunction(display, refGc, GXcopy);
+
+    /* The tile is converted once for a run of fills, and again after it is
+     * drawn on, when the next fill must show the new pixels.
+     */
+    {
+        unsigned long changed[TILE_H][TILE_W];
+        RenderStatsSnapshot first, second, third;
+        clear_drawable(display, dest, gc, 0xFF000000ul, STROKE_DEST,
+                       STROKE_DEST);
+        XSetFillStyle(display, gc, FillTiled);
+        XSetTSOrigin(display, gc, 0, 0);
+        XSetFunction(display, gc, GXcopy);
+        renderStatsSetEnabled(True);
+        renderStatsSnapshot(&first);
+        XFillRectangle(display, dest, gc, 0, 0, TILE_W * 2, TILE_H * 2);
+        XSync(display, False);
+        renderStatsSnapshot(&second);
+        XFillRectangle(display, dest, gc, TILE_W * 2, 0, TILE_W * 2,
+                       TILE_H * 2);
+        XSync(display, False);
+        renderStatsSnapshot(&third);
+        renderStatsSetEnabled(False);
+        CHECK(renderStatsDelta(&first, &second, RENDER_STAT_TILE_SNAPSHOTS) <=
+                      1 &&
+                  renderStatsDelta(&second, &third,
+                                   RENDER_STAT_TILE_SNAPSHOTS) == 0,
+              "a warm tile was converted again for the next fill");
+
+        CHECK(make_tile(display, tile, tileGc, 90, changed),
+              "changed tile paint");
+        XFillRectangle(display, dest, gc, 0, 0, TILE_W * 2, TILE_H * 2);
+        cross = XGetImage(display, dest, 0, 0, STROKE_DEST, STROKE_DEST,
+                          AllPlanes, ZPixmap);
+        CHECK(cross != NULL, "changed tile readback");
+        CHECK((XGetPixel(cross, 1, 1) & 0xFFFFFFul) ==
+                      (tile_expect(changed, 1, 1, 0, 0) & 0xFFFFFFul) &&
+                  (XGetPixel(cross, 5, 4) & 0xFFFFFFul) ==
+                      (tile_expect(changed, 5, 4, 0, 0) & 0xFFFFFFul),
+              "a fill after the tile changed still used the old tile");
+        XDestroyImage(cross);
+        CHECK(make_tile(display, tile, tileGc, 0, tilePx), "tile restore");
+    }
 
     /* A solid wide XOR line applies the plane mask to its entire coverage. */
     clear_drawable(display, dest, gc, 0xFF203040ul, STROKE_DEST, STROKE_DEST);
@@ -5294,6 +5339,163 @@ static int test_gxxor_self_inverse(Display *display)
     return 1;
 }
 
+/* Sparse XOR rects in no spatial order are read in small batches: four points
+ * at the corners of a large pixmap are four reads of a pixel each, not one of
+ * the whole pixmap. The points are ordered so that neither half of the list is
+ * any smaller than the whole; the box is above the small-box limit, so it is
+ * split regardless. The small-box skip in rasterOpRects is not covered here.
+ */
+static int test_raster_op_sparse_batches(Display *display)
+{
+    enum { SIZE = 2048 };
+    Window root = RootWindow(display, DefaultScreen(display));
+    Pixmap pm = XCreatePixmap(display, root, SIZE, SIZE,
+                              (unsigned) DefaultDepth(display, 0));
+    CHECK(pm != None, "sparse batches: pixmap creation failed");
+    GC gc = XCreateGC(display, pm, 0, NULL);
+    XSetForeground(display, gc, 0xFFFFFFFF);
+    XFillRectangle(display, pm, gc, 0, 0, SIZE, SIZE);
+    XSetFunction(display, gc, GXxor);
+    XSetForeground(display, gc, 0x00FFFFFF);
+    XPoint corners[] = {
+        {0, 0}, {SIZE - 1, SIZE - 1}, {SIZE - 1, 0}, {0, SIZE - 1}};
+    XSync(display, False);
+
+    RenderStatsSnapshot before, after;
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&before);
+    XDrawPoints(display, pm, gc, corners, 4, CoordModeOrigin);
+    XSync(display, False);
+    renderStatsSnapshot(&after);
+    renderStatsSetEnabled(False);
+    CHECK(
+        renderStatsDelta(&before, &after, RENDER_STAT_READ_BYTES) < 1024 * 1024,
+        "sparse XOR points read back a large part of the pixmap");
+
+    /* White XOR 00FFFFFF leaves black. */
+    for (size_t i = 0; i < sizeof corners / sizeof corners[0]; i++) {
+        XImage *image = XGetImage(display, pm, corners[i].x, corners[i].y, 1, 1,
+                                  AllPlanes, ZPixmap);
+        CHECK(image != NULL, "sparse batches: readback failed");
+        CHECK((XGetPixel(image, 0, 0) & 0xFFFFFF) == 0,
+              "sparse XOR point was not drawn");
+        XDestroyImage(image);
+    }
+
+    /* The outline of a circle in a small box is one read of the box, not two
+     * halves that are as large as the whole.
+     */
+    XSetForeground(display, gc, 0xFFFFFFFF);
+    XSetFunction(display, gc, GXcopy);
+    XFillRectangle(display, pm, gc, 0, 0, SIZE, SIZE);
+    XSetFunction(display, gc, GXxor);
+    XSetForeground(display, gc, 0x00FFFFFF);
+    XSync(display, False);
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&before);
+    XDrawArc(display, pm, gc, 100, 100, 160, 160, 0, 360 * 64);
+    XSync(display, False);
+    renderStatsSnapshot(&after);
+    renderStatsSetEnabled(False);
+    CHECK(renderStatsDelta(&before, &after, RENDER_STAT_READ_CALLS) == 1,
+          "a circle outline in a small box was read in more than one call");
+
+    XFreeGC(display, gc);
+    XFreePixmap(display, pm);
+    return 1;
+}
+
+/* The texture byte counters follow a pixmap and a window backing through their
+ * allocation, a resize that holds the old and new backing together, and their
+ * release, with areas known in advance.
+ */
+static int test_texture_byte_counters(Display *display)
+{
+    enum { PW = 64, PH = 32, WW = 40, WH = 30, NW = 80, NH = 60 };
+    int screen = DefaultScreen(display);
+    Window root = RootWindow(display, screen);
+    RenderStatsSnapshot base, s;
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&base);
+    const uint64_t pixmapBytes = (uint64_t) PW * PH * 4;
+    const uint64_t oldBacking = (uint64_t) WW * WH * 4;
+    const uint64_t newBacking = (uint64_t) NW * NH * 4;
+
+    Pixmap pm = XCreatePixmap(display, root, PW, PH,
+                              (unsigned int) DefaultDepth(display, screen));
+    CHECK(pm != None, "texture bytes: XCreatePixmap failed");
+    renderStatsSnapshot(&s);
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES] ==
+              base.counts[RENDER_STAT_TEXTURE_BYTES] + pixmapBytes,
+          "texture bytes: a pixmap was not charged its area");
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES_PEAK] >=
+              s.counts[RENDER_STAT_TEXTURE_BYTES],
+          "texture bytes: the peak is under the level");
+    XFreePixmap(display, pm);
+    renderStatsSnapshot(&s);
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES] ==
+              base.counts[RENDER_STAT_TEXTURE_BYTES],
+          "texture bytes: a freed pixmap was not released");
+
+    Window window = XCreateSimpleWindow(display, root, 10, 10, WW, WH, 0, 0, 0);
+    CHECK(window != None, "texture bytes: window creation failed");
+    XMapWindow(display, window);
+    GC gc = XCreateGC(display, window, 0, NULL);
+    XFillRectangle(display, window, gc, 0, 0, WW, WH);
+    XFlush(display);
+    renderStatsSnapshot(&s);
+    uint64_t withWindow = s.counts[RENDER_STAT_TEXTURE_BYTES];
+    CHECK(withWindow == base.counts[RENDER_STAT_TEXTURE_BYTES] + oldBacking,
+          "texture bytes: a window backing was not charged its area");
+
+    /* Start the peak from the level so the resize's own high-water mark shows,
+     * and resize once: the old and new backing are alive together.
+     */
+    renderStatsTexturePeakReset();
+    XResizeWindow(display, window, NW, NH);
+    XFlush(display);
+    renderStatsSnapshot(&s);
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES] ==
+              base.counts[RENDER_STAT_TEXTURE_BYTES] + newBacking,
+          "texture bytes: a resized backing left the old one charged");
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES_PEAK] >=
+              base.counts[RENDER_STAT_TEXTURE_BYTES] + oldBacking + newBacking,
+          "texture bytes: the peak missed the old and new backing together");
+
+    XFreeGC(display, gc);
+    XDestroyWindow(display, window);
+    XFlush(display);
+    renderStatsSnapshot(&s);
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES] ==
+              base.counts[RENDER_STAT_TEXTURE_BYTES],
+          "texture bytes: a destroyed window was not released");
+
+    /* A pixmap made while counting was off is not charged, and freeing it must
+     * not take the bytes of one made after counting came on.
+     */
+    renderStatsSetEnabled(False);
+    Pixmap unseen = XCreatePixmap(display, root, PW, PH,
+                                  (unsigned int) DefaultDepth(display, screen));
+    renderStatsSetEnabled(True);
+    Pixmap seen = XCreatePixmap(display, root, PW, PH,
+                                (unsigned int) DefaultDepth(display, screen));
+    CHECK(unseen != None && seen != None, "texture bytes: pixmaps failed");
+    XFreePixmap(display, unseen);
+    renderStatsSnapshot(&s);
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES] ==
+              base.counts[RENDER_STAT_TEXTURE_BYTES] + pixmapBytes,
+          "texture bytes: freeing an uncounted pixmap took a counted one's");
+    renderStatsSetEnabled(False);
+    XFreePixmap(display, seen);
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&s);
+    CHECK(s.counts[RENDER_STAT_TEXTURE_BYTES] ==
+              base.counts[RENDER_STAT_TEXTURE_BYTES],
+          "texture bytes: a counted pixmap freed while off stayed charged");
+    renderStatsSetEnabled(False);
+    return 1;
+}
+
 /* The lazy readback cache must collapse a run of XGetImage calls on an
  * unchanged Pixmap into a single SDL_RenderReadPixels, and a draw between reads
  * must invalidate the cache so the next read reflects the new pixels.
@@ -5313,6 +5515,9 @@ static int test_pixmap_readback_cache(Display *display)
 
     unsigned long before = x11compat_pixmap_readback_reads;
     unsigned long whiteVal = 0;
+    RenderStatsSnapshot setup, cold, warm;
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&setup);
     for (int i = 0; i < LOOPS; i++) {
         XImage *img =
             XGetImage(display, pm, 0, 0, TEST_W, TEST_H, AllPlanes, ZPixmap);
@@ -5322,7 +5527,24 @@ static int test_pixmap_readback_cache(Display *display)
             whiteVal = px;
         CHECK(px == whiteVal, "cached readback returned inconsistent pixels");
         XDestroyImage(img);
+        if (i == 0)
+            renderStatsSnapshot(&cold);
     }
+    renderStatsSnapshot(&warm);
+    renderStatsSetEnabled(False);
+
+    /* The cold read takes the whole pixmap once, in RGBA8888; the warm ones
+     * take nothing.
+     */
+    CHECK(renderStatsDelta(&setup, &cold, RENDER_STAT_READ_CALLS) == 1 &&
+              renderStatsDelta(&setup, &cold, RENDER_STAT_READ_PIXELS) ==
+                  TEST_W * TEST_H &&
+              renderStatsDelta(&setup, &cold, RENDER_STAT_READ_BYTES) ==
+                  TEST_W * TEST_H * 4,
+          "the cold pixmap read was not one read of every pixel");
+    CHECK(renderStatsDelta(&cold, &warm, RENDER_STAT_READ_CALLS) == 0 &&
+              renderStatsDelta(&cold, &warm, RENDER_STAT_READ_BYTES) == 0,
+          "warm pixmap reads still read from the renderer");
     unsigned long reads = x11compat_pixmap_readback_reads - before;
     CHECK(reads == 1,
           "N XGetImage calls on an unchanged Pixmap issued more than one "
@@ -13813,8 +14035,13 @@ static int test_clip_mask(Display *display)
     GC gc = XCreateGC(display, window, 0, NULL);
     CHECK(XSetClipMask(display, gc, mask), "clip mask: not accepted");
     GraphicContext *context = GET_GC(gc);
-    CHECK(context->clipRectCount == 1 && context->clipRects[0].h == 3,
-          "clip mask: equal rows were not merged");
+    {
+        int boxCount;
+        pixman_box32_t *boxes =
+            pixman_region32_rectangles(&context->clipRegion, &boxCount);
+        CHECK(boxCount == 1 && boxes[0].y2 - boxes[0].y1 == 3,
+              "clip mask: equal rows were not merged");
+    }
     unsigned long next = NextRequest(display);
     XSetClipMask(display, gc, mask);
     CHECK(NextRequest(display) == next + 1,
@@ -13854,9 +14081,14 @@ static int test_clip_mask(Display *display)
     XSetErrorHandler(oldHandler);
     GET_GC(failing)->font = None;
     XFreeGC(display, failing);
-    CHECK(!copied && GET_GC(copy)->clipRects[0].w == 4 &&
-              GET_GC(copy)->clipOriginX == 5,
-          "clip mask: a failed XCopyGC changed the clip");
+    {
+        int boxCount;
+        pixman_box32_t *boxes =
+            pixman_region32_rectangles(&GET_GC(copy)->clipRegion, &boxCount);
+        CHECK(!copied && boxCount == 1 && boxes[0].x2 - boxes[0].x1 == 4 &&
+                  GET_GC(copy)->clipOriginX == 5,
+              "clip mask: a failed XCopyGC changed the clip");
+    }
 
     /* A copy from outside its source paints and reports only inside the clip.
      */
@@ -19240,6 +19472,71 @@ static int test_present_dirty_rect_coalescing(Display *display)
     return 1;
 }
 
+/* A present of known damage reads back exactly its area: the counters that the
+ * per-window rows of the render-stats file are made from.
+ */
+static int test_present_read_accounting(Display *display)
+{
+    enum { W = 64, H = 48 };
+    Window root = DefaultRootWindow(display);
+    Window window = XCreateSimpleWindow(display, root, 40, 40, W, H, 0, 0, 0);
+    CHECK(window != None, "present accounting: window creation failed");
+    CHECK(XMapWindow(display, window), "present accounting: map failed");
+    GC gc = XCreateGC(display, window, 0, NULL);
+    CHECK(gc, "present accounting: GC creation failed");
+    XSetForeground(display, gc, 0xFF00FF00);
+    CHECK(XFillRectangle(display, window, gc, 0, 0, W, H),
+          "present accounting: fill failed");
+    XFlush(display);
+    drawWindowDataToScreen();
+
+    WindowStruct *top = GET_WINDOW_STRUCT(window);
+    CHECK(top->sdlWindow != NULL, "present accounting: window not realized");
+
+    /* Settled: the next present carries only what is marked below. */
+    SDL_Rect damage = {2, 3, 4, 5};
+    markWindowNeedsPresentRect(window, &damage);
+    RenderStatsSnapshot before, after;
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&before);
+    drawWindowDataToScreen();
+    renderStatsSnapshot(&after);
+    renderStatsSetEnabled(False);
+    CHECK(!top->needsPresent, "present accounting: the damage was not shown");
+    CHECK(renderStatsDelta(&before, &after, RENDER_STAT_READ_CALLS) == 1,
+          "present accounting: a 4x5 damage took other than one read");
+    CHECK(renderStatsDelta(&before, &after, RENDER_STAT_READ_PIXELS) == 20,
+          "present accounting: a 4x5 damage did not read 20 pixels");
+    CHECK(renderStatsDelta(&before, &after, RENDER_STAT_READ_BYTES) == 80,
+          "present accounting: a 4x5 damage did not read 80 bytes");
+
+    /* Nothing marked, nothing read. */
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&before);
+    drawWindowDataToScreen();
+    renderStatsSnapshot(&after);
+    renderStatsSetEnabled(False);
+    CHECK(renderStatsDelta(&before, &after, RENDER_STAT_READ_CALLS) == 0,
+          "present accounting: an idle present read pixels back");
+
+    /* Marking the whole window reads every pixel of it. */
+    markWindowNeedsPresentRect(window, NULL);
+    SDL_Rect whole = {0, 0, W, H};
+    markWindowNeedsPresentRect(window, &whole);
+    renderStatsSetEnabled(True);
+    renderStatsSnapshot(&before);
+    drawWindowDataToScreen();
+    renderStatsSnapshot(&after);
+    renderStatsSetEnabled(False);
+    CHECK(renderStatsDelta(&before, &after, RENDER_STAT_READ_PIXELS) ==
+              (uint64_t) W * H,
+          "present accounting: a whole-window present missed pixels");
+
+    XFreeGC(display, gc);
+    XDestroyWindow(display, window);
+    return 1;
+}
+
 /* Child windows share the top-level backing, so a child's pixels linger there
  * after it moves. When the old and new footprints overlap, clearing the vacated
  * area must not be clipped by the child at its new position, or stale pixels in
@@ -19916,6 +20213,90 @@ static int test_shape_mask(Display *display)
     return 1;
 }
 
+/* Sliding a bounding shape uncovers part of what lies behind the window, which
+ * has to show the parent and ask the parent's client to draw it.
+ */
+static int test_shape_offset_exposes_parent(Display *display)
+{
+    Window root = RootWindow(display, DefaultScreen(display));
+    Window parent = XCreateSimpleWindow(display, root, 0, 0, 100, 100, 0, 0, 0);
+    Window child =
+        XCreateSimpleWindow(display, parent, 10, 10, 40, 40, 0, 0, 0);
+    CHECK(parent != None && child != None, "shape expose: window creation");
+    XSelectInput(display, parent, ExposureMask);
+    XMapWindow(display, parent);
+    XMapWindow(display, child);
+    XRectangle half = {0, 0, 20, 40};
+    XShapeCombineRectangles(display, child, ShapeBounding, 0, 0, &half, 1,
+                            ShapeSet, Unsorted);
+    XSync(display, False);
+    XEvent event;
+    while (XCheckTypedWindowEvent(display, parent, Expose, &event))
+        ;
+
+    XShapeOffsetShape(display, child, ShapeBounding, 10, 0);
+    XSync(display, False);
+    Bool exposed = XCheckTypedWindowEvent(display, parent, Expose, &event);
+    XDestroyWindow(display, child);
+    XDestroyWindow(display, parent);
+    XSync(display, False);
+    CHECK(exposed, "shape expose: sliding a shape did not expose the parent");
+    return 1;
+}
+
+/* A shape offset far outside the window leaves the mask wholly outside it, so
+ * the bounding shape cuts out the whole window instead of leaving it painted.
+ */
+static int test_shape_mask_far_offset(Display *display)
+{
+    enum { W = 16, H = 16, FAR = 1 << 28 };
+    Window root = DefaultRootWindow(display);
+    int depth = DefaultDepth(display, DefaultScreen(display));
+    Window window = XCreateSimpleWindow(display, root, 0, 0, W, H, 0, 0, 0);
+    CHECK(window != None, "shape far: window creation failed");
+    CHECK(XMapWindow(display, window), "shape far: window map failed");
+    GC gc = XCreateGC(display, window, 0, NULL);
+    CHECK(gc, "shape far: GC creation failed");
+    XSetForeground(display, gc, 0xFF0000FF);
+    CHECK(XFillRectangle(display, window, gc, 0, 0, W, H),
+          "shape far: baseline fill failed");
+
+    Pixmap mask = XCreatePixmap(display, window, W, H, depth);
+    CHECK(mask != None, "shape far: mask creation failed");
+    GC maskGC = XCreateGC(display, mask, 0, NULL);
+    CHECK(maskGC, "shape far: mask GC creation failed");
+    XSetForeground(display, maskGC, 0xFFFFFFFF);
+    CHECK(XFillRectangle(display, mask, maskGC, 0, 0, W, H),
+          "shape far: mask fill failed");
+    XFreeGC(display, maskGC);
+
+    const int offsets[][2] = {
+        {FAR, 0},           {-FAR, 0},         {0, FAR},     {0, -FAR},
+        {INT_MAX, 0},       {INT_MIN, 0},      {0, INT_MAX}, {0, INT_MIN},
+        {INT_MAX, INT_MAX}, {INT_MIN, INT_MIN}};
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+        XSetForeground(display, gc, 0xFF0000FF);
+        CHECK(XFillRectangle(display, window, gc, 0, 0, W, H),
+              "shape far: refill failed");
+        XShapeCombineMask(display, window, ShapeBounding, offsets[i][0],
+                          offsets[i][1], mask, ShapeSet);
+        XImage *image =
+            XGetImage(display, window, 0, 0, W, H, AllPlanes, ZPixmap);
+        CHECK(image != NULL, "shape far: readback failed");
+        int blue = 0;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+                blue += (XGetPixel(image, x, y) & 0xFFFFFF) == 0x0000FF;
+        XDestroyImage(image);
+        CHECK(blue == 0, "shape far: window kept pixels outside the shape");
+        XShapeCombineMask(display, window, ShapeBounding, 0, 0, None, ShapeSet);
+    }
+    XFreePixmap(display, mask);
+    XFreeGC(display, gc);
+    XDestroyWindow(display, window);
+    return 1;
+}
+
 /* Bounding and clip masks must compose by intersection: a pixel is preserved
  * when EITHER mask excludes it. Install two disjoint holes, one via
  * ShapeBounding and one via ShapeClip, and verify that pixels in either hole
@@ -20492,6 +20873,24 @@ static int test_sibling_occlusion_respects_shape(Display *display)
     return 1;
 }
 
+/* Whether a fill of window reaches the pixel (x, y): fills it with a color and
+ * with another one, and sees if it changed.
+ */
+static Bool fill_reaches_pixel(Display *display,
+                               Window window,
+                               GC gc,
+                               int x,
+                               int y)
+{
+    unsigned long seen[2];
+    for (int i = 0; i < 2; i++) {
+        XSetForeground(display, gc, i ? 0xFF102030 : 0xFF405060);
+        XFillRectangle(display, window, gc, 0, 0, 32, 24);
+        seen[i] = pixel_at(display, window, x, y);
+    }
+    return seen[0] != seen[1];
+}
+
 /* A bounding shape hides nothing outside its own window, however far it
  * extends. Xvfb draws there too.
  */
@@ -20563,6 +20962,30 @@ static int test_sibling_occlusion_shape_ends_at_frame(Display *display)
           "shape extent: a shape hid pixels outside its window");
     CHECK(postOpen != preOpen,
           "shape extent: open lower pixel did not receive fill");
+
+    /* Move the upper window over the lower one and change its shape, which has
+     * to change what it hides: replaced, offset, then cleared. Lower pixels
+     * (8,2) and (13,2) lie under columns 12 and 17 of the parent, and (20,2)
+     * past the upper window's frame.
+     */
+    XMoveWindow(display, upper, 10, 8);
+    XRectangle part = {0, 0, 4, 16};
+    XShapeCombineRectangles(display, upper, ShapeBounding, 0, 0, &part, 1,
+                            ShapeSet, Unsorted);
+    CHECK(!fill_reaches_pixel(display, lower, gc, 8, 2) &&
+              fill_reaches_pixel(display, lower, gc, 13, 2) &&
+              fill_reaches_pixel(display, lower, gc, 20, 2),
+          "shape extent: a replaced shape hid the wrong pixels");
+    XShapeOffsetShape(display, upper, ShapeBounding, 4, 0);
+    CHECK(fill_reaches_pixel(display, lower, gc, 8, 2) &&
+              !fill_reaches_pixel(display, lower, gc, 13, 2) &&
+              fill_reaches_pixel(display, lower, gc, 20, 2),
+          "shape extent: an offset shape hid the wrong pixels");
+    XShapeCombineMask(display, upper, ShapeBounding, 0, 0, None, ShapeSet);
+    CHECK(!fill_reaches_pixel(display, lower, gc, 8, 2) &&
+              !fill_reaches_pixel(display, lower, gc, 13, 2) &&
+              fill_reaches_pixel(display, lower, gc, 20, 2),
+          "shape extent: a cleared shape did not hide the whole frame");
 
     XFreeGC(display, gc);
     XFreeGC(display, maskGC);
@@ -23214,6 +23637,7 @@ int main(void)
     run_test("drawing_coverage", test_drawing_coverage);
     run_test("gxxor_self_inverse", test_gxxor_self_inverse);
     run_test("pixmap_readback_cache", test_pixmap_readback_cache);
+    run_test("raster_op_sparse_batches", test_raster_op_sparse_batches);
     run_test("pixmap_readback_uncached", test_pixmap_readback_uncached);
     run_test("xgetimage_color_roundtrip", test_xgetimage_color_roundtrip);
     run_test("xshm_put_image", test_xshm_put_image);
@@ -23228,6 +23652,8 @@ int main(void)
     run_test("windows", test_windows);
     run_test("present_dirty_rect_coalescing",
              test_present_dirty_rect_coalescing);
+    run_test("present_read_accounting", test_present_read_accounting);
+    run_test("texture_byte_counters", test_texture_byte_counters);
     run_test("suppressed_show_echo_reports_no_event",
              test_suppressed_show_echo_reports_no_event);
     run_test("fonts", test_fonts);
@@ -23373,6 +23799,8 @@ int main(void)
     run_test("im_commit_ownership", test_im_commit_ownership);
     run_test("defaults", test_defaults);
     run_test("shape_mask", test_shape_mask);
+    run_test("shape_mask_far_offset", test_shape_mask_far_offset);
+    run_test("shape_offset_exposes_parent", test_shape_offset_exposes_parent);
     run_test("shape_mask_intersection", test_shape_mask_intersection);
     run_test("shape_line_tips", test_shape_line_tips);
     run_test("kept_pixels", test_kept_pixels);

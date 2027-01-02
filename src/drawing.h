@@ -25,6 +25,7 @@
 
 typedef struct PixmapStruct {
     SDL_Texture *texture;
+    uint64_t textureBytes; /* what renderStatsTextureCharge took for it */
     unsigned int width, height;
     unsigned int depth;
     _Atomic unsigned int refs;
@@ -39,6 +40,13 @@ typedef struct PixmapStruct {
      */
     SDL_Surface *readback;
     Bool readbackDirty;
+
+    /* The readback as an ARGB8888 tile, kept by the tiled fill that uses this
+     * pixmap as a tile so that a run of fills converts it once. Good only while
+     * writeSerial still equals tileArgbSerial; dropped with the readback.
+     */
+    SDL_Surface *tileArgb;
+    uint64_t tileArgbSerial;
 
     /* Incremented when X binds this pixmap for drawing, including writes that
      * happen to leave the pixel values unchanged.
@@ -123,6 +131,12 @@ Bool shapeSurfaceContains(SDL_Surface *mask,
                           int offsetY,
                           int64_t x,
                           int64_t y);
+
+/* Repaint the parent over the frame of a window whose bounding shape cuts part
+ * of it out, so the cut-out shows the parent and not what was painted there.
+ */
+void showParentThroughShape(Display *dpy, Window dest);
+
 SDL_Renderer *getWindowRenderer(Window window);
 unsigned char *glxAcquireCompositeReadback(Window window, size_t need);
 void glxCompositeToWindow(Window window,

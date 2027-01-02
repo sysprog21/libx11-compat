@@ -6,6 +6,7 @@
  */
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/extensions/shape.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -117,6 +118,78 @@ static const struct {
     {30, 3, 5, 5, 4, 4},   {8, 3, 6, 5, -2, -1},  {10, 5, 3, 2, 4, 4},
     {-4, 2, 40, 6, -4, 3}, {2, 1, 16, 10, 12, 8},
 };
+
+/* A grandchild of shaped ancestors. Its window is cut to the shape of every
+ * ancestor, so a copy out of it reports what lies outside as not viewable.
+ */
+static void shapedAncestors(Window top, Pixmap target)
+{
+    enum { CUT = 0, MOVED = 1, CLEARED = 2 };
+    Window holder =
+        XCreateSimpleWindow(dpy, top, 2, 40, 30, 16, 0, 0, 0x505050);
+    Window middle = XCreateSimpleWindow(dpy, holder, 3, 1, 24, 14, 0, 0, CHILD);
+    Window leaf = XCreateSimpleWindow(dpy, middle, 1, 1, 20, 12, 0, 0, SIBLING);
+    waitExposed(holder);
+    waitExposed(middle);
+    waitExposed(leaf);
+    for (int kind = 0; kind < 2; kind++) {
+        for (int phase = CUT; phase <= CLEARED; phase++) {
+            XRectangle part = {0, 0, 14, 16};
+            if (phase == CUT)
+                XShapeCombineRectangles(dpy, holder,
+                                        kind ? ShapeClip : ShapeBounding, 0, 0,
+                                        &part, 1, ShapeSet, Unsorted);
+            else if (phase == MOVED)
+                XShapeOffsetShape(dpy, holder, kind ? ShapeClip : ShapeBounding,
+                                  8, 0);
+            else
+                XShapeCombineMask(dpy, holder, kind ? ShapeClip : ShapeBounding,
+                                  0, 0, None, ShapeSet);
+            GC gc = XCreateGC(dpy, leaf, 0, NULL);
+            XSetForeground(dpy, gc, SIBLING);
+            XFillRectangle(dpy, leaf, gc, 0, 0, 20, 12);
+            fill(target, OLD);
+            XSync(dpy, True);
+            printf("ancestors %s shape %s, area 0\n",
+                   kind ? "clip" : "bounding",
+                   phase == CUT     ? "set"
+                   : phase == MOVED ? "moved"
+                                    : "cleared");
+            XCopyArea(dpy, leaf, target, gc, 0, 0, 20, 12, 2, 1);
+            report(target);
+            XFreeGC(dpy, gc);
+        }
+        XShapeCombineMask(dpy, holder, kind ? ShapeClip : ShapeBounding, 0, 0,
+                          None, ShapeSet);
+    }
+    XDestroyWindow(dpy, holder);
+}
+
+/* A child moved partly outside the shape of its parent. What lies outside the
+ * shape belongs to the grandparent, so the child must not paint there, and the
+ * pixels it left behind show the parent again.
+ */
+static void movedUnderShape(Window top)
+{
+    Window stage = XCreateSimpleWindow(dpy, top, 50, 0, W, H, 0, 0, 0x606060);
+    waitExposed(stage);
+    Window parent = XCreateSimpleWindow(dpy, stage, 0, 0, W, H, 0, 0, 0x505050);
+    XRectangle inside = {0, 0, 20, H};
+    XShapeCombineRectangles(dpy, parent, ShapeBounding, 0, 0, &inside, 1,
+                            ShapeSet, Unsorted);
+    Window child =
+        XCreateSimpleWindow(dpy, parent, 0, 0, 10, 10, 0, 0, SIBLING);
+    waitExposed(parent);
+    waitExposed(child);
+    XSync(dpy, False);
+    printf("before the move\n");
+    report(stage);
+    XMoveWindow(dpy, child, 18, 0);
+    XSync(dpy, False);
+    printf("child moved from x 0 to 18 under a parent shaped to x < 20\n");
+    report(stage);
+    XDestroyWindow(dpy, stage);
+}
 
 int main(void)
 {
@@ -242,6 +315,8 @@ int main(void)
             }
         }
     }
+    shapedAncestors(top, target);
+    movedUnderShape(top);
     XCloseDisplay(dpy);
     return 0;
 }

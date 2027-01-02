@@ -58,12 +58,6 @@ Bool pathAddArc(Path *path,
                 double startRad,
                 double sweepRad,
                 int arcMode);
-Bool pathStrokePolyline(Path *out,
-                        const PathPoint *points,
-                        size_t count,
-                        double width,
-                        int capStyle,
-                        int joinStyle);
 Bool pathPointIsBreak(PathPoint point);
 
 #endif /* PATH_PATH_H */

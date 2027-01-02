@@ -1,10 +1,13 @@
 #include <X11/Xatom.h>
 #include <X11/Xft/Xft.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include "render-stats.h"
 
 #define CHECK(cond)                                                        \
     do {                                                                   \
@@ -321,6 +324,187 @@ static void checkGlyphFallback(Display *display)
     XftFontClose(display, font);
 }
 
+static uint64_t faceOpens(void)
+{
+    RenderStatsSnapshot now;
+    renderStatsSnapshot(&now);
+    return now.counts[RENDER_STAT_XFT_FACE_OPENS];
+}
+
+static XftFont *openMono(Display *display, int index, double size)
+{
+    FcPattern *request = FcPatternCreate();
+    CHECK(request);
+    CHECK(FcPatternAddString(request, FC_FILE, (const FcChar8 *) monoPath));
+    CHECK(FcPatternAddInteger(request, FC_INDEX, index));
+    CHECK(FcPatternAddDouble(request, FC_PIXEL_SIZE, size));
+    XftFont *font = XftFontOpenPattern(display, request);
+    FcPatternDestroy(request);
+    CHECK(font);
+    return font;
+}
+
+static int glyphWidth(Display *display, XftFont *font)
+{
+    FcChar32 ch = 'A';
+    XGlyphInfo extents;
+    XftTextExtents32(display, font, &ch, 1, &extents);
+    return extents.xOff;
+}
+
+/* Fonts asking for one face share it, and the face outlives whichever closes
+ * first. Other collection indices and sizes are other faces.
+ */
+static void checkSharedFaces(Display *display)
+{
+    renderStatsSetEnabled(True);
+    for (int closeFirst = 0; closeFirst < 2; closeFirst++) {
+        uint64_t start = faceOpens();
+        XftFont *a = openMono(display, 0, 16);
+        XftFont *b = openMono(display, 0, 16);
+        CHECK(faceOpens() == start + 1);
+        int width = glyphWidth(display, a);
+        CHECK(width > 0 && width == glyphWidth(display, b));
+        CHECK(a->max_advance_width == b->max_advance_width);
+        XftFont *other = openMono(display, 1, 16);
+        XftFont *larger = openMono(display, 0, 24);
+        CHECK(faceOpens() == start + 3);
+        XftFontClose(display, closeFirst ? b : a);
+        XftFont *survivor = closeFirst ? a : b;
+        CHECK(glyphWidth(display, survivor) == width);
+        CHECK(XftCharExists(display, survivor, 'A'));
+        XftFontClose(display, survivor);
+        XftFontClose(display, other);
+        XftFontClose(display, larger);
+
+        /* With every handle closed the face is gone, so this opens again. */
+        XftFont *again = openMono(display, 0, 16);
+        CHECK(faceOpens() == start + 4);
+        XftFontClose(display, again);
+    }
+    renderStatsSetEnabled(False);
+}
+
+/* Two requests that settle on one fallback face open it once between them: the
+ * second finds the face the first still holds. Either font may be closed first
+ * and the other keeps measuring.
+ */
+static XftFont *openCjkFallback(Display *display)
+{
+    FcPattern *request = FcPatternCreate();
+    FcCharSet *charset = FcCharSetCreate();
+    CHECK(request && charset);
+    CHECK(FcCharSetAddChar(charset, 0x4e00));
+    CHECK(FcPatternAddCharSet(request, FC_CHARSET, charset));
+    CHECK(FcPatternAddString(request, FC_FILE, (const FcChar8 *) latinPath));
+    FcCharSetDestroy(charset);
+    XftFont *font = XftFontOpenPattern(display, request);
+    CHECK(font);
+    return font;
+}
+
+static void checkSharedFallback(Display *display)
+{
+    renderStatsSetEnabled(True);
+    for (int closeFirst = 0; closeFirst < 2; closeFirst++) {
+        uint64_t start = faceOpens();
+        XftFont *a = openCjkFallback(display);
+        uint64_t firstCost = faceOpens() - start;
+        start = faceOpens();
+        XftFont *b = openCjkFallback(display);
+        uint64_t secondCost = faceOpens() - start;
+        CHECK(firstCost > 0 && secondCost < firstCost);
+
+        FcChar32 cjk = 0x4e00;
+        XGlyphInfo extents;
+        XftFont *gone = closeFirst ? a : b;
+        XftFont *kept = closeFirst ? b : a;
+        XftFontClose(display, gone);
+        XftTextExtents32(display, kept, &cjk, 1, &extents);
+        CHECK(extents.xOff > 0);
+        XftFontClose(display, kept);
+    }
+    renderStatsSetEnabled(False);
+}
+
+/* A request for a letter and a CJK ideograph fits no single face, so the search
+ * rejects candidates and ends on a best-effort one. Every rejected candidate
+ * must be released: once all the fonts are closed, asking again opens as many
+ * faces as the first time did, instead of finding leaked ones still open.
+ */
+static void checkPartialFallbackReleases(Display *display)
+{
+    renderStatsSetEnabled(True);
+    uint64_t costs[2] = {0, 0};
+    for (int round = 0; round < 2; round++) {
+        FcPattern *request = FcPatternCreate();
+        FcCharSet *charset = FcCharSetCreate();
+        CHECK(request && charset);
+        CHECK(FcCharSetAddChar(charset, 'A'));
+        CHECK(FcCharSetAddChar(charset, 0x4e00));
+        CHECK(FcPatternAddCharSet(request, FC_CHARSET, charset));
+        CHECK(
+            FcPatternAddString(request, FC_FILE, (const FcChar8 *) latinPath));
+        FcCharSetDestroy(charset);
+        uint64_t start = faceOpens();
+        XftFont *font = XftFontOpenPattern(display, request);
+        costs[round] = faceOpens() - start;
+        CHECK(font);
+        XftFontClose(display, font);
+    }
+    CHECK(costs[0] > 0 && costs[0] == costs[1]);
+    renderStatsSetEnabled(False);
+}
+
+/* Two handles of one shared face, used from two threads at once. SDL_ttf does
+ * not allow that on one font without the face's own lock, so measuring and
+ * asking for glyphs from both must still finish with the right answers.
+ */
+typedef struct {
+    Display *display;
+    XftFont *font;
+    int salt;
+    int failures;
+} FaceWorker;
+
+static void *faceWorker(void *argument)
+{
+    FaceWorker *worker = argument;
+    XGlyphInfo narrow, wide;
+    for (int i = 0; i < 400; i++) {
+        /* A new string each time, so the extents cache cannot answer. */
+        char text[64];
+        int length = snprintf(text, sizeof text, "w%d-%d", worker->salt, i);
+        XftTextExtentsUtf8(worker->display, worker->font,
+                           (const FcChar8 *) text, length, &narrow);
+        snprintf(text, sizeof text, "wide %d-%d wide", worker->salt, i);
+        XftTextExtentsUtf8(worker->display, worker->font,
+                           (const FcChar8 *) text, (int) strlen(text), &wide);
+        if (wide.xOff <= narrow.xOff ||
+            !XftCharExists(worker->display, worker->font, 'A'))
+            worker->failures++;
+    }
+    return NULL;
+}
+
+static void checkSharedFaceThreads(Display *display)
+{
+    FaceWorker workers[2] = {
+        {display, openMono(display, 0, 16), 1, 0},
+        {display, openMono(display, 0, 16), 2, 0},
+    };
+    pthread_t threads[2];
+    CHECK(workers[0].font && workers[1].font);
+    for (int i = 0; i < 2; i++)
+        CHECK(pthread_create(&threads[i], NULL, faceWorker, &workers[i]) == 0);
+    for (int i = 0; i < 2; i++)
+        CHECK(pthread_join(threads[i], NULL) == 0);
+    for (int i = 0; i < 2; i++) {
+        CHECK(workers[i].failures == 0);
+        XftFontClose(display, workers[i].font);
+    }
+}
+
 static void checkCjkDiscovery(void)
 {
     FcPattern *request = FcPatternCreate();
@@ -581,6 +765,12 @@ int main(void)
     CHECK(XSetFontPath(display, paths, 1));
     checkCjkDiscovery();
     checkGlyphFallback(display);
+    if (metadata) {
+        checkSharedFaces(display);
+        checkSharedFaceThreads(display);
+    }
+    checkSharedFallback(display);
+    checkPartialFallbackReleases(display);
     checkSort(metadata);
     if (metadata) {
         checkList();

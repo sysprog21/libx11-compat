@@ -258,12 +258,12 @@ static void populateWindowEntry(UiSnapshotWindow *entry, Window window)
     entry->sdl_flags = ws->sdlWindow ? SDL_GetWindowFlags(ws->sdlWindow) : 0;
     entry->override_redirect = ws->overrideRedirect ? 1 : 0;
     entry->map_state = (int) ws->mapState;
-    entry->shape_bounding = ws->shapeBoundingMask ? 1 : 0;
+    entry->shape_bounding = ws->shapeBounding.mask ? 1 : 0;
     entry->shape_bounding_origin = windowPointInsideBoundingShape(ws, 0, 0);
     entry->shape_bounding_bottom_left =
         ws->h > 0 ? windowPointInsideBoundingShape(ws, 0, (int) ws->h - 1) : 0;
     entry->shape_bounding_bottom_left_hit = shapeBottomLeftHitsSelf(ws, window);
-    entry->shape_clip = ws->shapeClipMask ? 1 : 0;
+    entry->shape_clip = ws->shapeClip.mask ? 1 : 0;
     entry->event_mask = ws->eventMask;
     entry->wm_class[0] = '\0';
     entry->wm_name[0] = '\0';

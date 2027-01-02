@@ -730,7 +730,7 @@ jobs:
   # MOTIF_BUILD_PKGS autoreconf chain and the MOTIF_YACC override.
   xnedit-differential:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       MOTIF_YACC: "bison -y"
     steps:
@@ -806,6 +806,49 @@ jobs:
           XNEDIT_DIFF_LOCAL: "1"
           XNEDIT_DIFF_JOBS: "2"
         run: make check-differential-xnedit
+
+      - name: Run XNEdit timed menu replays
+        id: timed-replays
+        # The two replays that carry the latency spans, the RSS ceiling and the
+        # texture byte ceiling. Their order-only prerequisites run first
+        # (startup, fixture, resize and resize-file-menu), so six replays run
+        # and one failing stops the ones after it. xnedit-text-fonts-dialog is
+        # left out: it does not pass on every host yet. A timing regression is
+        # advisory (XNEDIT_LATENCY_ARGS), but a required span with no
+        # observation still fails the recipe.
+        # continue-on-error until a run on the runner has shown it is stable;
+        # BEN3.7 in TODO.md drops it.
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          make -j1 SDL_BACKEND=sdl2 UI_REPLAY_XVFB=--xvfb \
+            build/ui-smoke/xnedit-file-menu/.stamp \
+            build/ui-smoke/xnedit-preferences-menu/.stamp
+
+      - name: Report the XNEdit timed replay outcome
+        # continue-on-error turns a failure into a green step; say which it was.
+        if: ${{ !cancelled() && steps.timed-replays.conclusion != 'skipped' }}
+        env:
+          OUTCOME: ${{ steps.timed-replays.outcome }}
+        run: |
+          echo "XNEdit timed replays: $OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+          [ "$OUTCOME" = success ] ||
+            echo "::warning::XNEdit timed replays $OUTCOME (advisory until BEN3.7)"
+
+      - name: Upload XNEdit latency and counter artifacts
+        if: ${{ !cancelled() && steps.timed-replays.conclusion != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: xnedit-timed-replays
+          path: |
+            build/ui-smoke/xnedit-*/results.tsv
+            build/ui-smoke/xnedit-*/latency.json
+            build/ui-smoke/xnedit-*/timeline.jsonl
+            build/ui-smoke/xnedit-*/render-counters.json
+            build/ui-smoke/xnedit-*/logs
+            build/ui-smoke/xnedit-*/screens
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Upload XNEdit differential artifacts on failure
         if: failure()

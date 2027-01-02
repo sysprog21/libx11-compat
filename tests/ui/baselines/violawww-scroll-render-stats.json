@@ -1,0 +1,36 @@
+{
+  "budgets": {
+    "linux-sdl2-software": {
+      "caps": {
+        "max_window_read_bytes": 2880000,
+        "max_window_read_calls": 20,
+        "successful_presents": 133,
+        "total_read_pixels": 42205862
+      },
+      "headroom": 1.25,
+      "observed": {
+        "max_window_read_bytes": 2304000,
+        "max_window_read_calls": 16,
+        "successful_presents": 106,
+        "total_read_pixels": 33764689
+      },
+      "runs": 5
+    },
+    "linux-sdl3-accelerated": {
+      "caps": {
+        "max_window_read_bytes": 2880000,
+        "max_window_read_calls": 20,
+        "successful_presents": 113,
+        "total_read_pixels": 30797973
+      },
+      "headroom": 1.25,
+      "observed": {
+        "max_window_read_bytes": 2304000,
+        "max_window_read_calls": 16,
+        "successful_presents": 90,
+        "total_read_pixels": 24638378
+      },
+      "runs": 5
+    }
+  }
+}

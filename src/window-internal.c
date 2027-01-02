@@ -1,5 +1,6 @@
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 
 #include "window-internal.h"
@@ -12,6 +13,7 @@
 #include "input.h"
 #include "colors.h"
 #include "replay-target.h"
+#include "render-stats.h"
 #include "selection.h"
 #include "timeline.h"
 #include "util.h"
@@ -188,6 +190,7 @@ void initWindowStruct(WindowStruct *windowStruct,
     windowStruct->colormap = colormap;
     windowStruct->visual = visual;
     windowStruct->sdlTexture = NULL;
+    windowStruct->sdlTextureBytes = 0;
     windowStruct->sdlWindow = NULL;
     windowStruct->borrowedSdlWindow = False;
     windowStruct->glxMetalView = NULL;
@@ -238,12 +241,8 @@ void initWindowStruct(WindowStruct *windowStruct,
     windowStruct->doNotPropagateMask = NoEventMask;
     windowStruct->overrideRedirect = False;
     windowStruct->internal = False;
-    windowStruct->shapeBoundingMask = NULL;
-    windowStruct->shapeBoundingOffsetX = 0;
-    windowStruct->shapeBoundingOffsetY = 0;
-    windowStruct->shapeClipMask = NULL;
-    windowStruct->shapeClipOffsetX = 0;
-    windowStruct->shapeClipOffsetY = 0;
+    shapeMaskInit(&windowStruct->shapeBounding);
+    shapeMaskInit(&windowStruct->shapeClip);
     windowStruct->deferredTransientParent = None;
     windowStruct->deferredTransientApplied = False;
     windowStruct->popupParent = None;
@@ -264,6 +263,39 @@ void initWindowStruct(WindowStruct *windowStruct,
 #endif /* DEBUG_WINDOWS */
 }
 
+/* Who else keeps textures on a window's renderer, and must let go of them
+ * before it is destroyed. Only Xft asks so far; it lives in a library of its
+ * own and cannot be named from here.
+ */
+enum { RENDERER_HOOK_SLOTS = 4 };
+static void (*rendererHooks[RENDERER_HOOK_SLOTS])(SDL_Renderer *);
+static pthread_mutex_t rendererHookLock = PTHREAD_MUTEX_INITIALIZER;
+
+Bool registerRendererDestroyHook(void (*hook)(SDL_Renderer *))
+{
+    Bool added = False;
+    pthread_mutex_lock(&rendererHookLock);
+    for (int i = 0; i < RENDERER_HOOK_SLOTS && !added; i++) {
+        if (rendererHooks[i] == hook) {
+            added = True;
+        } else if (!rendererHooks[i]) {
+            rendererHooks[i] = hook;
+            added = True;
+        }
+    }
+    pthread_mutex_unlock(&rendererHookLock);
+    return added;
+}
+
+void unregisterRendererDestroyHook(void (*hook)(SDL_Renderer *))
+{
+    pthread_mutex_lock(&rendererHookLock);
+    for (int i = 0; i < RENDERER_HOOK_SLOTS; i++)
+        if (rendererHooks[i] == hook)
+            rendererHooks[i] = NULL;
+    pthread_mutex_unlock(&rendererHookLock);
+}
+
 void destroyWindowRenderer(SDL_Renderer *renderer)
 {
     if (!renderer)
@@ -271,6 +303,13 @@ void destroyWindowRenderer(SDL_Renderer *renderer)
     invalidatePutImageStagingTexture(renderer);
     invalidateTextCacheForRenderer(renderer);
     invalidateStippleStampsForRenderer(renderer);
+    for (int i = 0; i < RENDERER_HOOK_SLOTS; i++) {
+        pthread_mutex_lock(&rendererHookLock);
+        void (*hook)(SDL_Renderer *) = rendererHooks[i];
+        pthread_mutex_unlock(&rendererHookLock);
+        if (hook)
+            hook(renderer);
+    }
     SDL_DestroyRenderer(renderer);
 }
 
@@ -316,10 +355,8 @@ static void freeWindowStructStorage(WindowStruct *windowStruct)
     free(windowStruct->windowName);
     if (windowStruct->icon)
         SDL_FreeSurface(windowStruct->icon);
-    if (windowStruct->shapeBoundingMask)
-        SDL_FreeSurface(windowStruct->shapeBoundingMask);
-    if (windowStruct->shapeClipMask)
-        SDL_FreeSurface(windowStruct->shapeClipMask);
+    shapeMaskFree(&windowStruct->shapeBounding);
+    shapeMaskFree(&windowStruct->shapeClip);
     free(windowStruct->colormapWindows);
     free(windowStruct->presentReadback);
     free(windowStruct->glxCompositeFlip);
@@ -400,6 +437,7 @@ static void destroyScreenWindowImpl(Display *display)
         releaseActiveGrabsForUnviewableWindow(display, SCREEN_WINDOW);
         destroyWindowRenderer(windowStruct->sdlRenderer);
         windowStruct->sdlRenderer = NULL;
+        renderStatsTextureLevelReset();
         SDL_FreeSurface(screenSurface);
         screenSurface = NULL;
 
@@ -1057,12 +1095,12 @@ Window getContainingWindow(Window window, int x, int y)
 
 Bool windowPointInsideBoundingShape(WindowStruct *windowStruct, int x, int y)
 {
-    if (!windowStruct || !windowStruct->shapeBoundingMask)
+    if (!windowStruct || !windowStruct->shapeBounding.mask)
         return True;
 
-    return shapeSurfaceContains(windowStruct->shapeBoundingMask,
-                                windowStruct->shapeBoundingOffsetX,
-                                windowStruct->shapeBoundingOffsetY, x, y);
+    return shapeSurfaceContains(windowStruct->shapeBounding.mask,
+                                windowStruct->shapeBounding.offsetX,
+                                windowStruct->shapeBounding.offsetY, x, y);
 }
 
 Window getDirectChildContainingPoint(Window window, int x, int y)
@@ -1257,8 +1295,11 @@ void destroyWindow(Display *display, Window window, Bool freeParentData)
      */
     releaseWindowPresentResources(windowStruct);
     destroyWindowRenderer(windowStruct->sdlRenderer);
-    if (windowStruct->sdlTexture)
+    if (windowStruct->sdlTexture) {
+        renderStatsTextureRelease(windowStruct->sdlTextureBytes);
+        windowStruct->sdlTextureBytes = 0;
         SDL_DestroyTexture(windowStruct->sdlTexture);
+    }
 
     /* GLX offscreen-composite scratch (destroyed before the top-level renderer
      * that owns the staging texture, since children tear down before parents).
@@ -1683,64 +1724,215 @@ static Bool shapeMaskPixelActive(SDL_Surface *mask, int x, int y)
     return r || g || b;
 }
 
-/* The active pixels of a shape mask placed at (baseX, baseY), cut to "within".
- * Only that part of the mask is read. The math is 64-bit so a far-away mask
- * cannot overflow the ints pixman expects.
- */
-static void initShapeMaskRegion(SDL_Surface *mask,
-                                int64_t baseX,
-                                int64_t baseY,
-                                const pixman_box32_t *within,
-                                pixman_region32_t *out)
+void shapeMaskInit(ShapeMask *shape)
 {
-    pixman_region32_init(out);
-    int64_t left = within->x1 - baseX, right = within->x2 - baseX;
-    int64_t top = within->y1 - baseY, bottom = within->y2 - baseY;
-    if (left < 0)
-        left = 0;
-    if (top < 0)
-        top = 0;
-    if (right > mask->w)
-        right = mask->w;
-    if (bottom > mask->h)
-        bottom = mask->h;
-    for (int64_t y = top; y < bottom; y++) {
-        int64_t x = left;
-        while (x < right) {
-            while (x < right && !shapeMaskPixelActive(mask, (int) x, (int) y))
-                x++;
-            int64_t start = x;
-            while (x < right && shapeMaskPixelActive(mask, (int) x, (int) y))
-                x++;
-            if (x > start)
-                pixman_region32_union_rect(out, out, (int) (baseX + start),
-                                           (int) (baseY + y),
-                                           (unsigned int) (x - start), 1);
-        }
-    }
+    shape->mask = NULL;
+    pixman_region32_init(&shape->region);
+    shape->offsetX = 0;
+    shape->offsetY = 0;
 }
 
-void intersectWindowShape(Window window, pixman_region32_t *region)
+void shapeMaskInstall(ShapeMask *shape,
+                      SDL_Surface *mask,
+                      pixman_region32_t *region,
+                      int offsetX,
+                      int offsetY)
 {
-    WindowStruct *windowStruct = GET_WINDOW_STRUCT(window);
+    if (shape->mask)
+        SDL_FreeSurface(shape->mask);
+    pixman_region32_fini(&shape->region);
+    shape->mask = mask;
+    shape->region = *region;
+    shape->offsetX = mask ? offsetX : 0;
+    shape->offsetY = mask ? offsetY : 0;
+}
+
+void shapeMaskMove(ShapeMask *shape, int offsetX, int offsetY)
+{
+    shape->offsetX = offsetX;
+    shape->offsetY = offsetY;
+}
+
+void shapeMaskFree(ShapeMask *shape)
+{
+    if (shape->mask)
+        SDL_FreeSurface(shape->mask);
+    shape->mask = NULL;
+    pixman_region32_fini(&shape->region);
+}
+
+/* The colour bits of a pixel of a mask the library made itself, or 0 when the
+ * surface is of another layout and pixels must be read one at a time.
+ */
+Uint32 standardMaskBits(SDL_Surface *mask)
+{
+    XcPixelFormat format = XC_SURFACE_FORMAT(mask);
+    if (XC_SURFACE_BYTESPERPIXEL(mask) != 4 || mask->pitch % 4 != 0 ||
+        SDL_MapRGBA(format, 255, 0, 0, 0) != DEFAULT_RED_MASK ||
+        SDL_MapRGBA(format, 0, 255, 0, 0) != DEFAULT_GREEN_MASK ||
+        SDL_MapRGBA(format, 0, 0, 255, 0) != DEFAULT_BLUE_MASK)
+        return 0;
+    return DEFAULT_RED_MASK | DEFAULT_GREEN_MASK | DEFAULT_BLUE_MASK;
+}
+
+/* The active pixels of a shape mask as a region in mask coordinates, read once
+ * when the mask is installed. Each run of a row is one box.
+ *
+ * Returns False when out of memory, leaving out empty.
+ */
+Bool initShapeMaskRegion(SDL_Surface *mask, pixman_region32_t *out)
+{
+    pixman_region32_init(out);
+    const Uint32 bits = standardMaskBits(mask);
+    const Uint32 *row = NULL;
+#define MASK_ACTIVE(px) \
+    (row ? (row[px] & bits) != 0 : shapeMaskPixelActive(mask, (px), y))
+    pixman_box32_t *boxes = NULL;
+    size_t count = 0, capacity = 0;
+    size_t above = 0; /* first box of the previous row with new runs */
+    for (int y = 0; y < mask->h; y++) {
+        size_t rowStart = count;
+        int x = 0;
+        row = bits ? (const Uint32 *) ((const Uint8 *) mask->pixels +
+                                       (size_t) y * (size_t) mask->pitch)
+                   : NULL;
+        while (x < mask->w) {
+            while (x < mask->w && !MASK_ACTIVE(x))
+                x++;
+            int start = x;
+            while (x < mask->w && MASK_ACTIVE(x))
+                x++;
+            if (x == start)
+                continue;
+            if (count == capacity) {
+                size_t grown = capacity ? capacity * 2 : 64;
+                pixman_box32_t *bigger =
+                    grown <= INT_MAX && grown <= SIZE_MAX / sizeof(*boxes)
+                        ? realloc(boxes, grown * sizeof(*boxes))
+                        : NULL;
+                if (!bigger) {
+                    free(boxes);
+                    return False;
+                }
+                boxes = bigger;
+                capacity = grown;
+            }
+            boxes[count++] = (pixman_box32_t) {start, y, x, y + 1};
+        }
+
+        /* A row with the runs of the one above only makes it taller. */
+        size_t runs = count - rowStart;
+        Bool same = runs > 0 && rowStart - above == runs;
+        for (size_t i = 0; same && i < runs; i++)
+            same = boxes[above + i].x1 == boxes[rowStart + i].x1 &&
+                   boxes[above + i].x2 == boxes[rowStart + i].x2 &&
+                   boxes[above + i].y2 == y;
+        if (same) {
+            for (size_t i = 0; i < runs; i++)
+                boxes[above + i].y2++;
+            count = rowStart;
+        } else {
+            above = rowStart;
+        }
+    }
+    Bool ok = pixman_region32_init_rects(out, boxes, (int) count);
+    free(boxes);
+    return ok;
+#undef MASK_ACTIVE
+}
+
+Bool regionCutMoved(const pixman_region32_t *region,
+                    const pixman_box32_t *within,
+                    int64_t baseX,
+                    int64_t baseY,
+                    pixman_region32_t *out)
+{
+    const int64_t left = within->x1 - baseX, right = within->x2 - baseX;
+    const int64_t top = within->y1 - baseY, bottom = within->y2 - baseY;
+    int count = 0;
+    const pixman_box32_t *source =
+        pixman_region32_rectangles((pixman_region32_t *) region, &count);
+    int first = 0, end = count;
+    while (first < end) { /* the first box reaching below top */
+        int middle = first + (end - first) / 2;
+        if (source[middle].y2 > top)
+            end = middle;
+        else
+            first = middle + 1;
+    }
+    int last = count;
+    for (int low = first; low < last;) { /* the first box starting at bottom */
+        int middle = low + (last - low) / 2;
+        if (source[middle].y1 >= bottom)
+            last = middle;
+        else
+            low = middle + 1;
+    }
+
+    /* At most one box for each in the rows, so no growing. */
+    enum { INLINE_BOXES = 16 };
+    pixman_box32_t inlineBoxes[INLINE_BOXES], *boxes = inlineBoxes;
+    if (last - first > INLINE_BOXES) {
+        boxes = malloc((size_t) (last - first) * sizeof(*boxes));
+        if (!boxes) {
+            pixman_region32_init(out);
+            return False;
+        }
+    }
+    int used = 0;
+    for (int i = first; i < last; i++) {
+        if (source[i].x2 <= left || source[i].x1 >= right)
+            continue;
+        boxes[used++] = (pixman_box32_t) {
+            (int) (MAX((int64_t) source[i].x1, left) + baseX),
+            (int) (MAX((int64_t) source[i].y1, top) + baseY),
+            (int) (MIN((int64_t) source[i].x2, right) + baseX),
+            (int) (MIN((int64_t) source[i].y2, bottom) + baseY)};
+    }
+    Bool ok = pixman_region32_init_rects(out, boxes, used);
+    if (boxes != inlineBoxes)
+        free(boxes);
+    return ok;
+}
+
+/* Cut region to the bounding and clip shapes of a window whose origin lies at
+ * (originX, originY) in the region's coordinates.
+ */
+static void intersectShapesAt(const WindowStruct *windowStruct,
+                              int64_t originX,
+                              int64_t originY,
+                              pixman_region32_t *region)
+{
     struct {
         SDL_Surface *mask;
+        const pixman_region32_t *shape;
         int x, y;
     } shapes[] = {
-        {windowStruct->shapeBoundingMask, windowStruct->shapeBoundingOffsetX,
-         windowStruct->shapeBoundingOffsetY},
-        {windowStruct->shapeClipMask, windowStruct->shapeClipOffsetX,
-         windowStruct->shapeClipOffsetY},
+        {windowStruct->shapeBounding.mask, &windowStruct->shapeBounding.region,
+         windowStruct->shapeBounding.offsetX,
+         windowStruct->shapeBounding.offsetY},
+        {windowStruct->shapeClip.mask, &windowStruct->shapeClip.region,
+         windowStruct->shapeClip.offsetX, windowStruct->shapeClip.offsetY},
     };
     for (size_t i = 0; i < 2; i++) {
         if (!shapes[i].mask || !pixman_region32_not_empty(region))
             continue;
         pixman_region32_t shape;
-        initShapeMaskRegion(shapes[i].mask, shapes[i].x, shapes[i].y,
-                            pixman_region32_extents(region), &shape);
+        /* Out of memory draws nothing, and not outside the shape. */
+        if (!regionCutMoved(shapes[i].shape, pixman_region32_extents(region),
+                            originX + shapes[i].x, originY + shapes[i].y,
+                            &shape)) {
+            pixman_region32_clear(region);
+            continue;
+        }
         pixman_region32_intersect(region, region, &shape);
         pixman_region32_fini(&shape);
     }
+}
+
+void intersectWindowShape(Window window, pixman_region32_t *region)
+{
+    intersectShapesAt(GET_WINDOW_STRUCT(window), 0, 0, region);
 }
 
 /* See the declaration in window-internal.h for why the range guard exists. */
@@ -1780,12 +1972,12 @@ static void subtractOccluder(pixman_region32_t *region,
     pixman_box32_t frame = {clampToInt(x1), clampToInt(y1), clampToInt(x2),
                             clampToInt(y2)};
     pixman_region32_t covered;
-    SDL_Surface *mask = occluder->shapeBoundingMask;
-    if (mask)
-        initShapeMaskRegion(mask, rx + occluder->shapeBoundingOffsetX,
-                            ry + occluder->shapeBoundingOffsetY, &frame,
-                            &covered);
-    else
+    if (occluder->shapeBounding.mask) {
+        if (!regionCutMoved(&occluder->shapeBounding.region, &frame,
+                            rx + occluder->shapeBounding.offsetX,
+                            ry + occluder->shapeBounding.offsetY, &covered))
+            return;
+    } else
         pixman_region32_init_rect(&covered, frame.x1, frame.y1,
                                   (unsigned int) (frame.x2 - frame.x1),
                                   (unsigned int) (frame.y2 - frame.y1));
@@ -1843,6 +2035,11 @@ void computeVisibleRegion(Window window, pixman_region32_t *out)
                              (int64_t) siblingStruct->y - winOY,
                              windowStruct->w, windowStruct->h);
         }
+
+        /* A window is cut to the shapes of its ancestors too. The parent's
+         * origin lies at minus the window's own in the window's frame.
+         */
+        intersectShapesAt(parentStruct, -winOX, -winOY, out);
 
         winOX += (int64_t) parentStruct->x;
         winOY += (int64_t) parentStruct->y;
@@ -2129,12 +2326,44 @@ static Bool restoreMovedWindowSnapshot(Window window,
     if (!texture)
         return False;
 
-    Bool restored = False;
+    /* Only what is visible at the new place takes the old pixels: the rest
+     * belongs to an ancestor or a sibling that the child's own pixels must not
+     * paint over.
+     */
+    Bool restored = True;
     SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
-    if (SDL_RenderCopy(renderer, texture, NULL, &snapshot->dst) == 0) {
+    pixman_region32_t cut;
+    pixman_region32_init(&cut);
+    pixman_box32_t dstBox = {
+        snapshot->dst.x,
+        snapshot->dst.y,
+        snapshot->dst.x + snapshot->dst.w,
+        snapshot->dst.y + snapshot->dst.h,
+    };
+    pixman_region32_t dstRegion;
+    pixman_region32_init_rect(&dstRegion, dstBox.x1, dstBox.y1,
+                              (unsigned) snapshot->dst.w,
+                              (unsigned) snapshot->dst.h);
+    const pixman_region32_t *visibleNow = ensureVisibleRegion(window);
+    if (visibleNow)
+        pixman_region32_intersect(&cut, &dstRegion, visibleNow);
+    pixman_region32_fini(&dstRegion);
+    int boxCount = 0;
+    const pixman_box32_t *boxes = pixman_region32_rectangles(&cut, &boxCount);
+    for (int i = 0; i < boxCount; i++) {
+        SDL_Rect from = {boxes[i].x1 - snapshot->dst.x,
+                         boxes[i].y1 - snapshot->dst.y,
+                         boxes[i].x2 - boxes[i].x1, boxes[i].y2 - boxes[i].y1};
+        SDL_Rect to = {boxes[i].x1, boxes[i].y1, from.w, from.h};
+        if (SDL_RenderCopy(renderer, texture, &from, &to) != 0) {
+            restored = False;
+            break;
+        }
+    }
+    pixman_region32_fini(&cut);
+    if (restored) {
         invalidateSdlDrawStateCache();
         presentDrawableRectIfVisible(window, &snapshot->dst);
-        restored = True;
     }
     SDL_DestroyTexture(texture);
     return restored;
@@ -2345,9 +2574,16 @@ void resizeWindowTexture(Window window)
             window, SDL_GetError());
         return;
     }
+
+    /* The old backing stays alive and charged until the swap below, so the peak
+     * sees both.
+     */
+    uint64_t oldBytes = windowStruct->sdlTextureBytes;
+    uint64_t newBytes = renderStatsTextureCharge(newTexture);
     SDL_Texture *prevTarget = SDL_GetRenderTarget(windowRenderer);
     if (SDL_SetRenderTarget(windowRenderer, newTexture) != 0) {
         LOG("SDL_SetRenderTarget failed in %s: %s\n", __func__, SDL_GetError());
+        renderStatsTextureRelease(newBytes);
         SDL_DestroyTexture(newTexture);
         return;
     }
@@ -2390,6 +2626,7 @@ void resizeWindowTexture(Window window)
         }
     }
     windowStruct->sdlTexture = newTexture;
+    windowStruct->sdlTextureBytes = newBytes;
     windowStruct->needsPresent = True;
     windowStruct->hasPresentRect = False;
 
@@ -2403,6 +2640,7 @@ void resizeWindowTexture(Window window)
     markWindowNeedsPresent(window);
     SDL_SetRenderTarget(windowRenderer,
                         prevTarget == oldTexture ? newTexture : prevTarget);
+    renderStatsTextureRelease(oldBytes);
     SDL_DestroyTexture(oldTexture);
     invalidateSdlDrawStateCache();
 }
@@ -2427,6 +2665,8 @@ Bool mergeWindowDrawables(Window parent, Window child)
     }
 
     presentDrawableRectIfVisible(parent, &destRect);
+    renderStatsTextureRelease(childWindowStruct->sdlTextureBytes);
+    childWindowStruct->sdlTextureBytes = 0;
     SDL_DestroyTexture(childWindowStruct->sdlTexture);
     childWindowStruct->sdlTexture = NULL;
     childWindowStruct->contentsMergedToParent = True;
@@ -2643,6 +2883,11 @@ Bool configureWindow(Display *display,
                 repositionAnchoredPopup(window);
             if (moveSnapshot.surface)
                 SDL_FreeSurface(moveSnapshot.surface);
+
+            /* Descendants clipped by ancestors' shapes cached their visible
+             * regions at the old origin.
+             */
+            invalidateVisibleRegionForTopLevel(window);
             return False;
         }
         if (HAS_VALUE(value_mask, CWWidth))

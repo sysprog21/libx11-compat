@@ -81,6 +81,9 @@ $(OBJROOT)/upstream/src/%.o: $(OUT)/upstream/src/%.c $(SDL_BACKEND_STAMP) | $(OU
 	    $(DEPFLAGS) -c $< -o $@
 .PHONY: clean distclean
 
+# What a UI baseline or budget is measured on: the OS and the SDL backend.
+UI_BASELINE_KEY = $(shell uname -s | tr '[:upper:]' '[:lower:]')-$(SDL_BACKEND)
+
 ## Remove build artifacts
 clean:
 	rm -rf $(OUT)

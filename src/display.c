@@ -7,6 +7,8 @@
 #include <X11/Xlibint.h>
 #include <X11/Xutil.h>
 
+#include "render-stats.h"
+#include "wake-stats.h"
 #include "sdl-compat.h"
 #include "sdl-ttf-compat.h"
 #include "window.h"
@@ -793,7 +795,11 @@ Display *XOpenDisplay(_Xconst char *display_name)
         }
         sdlOwned = True;
     }
-    if (!TTF_WasInit()) {
+
+    /* The first display always takes its own reference, which the last one
+     * releases. TTF_Init counts, so a client that holds one keeps SDL_ttf up.
+     */
+    if (numDisplaysOpen == 0 || !TTF_WasInit()) {
         if (TTF_Init() == -1) {
             fprintf(stderr, "libX11-compat: TTF_Init failed: %s\n",
                     TTF_GetError());
@@ -808,6 +814,8 @@ Display *XOpenDisplay(_Xconst char *display_name)
         /* Probe the HiDPI backing scale before font storage initializes so the
          * first XLoadFont already opens glyphs at the physical-pixel size.
          */
+        renderStatsStartFromEnvironment();
+        wakeStatsStartFromEnvironment();
         probeGlobalHiDpiScale();
         if (!(initVisuals() && initColorStorage() && initFontStorage())) {
             fprintf(stderr,

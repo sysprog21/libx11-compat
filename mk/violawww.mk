@@ -141,10 +141,19 @@ check-smoke-violawww: $(UI_SMOKE_OUT_ROOT)/violawww-scroll/.stamp \
                      $(UI_SMOKE_OUT_ROOT)/violawww-help/.stamp
 
 VIOLAWWW_SMOKE_PAGE := file:$(abspath tests/ui/fixtures/violawww-scroll.html)
+# The render-stats caps of a scenario are tests/ui/baselines/$(scenario)-render-
+# stats.json, or the same name in VIOLAWWW_RENDER_BUDGET_DIR. An entry is named
+# by the OS, SDL backend and present path it was measured on; a run on another
+# is reported and passes. With no file in the default directory the run is not
+# budgeted; a file missing from a directory you name is an error.
+VIOLAWWW_RENDER_BUDGET_DIR ?= tests/ui/baselines
+violawww_render_budget = $(if $(wildcard $(VIOLAWWW_RENDER_BUDGET_DIR)/$(1)-render-stats.json),--render-stats-budget $(abspath $(VIOLAWWW_RENDER_BUDGET_DIR))/$(1)-render-stats.json --render-stats-key $(UI_BASELINE_KEY),$(if $(filter-out tests/ui/baselines,$(VIOLAWWW_RENDER_BUDGET_DIR)),$(error no $(1)-render-stats.json in VIOLAWWW_RENDER_BUDGET_DIR=$(VIOLAWWW_RENDER_BUDGET_DIR); a path with spaces is not supported)))
+
 violawww_smoke_args = \
     --app-arg=-geometry --app-arg=$(VIOLAWWW_SMOKE_GEOMETRY) \
     --app-arg $(VIOLAWWW_SMOKE_PAGE) \
     --render-stats $(abspath $(UI_SMOKE_OUT_ROOT))/$(1)/render-stats.tsv \
+    $(call violawww_render_budget,$(1)) \
     $(UI_REPLAY_XVFB) \
     $(call ui_lib_env,$(abspath $(OUT))) \
     --env WWW_HOME=$(VIOLAWWW_SMOKE_PAGE)

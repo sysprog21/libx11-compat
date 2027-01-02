@@ -89,22 +89,40 @@ CompatFallbackFamily compatFontClassifyFallback(const char *name);
 /* Pixel size actually used by the fallback font openers. */
 int compatFontFallbackSize(int size);
 
+/* How a caller that shares faces wants the candidates of a fallback search
+ * opened and dropped: each candidate is opened with open, and every one that is
+ * rejected, or that the caller later abandons, goes back through close. With no
+ * opener the search uses TTF_OpenFont-style opens and TTF_CloseFont.
+ */
+typedef struct {
+    TTF_Font *(*open)(const char *path, int size, int index, void *context);
+    void (*close)(TTF_Font *font, void *context);
+
+    /* Held around each probe of a candidate, which reads glyphs from a face
+     * that other handles may be using. Both or neither: one alone is ignored.
+     */
+    void (*lock)(TTF_Font *font, void *context);
+    void (*unlock)(TTF_Font *font, void *context);
+    void *context;
+} CompatFaceOpener;
+
 /* Open a fallback face for `familyHint` at `size`, sharing the per-family
  * probe-path tables (sans / sans-bold / serif / monospace) the core font path
  * uses for XLoadQueryFont fallbacks. familyHint may be NULL (treated as "sans")
  * or any free-form family / XLFD substring - the heuristics inside font.c
  * decide which probe list applies. A NULL codepoint requests a base text face.
  *
- * Returns a TTF_Font * the caller must TTF_CloseFont, or NULL when no probe
- * path is openable on this host. *path (malloc'd, caller frees; NULL when
- * unavailable) and *index identify the face so a caller can reopen it, which
- * SDL_ttf cannot hand back.
+ * Returns a TTF_Font * the caller must TTF_CloseFont (or give to opener->close
+ * when one was passed), or NULL when no probe path is openable on this host.
+ * *path (malloc'd, caller frees; NULL when unavailable) and *index identify the
+ * face so a caller can reopen it, which SDL_ttf cannot hand back.
  */
 TTF_Font *compatFontOpenFallbackFace(const char *familyHint,
                                      int size,
                                      const Uint32 *codepoint,
                                      char **path,
-                                     int *index);
+                                     int *index,
+                                     const CompatFaceOpener *opener);
 
 #define ASCII_RENDER_PROBE_TEXT "Aa0 "
 

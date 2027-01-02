@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "drawing.h"
+#include "render-stats.h"
 #include "errors.h"
 #include "resource-types.h"
 #include "display.h"
@@ -137,12 +138,15 @@ Pixmap libx11CompatCreatePixmapWithId(Display *display,
         return None;
     }
     pixmapStruct->texture = texture;
+    pixmapStruct->textureBytes = renderStatsTextureCharge(texture);
     pixmapStruct->width = width;
     pixmapStruct->height = height;
     pixmapStruct->depth = depth;
     atomic_init(&pixmapStruct->refs, 1);
     pixmapStruct->readback = NULL;
     pixmapStruct->readbackDirty = True;
+    pixmapStruct->tileArgb = NULL;
+    pixmapStruct->tileArgbSerial = 0;
     atomic_init(&pixmapStruct->writeSerial, 0);
     pixmapStruct->stippleStamp = NULL;
     pixmapStruct->stampRenderer = NULL;
@@ -190,6 +194,7 @@ void releasePixmap(PixmapStruct *pixmap)
         return;
     freePixmapReadback(pixmap);
     freePixmapStippleStamp(pixmap);
+    renderStatsTextureRelease(pixmap->textureBytes);
     SDL_DestroyTexture(pixmap->texture);
     free(pixmap);
 }

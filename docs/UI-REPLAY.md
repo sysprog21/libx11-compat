@@ -95,6 +95,8 @@ shell-quoted arguments (`shlex.split` semantics).
 | `assert-state` | `<state-name> <rule.json>` | Apply a state rule against a prior `state-snapshot`. |
 | `timeline-summary` | `<rule.json>` | Apply a timeline rule against the JSONL written when `--timeline` is set. |
 | `assert-exit` | `running|any|<status>` | Verify the target process exit state at this point. `running` requires the process is still alive; `any` requires it exited; `<status>` requires that exact integer. |
+| `assert-rss` | `<max_bytes>` | Fail if the peak resident size of the target, sampled after each step, is over `max_bytes`. Needs `--sample-rss`. |
+| `assert-texture-bytes` | `<max_bytes>` | Fail if the peak bytes of live pixmap and window backing textures the library counted (`texture_bytes_peak`) is over `max_bytes`. Needs `--render-counters`. |
 
 ## Runner CLI
 

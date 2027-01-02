@@ -1492,6 +1492,8 @@ static int mapWindowImpl(Display *display, Window window)
             invalidateVisibleRegionForTopLevel(window);
             if (!windowStruct->inputOnly)
                 XClearArea(display, window, 0, 0, 0, 0, False);
+            if (windowStruct->shapeBounding.mask)
+                showParentThroughShape(display, window);
             windowStruct->contentsMergedToParent = False;
             replayStartIfRequested(display);
         } else { /* Parent not mapped */

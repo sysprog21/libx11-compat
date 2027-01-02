@@ -16,7 +16,7 @@ int XFreeGC(Display *display, GC gc)
     GraphicContext *gContext = GET_GC(gc);
     if (gContext->dashes)
         free(gContext->dashes);
-    free(gContext->clipRects);
+    pixman_region32_fini(&gContext->clipRegion);
     compatFontReleaseForGC(gContext->font);
     releasePixmap(gContext->tilePixmap);
     releasePixmap(gContext->stipplePixmap);
@@ -67,7 +67,7 @@ GC libx11CompatCreateGCWithId(Display *display,
     SET_XID_VALUE(contextId, gc);
 
     /* Initialize every field to safe defaults before any fallible allocation.
-     * XFreeGC walks gc->clipRects via free() and gc->font via
+     * XFreeGC finalizes gc->clipRegion and releases gc->font via
      * compatFontReleaseForGC; if the dashes malloc below fails the cleanup path
      * runs with whatever garbage malloc(3) left behind unless those fields are
      * zeroed first.
@@ -85,6 +85,7 @@ GC libx11CompatCreateGCWithId(Display *display,
     gc->foreground = 0xFF000000;
     gc->background = 0xFFFFFFFF;
     gc->lineWidth = 0;
+    gc->lineWidthRequested = 0;
     gc->lineStyle = LineSolid;
     gc->capStyle = CapButt;
     gc->joinStyle = JoinMiter;
@@ -104,8 +105,7 @@ GC libx11CompatCreateGCWithId(Display *display,
     gc->clipOriginY = 0;
     gc->clipMask = None;
     gc->clipRectanglesSet = False;
-    gc->clipRects = NULL;
-    gc->clipRectCount = 0;
+    pixman_region32_init(&gc->clipRegion);
     gc->dashOffset = 0;
     gc->generation = 0;
 
@@ -196,8 +196,10 @@ int XChangeGC(Display *display,
         XSetForeground(display, gc, values->foreground);
     if (HAS_VALUE(valuemask, GCBackground))
         graphicContext->background = values->background;
-    if (HAS_VALUE(valuemask, GCLineWidth))
-        graphicContext->lineWidth = values->line_width;
+    if (HAS_VALUE(valuemask, GCLineWidth)) {
+        graphicContext->lineWidthRequested = values->line_width;
+        graphicContext->lineWidth = (uint16_t) values->line_width;
+    }
     if (HAS_VALUE(valuemask, GCLineStyle))
         graphicContext->lineStyle = values->line_style;
     if (HAS_VALUE(valuemask, GCCapStyle))
@@ -283,30 +285,27 @@ int XCopyGC(Display *display, GC src, unsigned long valuemask, GC dest)
         return 0;
     GraphicContext *srcGraphicContext = GET_GC(src);
     Bool copyClip = HAS_VALUE(valuemask, GCClipMask) && src != dest;
-    SDL_Rect *rects = NULL;
-    int count = srcGraphicContext->clipRectCount;
-    if (copyClip && count > 0) {
-        /* Rectangle clips have no pixmap to hand over, and a mask's may be
-         * gone.
-         */
-        rects = malloc((size_t) count * sizeof(*rects));
-        if (!rects) {
-            handleOutOfMemory(0, display, 0, 0);
-            return 0;
-        }
-        memcpy(rects, srcGraphicContext->clipRects,
-               (size_t) count * sizeof(*rects));
+    /* A clip has no pixmap to hand over, and a mask's may be gone. */
+    pixman_region32_t region;
+    pixman_region32_init(&region);
+    if (copyClip &&
+        !pixman_region32_copy(&region, &srcGraphicContext->clipRegion)) {
+        pixman_region32_fini(&region);
+        handleOutOfMemory(0, display, 0, 0);
+        return 0;
     }
     if (!XChangeGC(display, dest,
                    valuemask & ~(GCTile | GCStipple | GCClipMask | GCDashList),
                    &gcValues)) {
-        free(rects);
+        pixman_region32_fini(&region);
         return 0;
     }
     /* After the origins, so that a failed copy leaves no clip without them. */
     if (copyClip)
         setGcClip(GET_GC(dest), srcGraphicContext->clipMask,
-                  srcGraphicContext->clipRectanglesSet, rects, count);
+                  srcGraphicContext->clipRectanglesSet, &region);
+    else
+        pixman_region32_fini(&region);
     if (HAS_VALUE(valuemask, GCTile))
         setGcTile(GET_GC(dest), srcGraphicContext->tile,
                   srcGraphicContext->tilePixmap);
@@ -347,7 +346,7 @@ Status XGetGCValues(Display *display,
     if (HAS_VALUE(valuemask, GCBackground))
         values_return->background = graphicContext->background;
     if (HAS_VALUE(valuemask, GCLineWidth))
-        values_return->line_width = graphicContext->lineWidth;
+        values_return->line_width = graphicContext->lineWidthRequested;
     if (HAS_VALUE(valuemask, GCLineStyle))
         values_return->line_style = graphicContext->lineStyle;
     if (HAS_VALUE(valuemask, GCCapStyle))
@@ -443,25 +442,21 @@ int XSetDashes(Display *display,
 void setGcClip(GraphicContext *gc,
                Pixmap mask,
                Bool clipped,
-               SDL_Rect *rects,
-               int count)
+               pixman_region32_t *region)
 {
-    free(gc->clipRects);
+    pixman_region32_fini(&gc->clipRegion);
+    gc->clipRegion = *region;
     gc->clipMask = mask;
     gc->clipRectanglesSet = clipped;
-    gc->clipRects = rects;
-    gc->clipRectCount = count;
     GC_BUMP_GENERATION(gc);
 }
 
-/* The set bits of a bitmap as rectangles, one per run and as tall as the run
- * repeats on the rows below.
+/* The set bits of a bitmap as a region, built from one box per run that is as
+ * tall as the run repeats on the rows below.
  *
  * Returns False when out of memory.
  */
-static Bool bitmapToRectangles(Pixmap bitmap,
-                               SDL_Rect **rectsOut,
-                               int *countOut)
+static Bool bitmapToRegion(Pixmap bitmap, pixman_region32_t *out)
 {
     PixmapStruct *pixmap = GET_PIXMAP_STRUCT(bitmap);
     int width = (int) pixmap->width;
@@ -474,10 +469,10 @@ static Bool bitmapToRectangles(Pixmap bitmap,
     SDL_Surface *image = getPixmapSurfaceRect(bitmap, &area);
     if (!image)
         return False;
-    SDL_Rect *rects = NULL;
+    pixman_box32_t *boxes = NULL;
     int count = 0;
     size_t capacity = 0;
-    int above = 0; /* first rectangle of the previous row with new runs */
+    int above = 0; /* first box of the previous row with new runs */
     for (int y = 0; y < height; y++) {
         const Uint32 *row =
             (const Uint32 *) ((const char *) image->pixels +
@@ -492,37 +487,42 @@ static Bool bitmapToRectangles(Pixmap bitmap,
                 x++;
             if ((size_t) count == capacity) {
                 capacity = capacity ? capacity * 2 : 32;
-                SDL_Rect *grown = NULL;
+                pixman_box32_t *grown = NULL;
                 if (capacity <= INT_MAX &&
-                    capacity <= SIZE_MAX / sizeof(*rects))
-                    grown = realloc(rects, capacity * sizeof(*rects));
+                    capacity <= SIZE_MAX / sizeof(*boxes))
+                    grown = realloc(boxes, capacity * sizeof(*boxes));
                 if (!grown) {
-                    free(rects);
+                    free(boxes);
                     SDL_FreeSurface(image);
                     return False;
                 }
-                rects = grown;
+                boxes = grown;
             }
-            rects[count++] = (SDL_Rect) {start, y, x - start, 1};
+            boxes[count++] = (pixman_box32_t) {start, y, x, y + 1};
         }
-        /* A row with the same runs as the one above only makes it taller. */
+
+        /* A row with the same runs as the one above only makes it taller. Done
+         * here and not left to pixman, so that a tall mask with few runs does
+         * not hold a box for every row while it is read.
+         */
         int runs = count - rowStart;
         Bool same = runs > 0 && rowStart - above == runs;
         for (int i = 0; same && i < runs; i++)
-            same = rects[above + i].x == rects[rowStart + i].x &&
-                   rects[above + i].w == rects[rowStart + i].w;
+            same = boxes[above + i].x1 == boxes[rowStart + i].x1 &&
+                   boxes[above + i].x2 == boxes[rowStart + i].x2 &&
+                   boxes[above + i].y2 == y;
         if (same) {
             for (int i = 0; i < runs; i++)
-                rects[above + i].h++;
+                boxes[above + i].y2++;
             count = rowStart;
         } else {
             above = rowStart;
         }
     }
     SDL_FreeSurface(image);
-    *rectsOut = rects;
-    *countOut = count;
-    return True;
+    Bool ok = pixman_region32_init_rects(out, boxes, count);
+    free(boxes);
+    return ok;
 }
 
 int XSetClipMask(Display *display, GC gc, Pixmap pixmap)
@@ -531,8 +531,8 @@ int XSetClipMask(Display *display, GC gc, Pixmap pixmap)
     if (pixmap != None)
         TYPE_CHECK(pixmap, PIXMAP, display, 0);
     SET_X_SERVER_REQUEST(display, X_ChangeGC);
-    SDL_Rect *rects = NULL;
-    int count = 0;
+    pixman_region32_t region;
+    pixman_region32_init(&region);
     if (pixmap != None) {
         if (GET_PIXMAP_STRUCT(pixmap)->depth != 1) {
             handleError(0, display, pixmap, 0, BadMatch, 0);
@@ -541,12 +541,12 @@ int XSetClipMask(Display *display, GC gc, Pixmap pixmap)
 
         /* The server reads the bitmap here; later changes to it do not count.
          */
-        if (!bitmapToRectangles(pixmap, &rects, &count)) {
+        if (!bitmapToRegion(pixmap, &region)) {
             handleOutOfMemory(0, display, 0, 0);
             return 0;
         }
     }
-    setGcClip(GET_GC(gc), pixmap, pixmap != None, rects, count);
+    setGcClip(GET_GC(gc), pixmap, pixmap != None, &region);
     return 1;
 }
 
@@ -683,7 +683,8 @@ int XSetLineAttributes(Display *display,
 {
     (void) display;
     GraphicContext *g = GET_GC(gc);
-    g->lineWidth = linewidth;
+    g->lineWidthRequested = (int) linewidth;
+    g->lineWidth = (uint16_t) linewidth;
     g->lineStyle = linestyle;
     g->capStyle = capstyle;
     g->joinStyle = joinstyle;

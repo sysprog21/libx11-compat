@@ -1,12 +1,17 @@
 #ifndef GC_H
 #define GC_H
 
+#include <pixman.h>
 #include "X11/Xlibint.h"
 #include "resource-types.h"
 #include "sdl-compat.h"
 
 typedef struct _GraphicContext {
+    /* The server draws with 16 bits of the width asked for, and Xlib hands back
+     * the whole of it.
+     */
     int lineWidth;
+    int lineWidthRequested;
     unsigned long foreground;
     unsigned long background;
     int fillStyle;
@@ -27,15 +32,15 @@ typedef struct _GraphicContext {
     int graphicsExposures;
     int clipOriginX;
     int clipOriginY;
-    Pixmap clipMask; /* for XGetGCValues; clipRects holds its set bits */
+    Pixmap clipMask; /* for XGetGCValues; clipRegion holds its set bits */
 
-    /* The clip from XSetClipMask, XSetClipRectangles or XSetRegion, before its
-     * origin is applied. clipRectanglesSet tells an empty clip, which hides
-     * everything, from none.
+    /* The clip from XSetClipMask, XSetClipRectangles or XSetRegion, in mask
+     * coordinates, before the clip origin is applied. Kept as a region so that
+     * a request only intersects it with its own bounds. clipRectanglesSet tells
+     * an empty clip, which hides everything, from none.
      */
     Bool clipRectanglesSet;
-    SDL_Rect *clipRects;
-    int clipRectCount;
+    pixman_region32_t clipRegion;
     int dashOffset;
     char *dashes;  // If numDashes is uneven, this has to be treated as
                    // concatenated with itself.
@@ -50,14 +55,14 @@ typedef struct _GraphicContext {
 
 #define GC_BUMP_GENERATION(gc) ((gc)->generation++)
 
-/* Replace a GC's clip and take over rects. Not clipped means draw anywhere;
- * clipped with no rectangles means draw nothing.
+/* Replace a GC's clip and take over region, which the caller must not finalize
+ * afterwards. Not clipped means draw anywhere; clipped with an empty region
+ * means draw nothing.
  */
 void setGcClip(GraphicContext *gc,
                Pixmap mask,
                Bool clipped,
-               SDL_Rect *rects,
-               int count);
+               pixman_region32_t *region);
 
 #define GET_GC_FROM_XID(id) ((GraphicContext *) GET_XID_VALUE(id))
 

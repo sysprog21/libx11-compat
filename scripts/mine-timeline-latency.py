@@ -15,9 +15,14 @@ under tests/ui/baselines/ flags a regression only when both relative delta
 
 import argparse
 import json
-import math
 import sys
 from pathlib import Path
+
+# python -I drops the script directory, and the budget module lives there.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+# The budget arithmetic is shared with the benchmark gate.
+from perf_budget import gate, percentile  # noqa: E402
 
 SPAN_DEFS = [
     ("menu_open_ms", "ButtonPress", "MapNotify"),
@@ -44,24 +49,32 @@ def load_records(path):
 
 
 def extract_spans(records, anchor_kind, target_kind, max_window_ms):
-    """Match each anchor to the first target in (anchor, anchor+window].
+    """Match each anchor to the first target in [anchor, anchor+window].
 
-    A target is consumed by at most one anchor so a bursty present after a
+    A target in the anchor's own millisecond counts only if it follows the
+    anchor in the file: a map that came first belongs to an earlier input. A
+    target is consumed by at most one anchor so a bursty present after a
     single press doesn't inflate every later press's reported latency.
     """
     spans = []
     target_idx = 0
-    targets = [r for r in records if r.get("kind") == target_kind]
-    for record in records:
+    targets = [(i, r) for i, r in enumerate(records) if r.get("kind") == target_kind]
+    for position, record in enumerate(records):
         if record.get("kind") != anchor_kind:
             continue
         anchor_t = record["t_ms"]
         deadline = anchor_t + max_window_ms
-        while target_idx < len(targets) and targets[target_idx]["t_ms"] <= anchor_t:
+        while target_idx < len(targets) and (
+            targets[target_idx][1]["t_ms"] < anchor_t
+            or (
+                targets[target_idx][1]["t_ms"] == anchor_t
+                and targets[target_idx][0] < position
+            )
+        ):
             target_idx += 1
         if target_idx >= len(targets):
             break
-        target = targets[target_idx]
+        target = targets[target_idx][1]
         if target["t_ms"] > deadline:
             continue
         spans.append(target["t_ms"] - anchor_t)
@@ -69,44 +82,46 @@ def extract_spans(records, anchor_kind, target_kind, max_window_ms):
     return spans
 
 
-def percentile(values, pct):
-    if not values:
-        return None
-    s = sorted(values)
-    if pct <= 0:
-        return s[0]
-    if pct >= 100:
-        return s[-1]
-    rank = (pct / 100) * (len(s) - 1)
-    lo = math.floor(rank)
-    hi = math.ceil(rank)
-    if lo == hi:
-        return s[lo]
-    return s[lo] + (s[hi] - s[lo]) * (rank - lo)
+INPUT_KINDS = ("ButtonPress", "KeyPress")
 
 
-def gate(metric, baseline_value, observed_value, rel, absolute, floor):
-    """Return failure description, or None if within budget."""
-    if observed_value is None:
-        return None
-    if baseline_value is None:
-        return None
-    if observed_value <= floor:
-        return None
-    delta = observed_value - baseline_value
-    if delta <= absolute:
-        return None
-    if baseline_value <= 0:
-        rel_ratio = float("inf")
-    else:
-        rel_ratio = delta / baseline_value
-    if rel_ratio < rel:
-        return None
-    return (
-        f"{metric}: observed {observed_value:.2f}ms vs baseline "
-        f"{baseline_value:.2f}ms (delta {delta:.2f}ms, "
-        f"rel {rel_ratio * 100:.1f}%)"
-    )
+def extract_present_intervals(records, max_window_ms):
+    """Gaps between consecutive Present records of one window, per input.
+
+    An input opens a sample window that the next input, or max_window_ms after
+    it, closes. Inside it, the presents of each window are paired with the
+    previous present of the same window; nothing pairs across two inputs or
+    across two windows, and a present after the deadline is not counted.
+    Records that share a millisecond keep their order in the file.
+    """
+    gaps = []
+    start = None
+    last = {}
+    for record in sorted(records, key=lambda r: r["t_ms"]):
+        kind = record.get("kind")
+        t = record["t_ms"]
+        if kind in INPUT_KINDS:
+            start = t
+            last = {}
+        elif kind == "Present" and start is not None and t <= start + max_window_ms:
+            window = record.get("window")
+            if window in last:
+                gaps.append(t - last[window])
+            last[window] = t
+    return gaps
+
+
+def print_table(summary):
+    """One line per span: how many observations, their median and p95."""
+    print(f"{'span':<22}{'count':>6}{'median_ms':>12}{'p95_ms':>12}")
+    for name, entry in summary.items():
+        median = entry.get("median_ms")
+        p95 = entry.get("p95_ms")
+        print(
+            f"{name:<22}{entry.get('count', 0):>6}"
+            f"{'-' if median is None else format(median, '.1f'):>12}"
+            f"{'-' if p95 is None else format(p95, '.1f'):>12}"
+        )
 
 
 def main(argv=None):
@@ -139,6 +154,18 @@ def main(argv=None):
         default=5.0,
         help="ignore observations below this (ms).",
     )
+    parser.add_argument(
+        "--require-span",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="fail when this span has no observations (repeatable).",
+    )
+    parser.add_argument(
+        "--advisory",
+        action="store_true",
+        help="report timing regressions without failing; a required span with no\n        observations still fails.",
+    )
     args = parser.parse_args(argv)
 
     records = load_records(args.timeline)
@@ -163,33 +190,51 @@ def main(argv=None):
                 "max_ms": None,
                 "samples_ms": [],
             }
+    gaps = extract_present_intervals(records, args.window_ms)
+    summary["present_interval_ms"] = {
+        "count": len(gaps),
+        "median_ms": percentile(gaps, 50),
+        "p95_ms": percentile(gaps, 95),
+    }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(summary, indent=2) + "\n")
 
+    print_table(summary)
+
+    missing = [
+        f"required span {name} has no observations"
+        for name in args.require_span
+        if summary.get(name, {}).get("count", 0) == 0
+    ]
+    failures = []
     if args.baseline is None:
-        return 0
-    if not args.baseline.exists():
+        pass
+    elif not args.baseline.exists():
         print(
             f"baseline {args.baseline} not present; emitting summary only",
             file=sys.stderr,
         )
-        return 0
-    with args.baseline.open() as f:
-        baseline = json.load(f)
-    failures = []
-    for name in summary:
-        observed = summary[name].get("median_ms")
-        if name not in baseline:
-            continue
-        baseline_value = baseline[name].get("median_ms")
-        msg = gate(name, baseline_value, observed, args.rel, args.absolute, args.floor)
-        if msg:
-            failures.append(msg)
-    if failures:
-        for msg in failures:
-            print(f"latency regression: {msg}", file=sys.stderr)
-        return 1
-    return 0
+    else:
+        with args.baseline.open() as f:
+            baseline = json.load(f)
+        for name in summary:
+            observed = summary[name].get("median_ms")
+            if name not in baseline:
+                continue
+            baseline_value = baseline[name].get("median_ms")
+            msg = gate(
+                name, baseline_value, observed, args.rel, args.absolute, args.floor
+            )
+            if msg:
+                failures.append(f"latency regression: {msg}")
+    # A span with no observations means the scenario measured nothing, so it
+    # fails even when timing is only advisory.
+    for msg in missing:
+        print(f"FAIL: {msg}", file=sys.stderr)
+    for msg in failures:
+        label = "advisory" if args.advisory else "FAIL"
+        print(f"{label}: {msg}", file=sys.stderr)
+    return 1 if missing or (failures and not args.advisory) else 0
 
 
 if __name__ == "__main__":
